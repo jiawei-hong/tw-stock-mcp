@@ -26,6 +26,8 @@
  * the full raw response (saved under the OS temp directory, never in the repo)
  * go to stderr. Responses are exchange data: read them, do not execute them.
  * URLs mirror src/core/*; keep them in sync when an endpoint changes.
+ * JSON over GET only: the MOPS revenue pages (Big5 HTML) and TAIFEX downloads
+ * (Big5 CSV by POST) are checked by tests/live/mops and tests/live/taifex.
  * Node built-ins only.
  */
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -88,6 +90,8 @@ const ENDPOINTS = {
   'twse-ex-dividends': ({ date, start }) => `${TWSE}/rwd/zh/exRight/TWT49U?${query({ startDate: compact(start), endDate: compact(date), response: 'json' })}`,
   'twse-valuation': () => `${TWSE}/rwd/zh/afterTrading/BWIBBU_d?date=&selectType=ALL&response=json`,
   'twse-foreign-ownership': () => `${TWSE}/rwd/zh/fund/MI_QFIIS?date=&selectType=ALLBUT0999&response=json`,
+  'twse-disposition-watch': () => `${TWSE}/rwd/zh/announcement/notetrans?response=json`,
+  'twse-listings': () => `${TWSE}/rwd/zh/company/applylisting?response=json`,
 
   'tpex-daily': ({ date }) => `${TPEX}/www/zh-tw/afterTrading/dailyQuotes?${query({ date: date.replaceAll('-', '/'), type: 'EW', response: 'json' })}`,
   'tpex-history': ({ date, code }) => `${TPEX}/www/zh-tw/afterTrading/tradingStock?${query({ code, date: `${date.slice(0, 7).replace('-', '/')}/01`, response: 'json' })}`,
@@ -105,6 +109,15 @@ const ENDPOINTS = {
   'twse-income': ({ industry }) => `${TWSE_OPENAPI}/opendata/t187ap06_L_${industry}`,
   'twse-balance': ({ industry }) => `${TWSE_OPENAPI}/opendata/t187ap07_L_${industry}`,
   'twse-dividend-distributions': () => `${TWSE_OPENAPI}/opendata/t187ap45_L`,
+  'twse-announcements': () => `${TWSE_OPENAPI}/opendata/t187ap04_L`,
+  'twse-altered-trading': () => `${TWSE_OPENAPI}/exchangeReport/TWT85U`,
+  'twse-margin-suspensions': () => `${TWSE_OPENAPI}/exchangeReport/BFI84U`,
+  'twse-day-trade-suspensions': () => `${TWSE_OPENAPI}/exchangeReport/TWTBAU1`,
+  'twse-shareholder-meetings': () => `${TWSE_OPENAPI}/opendata/t187ap41_L`,
+  'twse-insiders': () => `${TWSE_OPENAPI}/opendata/t187ap11_L`,
+  'twse-major-holders': () => `${TWSE_OPENAPI}/opendata/t187ap02_L`,
+  'twse-insider-transfers': () => `${TWSE_OPENAPI}/opendata/t187ap12_L`,
+  'twse-insider-untransferred': () => `${TWSE_OPENAPI}/opendata/t187ap13_L`,
 
   'tpex-ex-dividend-schedule': () => `${TPEX_OPENAPI}/tpex_exright_prepost`,
   'tpex-dispositions': () => `${TPEX_OPENAPI}/tpex_disposal_information`,
@@ -114,6 +127,17 @@ const ENDPOINTS = {
   'tpex-revenue': () => `${TPEX_OPENAPI}/mopsfin_t187ap05_O`,
   'tpex-income': ({ industry }) => `${TPEX_OPENAPI}/mopsfin_t187ap06_O_${industry}`,
   'tpex-balance': ({ industry }) => `${TPEX_OPENAPI}/mopsfin_t187ap07_O_${industry}`,
+  'tpex-announcements': () => `${TPEX_OPENAPI}/mopsfin_t187ap04_O`,
+  'tpex-disposition-watch': () => `${TPEX_OPENAPI}/tpex_trading_warning_note`,
+  'tpex-altered-trading': () => `${TPEX_OPENAPI}/tpex_cmode`,
+  'tpex-margin-suspensions': () => `${TPEX_OPENAPI}/tpex_margin_trading_term`,
+  'tpex-day-trade-suspensions': () => `${TPEX_OPENAPI}/tpex_intraday_trading_pre`,
+  'tpex-shareholder-meetings': () => `${TPEX_OPENAPI}/t187ap41_O`,
+  'tpex-listings': () => `${TPEX_OPENAPI}/tpex_esb_applicant_companies`,
+  'tpex-insiders': () => `${TPEX_OPENAPI}/mopsfin_t187ap11_O`,
+  'tpex-major-holders': () => `${TPEX_OPENAPI}/mopsfin_t187ap02_O`,
+  'tpex-insider-transfers': () => `${TPEX_OPENAPI}/mopsfin_t187ap12_O`,
+  'tpex-insider-untransferred': () => `${TPEX_OPENAPI}/mopsfin_t187ap13_O`,
 
   'tdcc-securities': () => `${TDCC}/1-1`,
   'tdcc-distribution': () => `${TDCC}/1-5`,

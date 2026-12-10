@@ -37,9 +37,9 @@ const json = (value: unknown) => JSON.stringify(value)
 const stockBrief: WorkflowPrompt = {
   name: 'stock_brief',
   title: 'Stock brief',
-  description: 'Brief on one Taiwan stock: snapshot, 3-month trend, institutional flows and upcoming events.',
+  description: 'Brief on one Taiwan stock: snapshot, 3-month trend, institutional flows, monthly revenue and upcoming events.',
   arguments: [{ name: 'symbol', description: 'Stock code or exact name, e.g. 2330 or 台積電.', required: true }],
-  tools: ['get_stock_overview', 'get_history', 'get_institutional_trading', 'get_market_events', 'search_security'],
+  tools: ['get_stock_overview', 'get_history', 'get_institutional_trading', 'get_revenue_history', 'get_market_events', 'search_security'],
   render(args) {
     const input = symbol(args.symbol, 'symbol')
     return [
@@ -48,9 +48,10 @@ const stockBrief: WorkflowPrompt = {
       `1. get_stock_overview with {"symbol": ${json(input)}}: the quote, valuation, fundamentals and warnings. Use the code it returns in the later calls. If the symbol cannot be resolved, call search_security with the same text and ask me which match I mean before going on.`,
       '2. get_history with {"symbol": "<code>", "range": "3m", "indicators": ["rsi", "macd"]}: the 3-month trend, high and low, and what RSI and MACD show.',
       '3. get_institutional_trading with {"symbols": ["<code>"], "days": 5}: net buying or selling by foreign investors, investment trusts and dealers over the last five trading days.',
-      '4. get_market_events with {"symbols": ["<code>"]}: upcoming ex-dividend dates, dispositions, attention notices and trading halts.',
+      '4. get_revenue_history with {"symbols": ["<code>"], "months": 12}: monthly revenue over the past year, its year-over-year trend and any growth or decline streak. Skip this for ETFs, which report no revenue.',
+      '5. get_market_events with {"symbols": ["<code>"]}: upcoming ex-dividend dates, dispositions, attention notices, trading halts, shareholder meetings and insiders\' declared share transfers.',
       '',
-      'Then write the brief in these sections: Snapshot, Trend, Institutional flows, Upcoming events, and Watch points (two or three things to keep an eye on).',
+      'Then write the brief in these sections: Snapshot, Trend, Institutional flows, Revenue, Upcoming events, and Watch points (two or three things to keep an eye on).',
       'Give the trading date each figure refers to, use TWD for prices and amounts, and say when a source had no data.',
       DISCLAIMER,
     ].join('\n')
@@ -60,9 +61,9 @@ const stockBrief: WorkflowPrompt = {
 const marketCloseBrief: WorkflowPrompt = {
   name: 'market_close_brief',
   title: 'Market close brief',
-  description: 'End-of-day brief on the Taiwan market: indices, breadth, sectors, movers and institutional flows.',
+  description: 'End-of-day brief on the Taiwan market: indices, breadth, sectors, movers, institutional flows and futures positioning.',
   arguments: [{ name: 'date', description: 'Trading date YYYY-MM-DD. Default: the latest trading day.' }],
-  tools: ['get_market_overview', 'get_market_movers', 'get_institutional_trading'],
+  tools: ['get_market_overview', 'get_market_movers', 'get_institutional_trading', 'get_sector_performance', 'get_futures_positioning'],
   render(args) {
     const date = args.date === undefined ? undefined : tradingDate(args.date)
     const day = date ? `trading day ${date}` : 'the latest trading day'
@@ -73,8 +74,10 @@ const marketCloseBrief: WorkflowPrompt = {
       `1. get_market_overview ${overview}: TAIEX and TPEx index closes, breadth, turnover, the best and worst sectors, and institutional net flows. Use the date it returns in every later call so the brief covers one trading day.`,
       '2. get_market_movers with {"sort_by": "gainers", "date": "<date>", "limit": 10}, then the same with "losers" and with "turnover".',
       '3. get_institutional_trading with {"date": "<date>"} and no symbols: the market summary of foreign, investment trust and dealer net buying or selling, with the top net buyers and sellers.',
+      '4. get_sector_performance with {"date": "<date>"}: which industries led and lagged, their share of turnover and where institutions bought.',
+      '5. get_futures_positioning with {"date": "<date>"}: foreign investors\' net TAIEX futures position and its change, the put/call ratio and the futures basis.',
       '',
-      'Then write the brief in these sections: Indices, Breadth and turnover, Sectors, Movers, Institutional flows, and Takeaways (two or three lines).',
+      'Then write the brief in these sections: Indices, Breadth and turnover, Sectors, Movers, Institutional flows, Futures and options, and Takeaways (two or three lines).',
       'Put the trading date at the top and use TWD for amounts.',
       DISCLAIMER,
     ].join('\n')
@@ -108,7 +111,7 @@ const compareStocks: WorkflowPrompt = {
     return [
       `Compare these Taiwan-listed stocks side by side using the tw-stock tools: ${list.join(', ')}.`,
       '',
-      `1. compare_stocks with {"symbols": ${json(list)}}: price, 1M, 3M and 1Y returns, P/E, P/B, dividend yield, revenue growth, margins and foreign ownership.`,
+      `1. compare_stocks with {"symbols": ${json(list)}}: price, 1M, 3M and 1Y price and total returns, P/E, P/B, dividend yield, revenue growth, margins and foreign ownership.`,
       `2. get_institutional_trading with {"symbols": ${json(list)}, "days": 5}: recent net buying or selling by foreign investors, investment trusts and dealers.`,
       '',
       'Then write the comparison: a table of the key figures, one line per stock on what sets it apart, and a short summary of the trade-offs.',
