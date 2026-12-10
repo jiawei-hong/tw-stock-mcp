@@ -12,7 +12,15 @@ import { loadMargin } from '../core/margin.js'
 import type { Market } from '../core/market.js'
 import { INDUSTRY_NAMES, loadIndustries, resolveIndustries } from '../core/profile.js'
 import { classifySecurity, SECURITY_TYPES, type SecurityType } from '../core/securities.js'
-import { findTradingDay, noTradingDataMessage } from '../core/trading-day.js'
+import {
+  TECHNICAL_DEPTH,
+  TECHNICAL_METRIC_NAMES,
+  TECHNICAL_METRICS,
+  type TechnicalBar,
+  type TechnicalMetric,
+  technicals,
+} from '../core/technicals.js'
+import { findTradingDay, noTradingDataMessage, previousTradingDays } from '../core/trading-day.js'
 import { type JsonSchema } from '../mcp/schema.js'
 import { type Tool, ToolError } from '../mcp/server.js'
 
@@ -31,6 +39,7 @@ const METRICS = {
   institutional_net: 'Three institutional investors (三大法人) net buy on the screened day = foreign_net + trust_net + dealer_net, shares',
   margin_change: 'Margin purchase (融資) balance change on the screened day, shares; positive = more stock bought on margin',
   short_change: 'Short sale (融券) balance change on the screened day, shares; positive = more stock sold short',
+  ...TECHNICAL_METRICS,
 } as const
 type Metric = keyof typeof METRICS
 const FUNDAMENTAL: readonly Metric[] = ['pe_ratio', 'dividend_yield', 'pb_ratio', 'revenue_yoy']
@@ -102,7 +111,7 @@ type Row = {
   margin_change: number | null
   short_change: number | null
   industry: string | null
-}
+} & Record<TechnicalMetric, number | null>
 
 const boundProperties = Object.fromEntries(
   (Object.entries(METRICS) as [Metric, string][]).flatMap(([metric, label]) => [
@@ -134,6 +143,8 @@ export const screenStocksTool: Tool<Input> = {
     'For example {"sort_by": "trust_net"} lists the stocks investment trusts bought most, {"sort_by": "foreign_net", "order": "asc"} those foreign investors sold most, {"min_foreign_net": 1, "min_trust_net": 1} those both bought, and {"sort_by": "margin_change"} those whose margin balance grew most.',
     'Flows are in shares, so low-priced stocks rank higher than their TWD value suggests. Without `date`, a flow metric moves the default day back to the latest one whose flows are published (institutional around 15:00-16:30, margin around 21:00 Taipei).',
     '`industry` keeps only the given exchange industries (exact Chinese names such as "半導體業", from the companies\' current profiles).',
+    'Technical metrics come from the last trading days\' closes, highs, lows and volumes, as traded (an ex-dividend drop counts as a fall): return_5d / return_20d, ma5_gap / ma20_gap (% above the moving average), rsi14, from_20d_high / from_20d_low and volume_ratio (量比). For example {"min_ma20_gap": 0, "min_volume_ratio": 2} finds stocks above their 20-day average on double their usual volume, {"min_from_20d_high": 0} those at a 20-day high, {"max_rsi14": 30} oversold ones.',
+    'They need up to 21 trading days of full-market quotes, one request per exchange and day (5 or 6 days for return_5d, ma5_gap and volume_ratio); later calls reuse them.',
   ].join(' '),
   inputSchema: {
     type: 'object',
@@ -176,6 +187,9 @@ export const screenStocksTool: Tool<Input> = {
             volume: nullableNumber, turnover: nullableNumber, pe_ratio: nullableNumber, dividend_yield: nullableNumber,
             pb_ratio: nullableNumber, revenue_yoy: nullableNumber, revenue_month: { type: ['string', 'null'] },
             ...flowProperties,
+            ...Object.fromEntries(
+              TECHNICAL_METRIC_NAMES.map((metric) => [metric, { ...nullableNumber, description: `${TECHNICAL_METRICS[metric]}. null unless a technical metric is filtered or sorted on, or with too few trading days` }])
+            ),
             industry: { type: ['string', 'null'], description: 'Exchange industry (產業別); filled in only when the industry filter is used' },
           },
           required: ['code', 'name', 'market', 'price'],
@@ -188,7 +202,7 @@ export const screenStocksTool: Tool<Input> = {
   },
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
-  async run(input, { signal }) {
+  async run(input, { signal, progress }) {
     const { market, types = ['stock'], date: requested, sort_by = 'turnover', order = 'desc', limit = 20 } = input
     const filters: Partial<Record<Metric, { min?: number; max?: number }>> = {}
     for (const metric of Object.keys(METRICS) as Metric[]) {
@@ -301,6 +315,52 @@ export const screenStocksTool: Tool<Input> = {
       }
     }
 
+    // Technical metrics: earlier days of full-market quotes, as many as the metrics used need.
+    const technicalValues = new Map<string, Partial<Record<TechnicalMetric, number>>>()
+    const technicalUsed = TECHNICAL_METRIC_NAMES.filter((metric) => filters[metric] || sort_by === metric)
+    if (technicalUsed.length) {
+      const depth = Math.max(...technicalUsed.map((metric) => TECHNICAL_DEPTH[metric]))
+      const primaryQuotes = async (day: string) => (market === 'otc' ? loadTpexDaily(day, signal) : ((await loadTwseDaily(day, signal))?.quotes ?? null))
+      let loaded = 1
+      const total = depth * markets.length
+      progress?.(loaded, total, `Loaded ${loaded} of about ${total} daily quote reports`)
+      const days = await previousTradingDays({ date: found.date, data: found.data }, depth, async (day) => {
+        const data = await primaryQuotes(day)
+        loaded += 1
+        progress?.(loaded, total, `Loaded ${loaded} of about ${total} daily quote reports`)
+        return data
+      })
+      const series = new Map<string, TechnicalBar[]>()
+      const add = (dayQuotes: readonly DailyQuote[]) => {
+        for (const quote of dayQuotes) {
+          const bars = series.get(quote.code) ?? []
+          bars.push({ close: quote.close, high: quote.high, low: quote.low, volume: quote.volume })
+          series.set(quote.code, bars)
+        }
+      }
+      // The other exchange's quotes for the same days, oldest needed last.
+      const others = market
+        ? days.map(() => [] as DailyQuote[])
+        : await Promise.all(
+            days.map(async ({ date: day }, index) => {
+              if (index === 0) return quotes.filter((quote) => quote.market === 'otc')
+              const dayQuotes = await loadTpexDaily(day, signal).catch((error: unknown) => {
+                notes.push(`TPEx quotes for ${day} unavailable (${errorText(error)}), so TPEx technical metrics skip that day.`)
+                return null
+              })
+              loaded += 1
+              progress?.(loaded, total, `Loaded ${loaded} of about ${total} daily quote reports`)
+              return dayQuotes ?? []
+            })
+          )
+      days.forEach(({ data }, index) => add([...data, ...others[index]]))
+      for (const [code, bars] of series) technicalValues.set(code, technicals(bars))
+      notes.push(
+        `Technical metrics use ${days.length} trading days of quotes, ${days.at(-1)!.date} to ${found.date}, as traded (not adjusted for dividends); a stock that did not trade on a day skips it.`
+      )
+      if (days.length < depth) notes.push(`Only ${days.length} trading days were found, so metrics needing more are null.`)
+    }
+
     // Industry: the company profile datasets, only when the filter is used.
     const industries = industry ? await loadIndustries(markets, signal) : null
     for (const failure of industries?.failures ?? []) {
@@ -324,6 +384,7 @@ export const screenStocksTool: Tool<Input> = {
         foreign_net: flowValue(quote, 'foreign_net'), trust_net: flowValue(quote, 'trust_net'),
         dealer_net: flowValue(quote, 'dealer_net'), institutional_net: flowValue(quote, 'institutional_net'),
         margin_change: flowValue(quote, 'margin_change'), short_change: flowValue(quote, 'short_change'),
+        ...(Object.fromEntries(TECHNICAL_METRIC_NAMES.map((metric) => [metric, technicalValues.get(quote.code)?.[metric] ?? null])) as Record<TechnicalMetric, number | null>),
         industry: industries?.industries.get(quote.code) ?? null,
       }]
     })
