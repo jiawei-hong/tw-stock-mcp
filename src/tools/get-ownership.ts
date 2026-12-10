@@ -1,10 +1,30 @@
+import {
+  type CompanyInsiders,
+  type InsiderGroup,
+  type InsiderHolder,
+  isDirector,
+  listedHolders,
+  loadInsiderHoldings,
+  loadMajorHolders,
+  type MajorHolders,
+  sumHolders,
+} from '../core/insiders.js'
 import type { Market } from '../core/market.js'
-import { type ForeignOwnership, loadOwnership, type ShareholderDistribution } from '../core/ownership.js'
+import { type ForeignOwnership, loadOwnership, type OwnershipCoverage, type ShareholderDistribution } from '../core/ownership.js'
 import { resolveSecurity } from '../core/resolve.js'
 import { type Tool, ToolError } from '../mcp/server.js'
 import { describeUnresolved } from './shared.js'
 
-type Input = { symbols: string[]; market?: Market }
+type Input = { symbols: string[]; market?: Market; insiders?: boolean }
+
+type Insiders = {
+  month: string
+  directors: InsiderGroup & { percent_of_issued: number | null }
+  all_insiders: InsiderGroup
+  major_holders: string[] | null
+  holders: InsiderHolder[]
+  holders_total: number
+}
 
 type Stock = {
   code: string
@@ -12,7 +32,68 @@ type Stock = {
   market: Market | null
   shareholder_distribution: ShareholderDistribution | null
   foreign_ownership: ForeignOwnership | null
+  insiders?: Insiders | null
 }
+
+const SCOPE = {
+  insiders: 'One month of insider holdings (董監事持股餘額), published around the 20th of the following month; date is that month (YYYY-MM).',
+  major_holders: 'Current holders of more than 10% (持股10%以上大股東), names only.',
+}
+
+/** Loads both insider datasets for the markets; failures become warnings. */
+async function loadInsiderData(markets: readonly Market[], signal: AbortSignal | undefined, warnings: string[], coverage: OwnershipCoverage[]) {
+  const label = (market: Market) => (market === 'tse' ? 'TWSE' : 'TPEx')
+  const holdings: Partial<Record<Market, Map<string, CompanyInsiders>>> = {}
+  const major: Partial<Record<Market, Map<string, MajorHolders>>> = {}
+  await Promise.all(
+    markets.flatMap((market) => [
+      loadInsiderHoldings(market, signal).then(
+        (data) => {
+          holdings[market] = data
+          const months = [...data.values()].map((company) => company.month).sort()
+          if (months.length) coverage.push({ dataset: 'insiders', market, date: months.at(-1)!, scope: SCOPE.insiders, records: data.size })
+        },
+        (error: unknown) => warnings.push(`${label(market)} insider holdings unavailable: ${error instanceof Error ? error.message : String(error)}`)
+      ),
+      loadMajorHolders(market, signal).then(
+        (data) => {
+          major[market] = data
+          const dates = [...data.values()].flatMap((entry) => entry.date ?? []).sort()
+          if (dates.length) coverage.push({ dataset: 'major_holders', market, date: dates.at(-1)!, scope: SCOPE.major_holders, records: data.size })
+        },
+        (error: unknown) => warnings.push(`${label(market)} major holders unavailable: ${error instanceof Error ? error.message : String(error)}`)
+      ),
+    ])
+  )
+  return { holdings, major }
+}
+
+function summariseInsiders(company: CompanyInsiders, majorHolders: MajorHolders | null | undefined, issuedShares: number | null): Insiders {
+  const directors = sumHolders(company.holders.filter(isDirector))
+  return {
+    month: company.month,
+    directors: {
+      ...directors,
+      percent_of_issued: issuedShares ? Math.round((directors.shares / issuedShares) * 10_000) / 100 : null,
+    },
+    all_insiders: sumHolders(company.holders),
+    major_holders: majorHolders === null ? null : (majorHolders?.names ?? []),
+    holders: listedHolders(company.holders),
+    holders_total: company.holders.length,
+  }
+}
+
+const insiderGroupSchema = (description: string) => ({
+  type: 'object',
+  description,
+  properties: {
+    people: { type: 'integer', description: 'Distinct names' },
+    shares: { type: 'number' },
+    pledged_shares: { type: 'number', description: '設質股數' },
+    pledge_percent: { type: ['number', 'null'], description: 'pledged_shares / shares x 100 (質押比)' },
+    related_shares: { type: 'number', description: 'Held by their spouses, minor children and nominees' },
+  },
+})
 
 const nullableNumber = { type: ['number', 'null'] } as const
 
@@ -35,8 +116,10 @@ export const getOwnershipTool: Tool<Input> = {
     'shareholder_distribution is the TDCC 集保戶股權分散表: holders, shares and percent of TDCC custody shares in each of 15 holding tiers (1-999 shares up to over 1,000,000 shares), plus over_1000_lots (千張大戶), over_400_lots (400張大戶) and up_to_50_lots (50 lots or fewer, usually read as retail); 1 lot = 1,000 shares.',
     'TDCC publishes only the latest weekly snapshot (see coverage), so week-over-week changes are not available here.',
     'foreign_ownership (外資及陸資持股) is the latest trading day\'s shares held by foreign and mainland investors, as a percent of issued shares, with the legal ceiling and the room left under it. TPEx publishes it for stocks only, not ETFs. For daily foreign buying and selling use get_institutional_trading.',
-    'All quantities are shares. If one source is unavailable the other part is still returned and warnings says why.',
-    'Sources: TDCC open data (weekly), TWSE / TPEx foreign ownership reports (daily).',
+    'With insiders: true, insiders adds the month\'s insider holdings (董監事持股, MOPS, published around the 20th of the next month): directors\' and supervisors\' combined shares, percent of issued shares and pledge ratio (董監持股比例, 董監質押比), the same for every insider (directors, officers and holders of over 10%), the names of current holders of over 10% (大股東), and the largest holders with their roles and pledges.',
+    'For insiders\' declared share transfers (申報轉讓) use get_market_events with kind insider_transfer.',
+    'All quantities are shares. If one source is unavailable the other parts are still returned and warnings says why.',
+    'Sources: TDCC open data (weekly), TWSE / TPEx foreign ownership reports (daily), MOPS insider open data (monthly; major holders daily).',
   ].join(' '),
   inputSchema: {
     type: 'object',
@@ -49,6 +132,7 @@ export const getOwnershipTool: Tool<Input> = {
         description: 'Codes or exact names, e.g. ["2330", "鴻海"]. Up to 20.',
       },
       market: { type: 'string', enum: ['tse', 'otc'], description: 'Omit to detect automatically.' },
+      insiders: { type: 'boolean', default: false, description: 'Add insider holdings and pledges (two more downloads of a few MB per exchange).' },
     },
     required: ['symbols'],
     additionalProperties: false,
@@ -113,6 +197,44 @@ export const getOwnershipTool: Tool<Input> = {
               },
               required: ['date', 'issued_shares', 'foreign_shares', 'foreign_percent', 'limit_percent', 'remaining_shares'],
             },
+            insiders: {
+              type: ['object', 'null'],
+              description: 'Only with insiders: true; null when the company files no insider holdings (ETFs) or the dataset is unavailable',
+              properties: {
+                month: { type: 'string', description: 'YYYY-MM the holdings are for' },
+                directors: {
+                  ...insiderGroupSchema('Directors and supervisors filing for themselves (legal-person directors included, their representatives not)'),
+                  properties: {
+                    ...insiderGroupSchema('').properties,
+                    percent_of_issued: { type: ['number', 'null'], description: 'shares / issued shares x 100 (董監持股比例), when the foreign ownership report gives issued shares' },
+                  },
+                },
+                all_insiders: insiderGroupSchema('Every insider: directors, their representatives, officers and holders of over 10%'),
+                major_holders: {
+                  type: ['array', 'null'],
+                  items: { type: 'string' },
+                  description: 'Current holders of more than 10% (大股東); null if that dataset is unavailable',
+                },
+                holders: {
+                  type: 'array',
+                  description: 'The 25 largest insiders by shares, then any others with pledged shares',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      name: { type: 'string' },
+                      roles: { type: 'array', items: { type: 'string' }, description: 'As filed, e.g. 董事長本人, 董事之法人代表人, 總經理本人, 大股東本人' },
+                      shares_at_election: { type: ['number', 'null'] },
+                      shares: { type: ['number', 'null'] },
+                      pledged_shares: { type: ['number', 'null'] },
+                      pledged_percent: { type: ['number', 'null'] },
+                      related_shares: { type: ['number', 'null'] },
+                      related_pledged_shares: { type: ['number', 'null'] },
+                    },
+                  },
+                },
+                holders_total: { type: 'integer' },
+              },
+            },
           },
           required: ['code', 'market', 'shareholder_distribution', 'foreign_ownership'],
         },
@@ -123,7 +245,7 @@ export const getOwnershipTool: Tool<Input> = {
         items: {
           type: 'object',
           properties: {
-            dataset: { type: 'string', enum: ['shareholder_distribution', 'foreign_ownership'] },
+            dataset: { type: 'string', enum: ['shareholder_distribution', 'foreign_ownership', 'insiders', 'major_holders'] },
             market: { type: ['string', 'null'], enum: ['tse', 'otc', null] },
             date: { type: 'string' },
             scope: { type: 'string' },
@@ -142,7 +264,7 @@ export const getOwnershipTool: Tool<Input> = {
   },
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
-  async run({ symbols, market }, { signal }) {
+  async run({ symbols, market, insiders = false }, { signal }) {
     const unresolved: { input: string; reason: string }[] = []
     const wanted: { input: string; code: string; name: string | null; market: Market | null; markets: Market[] }[] = []
 
@@ -161,14 +283,20 @@ export const getOwnershipTool: Tool<Input> = {
     if (!wanted.length) return { stocks: [], coverage: [], unresolved, warnings: [] }
 
     const markets = (['tse', 'otc'] as const).filter((target) => wanted.some((entry) => entry.markets.includes(target)))
+    const insiderWarnings: string[] = []
+    const insiderCoverage: OwnershipCoverage[] = []
     let loaded
+    let insiderData
     try {
-      loaded = await loadOwnership(markets, signal)
+      ;[loaded, insiderData] = await Promise.all([
+        loadOwnership(markets, signal),
+        insiders ? loadInsiderData(markets, signal, insiderWarnings, insiderCoverage) : null,
+      ])
     } catch (error) {
       throw new ToolError(`${error instanceof Error ? error.message : String(error)}. Retry later.`)
     }
 
-    const warnings = [...loaded.warnings]
+    const warnings = [...loaded.warnings, ...insiderWarnings]
     const stocks: Stock[] = []
     for (const entry of wanted) {
       const distribution = loaded.distributions?.get(entry.code) ?? null
@@ -197,14 +325,26 @@ export const getOwnershipTool: Tool<Input> = {
         const hint = entry.markets.includes('otc') ? ' (TPEx publishes it for stocks only, not ETFs)' : ''
         warnings.push(`${entry.code}: not in the ${reports} foreign ownership report${hint}.`)
       }
-      stocks.push({
+      const stock: Stock = {
         code: entry.code,
         name: entry.name ?? found?.row?.name ?? null,
         market: entry.market ?? found?.market ?? null,
         shareholder_distribution: distribution,
         foreign_ownership: foreign,
-      })
+      }
+      if (insiderData) {
+        const hit = entry.markets.map((target) => ({ target, company: insiderData.holdings[target]?.get(entry.code) })).find((candidate) => candidate.company)
+        const majorTarget = hit?.target ?? stock.market
+        const majorSource = majorTarget ? insiderData.major[majorTarget] : undefined
+        stock.insiders = hit?.company
+          ? summariseInsiders(hit.company, majorSource ? majorSource.get(entry.code) : null, foreign?.issued_shares ?? null)
+          : null
+        if (!hit && entry.markets.every((target) => insiderData.holdings[target])) {
+          warnings.push(`${entry.code}: no insider holdings filed (ETFs and other funds have none).`)
+        }
+      }
+      stocks.push(stock)
     }
-    return { stocks, coverage: loaded.coverage, unresolved, warnings }
+    return { stocks, coverage: [...loaded.coverage, ...insiderCoverage], unresolved, warnings }
   },
 }

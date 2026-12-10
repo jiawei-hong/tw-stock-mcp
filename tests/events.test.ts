@@ -9,9 +9,11 @@ import {
   parseDividends,
   parseHalts,
   parseHolidays,
+  parseInsiderTransfers,
   parseListings,
   parseMarginSuspensions,
   parseShareholderMeetings,
+  parseUntransferred,
   resetEventsCache,
   tableRows,
 } from '../src/core/events.js'
@@ -203,6 +205,55 @@ const tpexApplicant = {
 }
 
 describe('parsing the newer event kinds', () => {
+  it('reads declared insider transfers from both exchanges, dated by their valid period', () => {
+    // Real t187ap12_L and mopsfin_t187ap12_O rows (filed 2026-12-09).
+    const twse = {
+      出表日期: '1151209', 公司代號: '1598', 公司名稱: '岱宇', 申報人身分: '董事本人', 姓名: '陳明男', '預定轉讓方式及股數-轉讓方式': '贈與',
+      '預定轉讓方式及股數-轉讓股數': '', 每日於盤中交易最大得轉讓股數: '', 受讓人: '陳柏瑋', '目前持有股數-自有持股': '680028',
+      '目前持有股數-保留運用決定權信託股數': '0', '預定轉讓總股數-自有持股': '130000', '預定轉讓總股數-保留運用決定權信託股數': '0',
+      '預定轉讓後持股-自有持股': '550028', '預定轉讓後持股-保留運用決定權信託股數': '0', 有效轉讓期間: '1151209~1151211',
+    }
+    const tpex = {
+      Date: '1151209', SecuritiesCompanyCode: '6175', CompanyName: '立敦', 申請人身分: '董事本人', 姓名: '吳志銘', '預定轉讓方式及股數-轉讓方式': '一般交易',
+      '預定轉讓方式及股數-轉讓股數': '', 每日於盤中交易最大得轉讓股數: '9400', 受讓人: '', '目前持有股數-自有持股': '470701',
+      '目前持有股數-保留運用決定權信託股數': '1000', '預定轉讓總股數-自有持股': '94000', '預定轉讓總股數-保留運用決定權信託股數': '0',
+      '預定轉讓後持股-自有持股': '376701', '預定轉讓後持股-保留運用決定權信託股數': '1000', 有效轉讓期間: '1151210~1151216',
+    }
+    expect(parseInsiderTransfers([twse], 'tse')).toEqual([{
+      kind: 'insider_transfer', date: '2026-12-09', end_date: '2026-12-11', code: '1598', name: '岱宇', market: 'tse',
+      details: {
+        status: 'declared', filed_on: '2026-12-09', holder: '陳明男', role: '董事本人', method: '贈與', transferee: '陳柏瑋',
+        shares: 130000, holding_before: 680028, holding_after: 550028, max_daily_on_market: null,
+      },
+    }])
+    expect(parseInsiderTransfers([tpex], 'otc')).toEqual([expect.objectContaining({
+      date: '2026-12-10', end_date: '2026-12-16', code: '6175', market: 'otc',
+      details: expect.objectContaining({ role: '董事本人', method: '一般交易', transferee: null, holding_before: 471701, holding_after: 377701, max_daily_on_market: 9400 }),
+    })])
+  })
+
+  it('reads declared transfers left undone, skipping the blank row TPEx sends when there are none', () => {
+    // Real t187ap13_L row; TPEx drops the dashes in these keys.
+    const twse = {
+      出表日期: '1151209', 公司代號: '3535', 公司名稱: '晶彩科', 申報人身分: '董事本人', 姓名: '由田新技股份有限公司',
+      '未轉讓股數-自有持股': '3000000', '未轉讓股數-保留運用決定權信託股數': '0', '目前持股-自有持股': '8971272', '目前持股-保留運用決定權信託股數': '0',
+      '原申報預定轉讓股數-自有持股': '3000000', '原申報預定轉讓股數-保留運用決定權信託股數': '0', 未轉讓理由: '股價不理想',
+    }
+    const tpexBlank = {
+      Date: '1151209', SecuritiesCompanyCode: '', CompanyName: '', 申請人身分: '', 姓名: '', 未轉讓股數自有持股: '', 未轉讓股數保留運用決定權信託股數: '',
+      目前持股自有持股: '', 目前持股保留運用決定權信託股數: '', 原申報預定轉讓股數自有持股: '', 原申報預定轉讓股數保留運用決定權信託股數: '', 未轉讓理由: '',
+    }
+    expect(parseUntransferred([twse], 'tse')).toEqual([{
+      kind: 'insider_transfer', date: '2026-12-09', end_date: null, code: '3535', name: '晶彩科', market: 'tse',
+      details: {
+        status: 'not_transferred', filed_on: '2026-12-09', holder: '由田新技股份有限公司', role: '董事本人',
+        shares: 3000000, declared_shares: 3000000, holding: 8971272, reason: '股價不理想',
+      },
+    }])
+    expect(parseUntransferred([tpexBlank], 'otc')).toEqual([])
+    expect(parseUntransferred([{ ...tpexBlank, SecuritiesCompanyCode: '6175', CompanyName: '立敦', 未轉讓股數自有持股: '5000' }], 'otc')[0].details).toMatchObject({ shares: 5000, declared_shares: null })
+  })
+
   it('reads rwd tables into rows keyed by field, with the title', () => {
     expect(tableRows(twseNotetrans)[0]).toMatchObject({ 證券代號: '3051', 標題: twseNotetrans.title })
     expect(tableRows({ stat: '很抱歉，沒有符合條件的資料!' })).toEqual([])

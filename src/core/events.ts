@@ -19,9 +19,11 @@ export type EventKind =
   | 'day_trade_suspension'
   | 'shareholder_meeting'
   | 'listing'
+  | 'insider_transfer'
 export const EVENT_KINDS: readonly EventKind[] = [
   'holiday', 'dividend', 'disposition', 'attention', 'halt',
   'disposition_watch', 'altered_trading', 'margin_suspension', 'day_trade_suspension', 'shareholder_meeting', 'listing',
+  'insider_transfer',
 ]
 
 export type MarketEvent = {
@@ -397,6 +399,79 @@ export function parseListings(rows: Row[], market: Market, today: string): Marke
   })
 }
 
+/** Own shares plus shares in a trust with retained discretion (保留運用決定權信託). */
+function ownAndTrust(row: Row, key: string): number | null {
+  const own = strictNumber(cell(row, `${key}自有持股`))
+  const trust = strictNumber(cell(row, `${key}保留運用決定權信託股數`))
+  return own === null && trust === null ? null : (own ?? 0) + (trust ?? 0)
+}
+
+/** TWSE keys are Chinese with dashes ("目前持有股數-自有持股"); TPEx uses English for the company columns and drops some dashes. */
+function insiderRow(row: Row): { code: string; name: string; filed: string | null; role: string; holder: string; row: Row } {
+  const plain = Object.fromEntries(Object.entries(row).map(([key, value]) => [key.trim().replaceAll('-', ''), value]))
+  return {
+    code: (cell(plain, '公司代號') || cell(plain, 'SecuritiesCompanyCode')).toUpperCase(),
+    name: cell(plain, '公司名稱') || cell(plain, 'CompanyName'),
+    filed: marketDate(cell(plain, '出表日期') || cell(plain, 'Date')),
+    role: cell(plain, '申報人身分') || cell(plain, '申請人身分'),
+    holder: cell(plain, '姓名'),
+    row: plain,
+  }
+}
+
+/**
+ * 內部人持股轉讓事前申報 (t187ap12_L / mopsfin_t187ap12_O): transfers declared on the
+ * latest filing day, dated by their valid period (有效轉讓期間 "1151209~1151211").
+ */
+export function parseInsiderTransfers(rows: Row[], market: Market): MarketEvent[] {
+  return rows.flatMap((raw): MarketEvent[] => {
+    const { code, name, filed, role, holder, row } = insiderRow(raw)
+    const [start, end] = rocDates(cell(row, '有效轉讓期間'))
+    const date = start ?? filed
+    if (!code || !date) return []
+    return [{
+      kind: 'insider_transfer', date, end_date: end ?? null, code, name, market,
+      details: {
+        status: 'declared',
+        filed_on: filed,
+        holder: holder || null,
+        role: role || null,
+        method: cell(row, '預定轉讓方式及股數轉讓方式') || null,
+        transferee: cell(row, '受讓人') || null,
+        shares: ownAndTrust(row, '預定轉讓總股數'),
+        holding_before: ownAndTrust(row, '目前持有股數'),
+        holding_after: ownAndTrust(row, '預定轉讓後持股'),
+        max_daily_on_market: positive(cell(row, '每日於盤中交易最大得轉讓股數')),
+      },
+    }]
+  })
+}
+
+/**
+ * 內部人持股轉讓事後申報 of transfers not carried out (t187ap13_L /
+ * mopsfin_t187ap13_O): declared shares left untransferred when the period ended,
+ * with the reason. TPEx sends a row of blanks when there are none.
+ */
+export function parseUntransferred(rows: Row[], market: Market): MarketEvent[] {
+  return rows.flatMap((raw): MarketEvent[] => {
+    const { code, name, filed, role, holder, row } = insiderRow(raw)
+    if (!code || !filed) return []
+    return [{
+      kind: 'insider_transfer', date: filed, end_date: null, code, name, market,
+      details: {
+        status: 'not_transferred',
+        filed_on: filed,
+        holder: holder || null,
+        role: role || null,
+        shares: ownAndTrust(row, '未轉讓股數'),
+        declared_shares: ownAndTrust(row, '原申報預定轉讓股數'),
+        holding: ownAndTrust(row, '目前持股'),
+        reason: cell(row, '未轉讓理由') || null,
+      },
+    }]
+  })
+}
+
 type Source = {
   kind: EventKind
   market: Market | null
@@ -431,6 +506,10 @@ const SOURCES: Source[] = [
   { kind: 'shareholder_meeting', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/t187ap41_O', scope: 'Meetings of the current calendar year, held and announced.', parse: (rows) => parseShareholderMeetings(rows, 'otc') },
   { kind: 'listing', market: 'tse', url: 'https://www.twse.com.tw/rwd/zh/company/applylisting?response=json', scope: 'Every TWSE listing application since 2000, with its milestones.', extract: tableRows, parse: (rows) => parseListings(rows, 'tse', taipeiToday()) },
   { kind: 'listing', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/tpex_esb_applicant_companies', scope: 'Recent TPEx listing applications (about the last nine months), with their milestones.', parse: (rows) => parseListings(rows, 'otc', taipeiToday()) },
+  { kind: 'insider_transfer', market: 'tse', url: 'https://openapi.twse.com.tw/v1/opendata/t187ap12_L', scope: 'Transfers declared on the latest filing day only.', parse: (rows) => parseInsiderTransfers(rows, 'tse') },
+  { kind: 'insider_transfer', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap12_O', scope: 'Transfers declared on the latest filing day only.', parse: (rows) => parseInsiderTransfers(rows, 'otc') },
+  { kind: 'insider_transfer', market: 'tse', url: 'https://openapi.twse.com.tw/v1/opendata/t187ap13_L', scope: 'Declared transfers reported as not carried out, latest filing day only.', parse: (rows) => parseUntransferred(rows, 'tse') },
+  { kind: 'insider_transfer', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap13_O', scope: 'Declared transfers reported as not carried out, latest filing day only.', parse: (rows) => parseUntransferred(rows, 'otc') },
 ]
 
 const TTL_MS = 30 * 60_000
