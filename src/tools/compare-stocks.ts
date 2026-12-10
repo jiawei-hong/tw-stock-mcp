@@ -1,3 +1,5 @@
+import { adjustmentsBetween, cumulativeFactor } from '../core/adjust.js'
+import { type ExDividend, loadExDividendYears } from '../core/dividends.js'
 import { type Fundamentals, loadFundamentals } from '../core/fundamentals.js'
 import { type Market, MARKETS, normaliseCode } from '../core/market.js'
 import { type ForeignOwnershipReport, loadForeignOwnership } from '../core/ownership.js'
@@ -22,6 +24,9 @@ const METRICS = [
   'return_1m_percent',
   'return_3m_percent',
   'return_1y_percent',
+  'total_return_1m_percent',
+  'total_return_3m_percent',
+  'total_return_1y_percent',
   'pe_ratio',
   'pb_ratio',
   'dividend_yield_percent',
@@ -41,6 +46,9 @@ type Row = {
   return_1m_percent: number | null
   return_3m_percent: number | null
   return_1y_percent: number | null
+  total_return_1m_percent: number | null
+  total_return_3m_percent: number | null
+  total_return_1y_percent: number | null
   pe_ratio: number | null
   pb_ratio: number | null
   dividend_yield_percent: number | null
@@ -95,9 +103,9 @@ export const compareStocksTool: Tool<Input> = {
   name: 'compare_stocks',
   title: 'Compare Taiwan stocks side by side',
   description: [
-    'Compare 2-10 Taiwan stocks side by side in one call, mixing TWSE (上市) and TPEx (上櫃) freely: latest close, 1M / 3M / 1Y price return, P/E, P/B, dividend yield, latest monthly revenue YoY, gross / operating / net margin from the latest quarterly report, and foreign ownership %.',
+    'Compare 2-10 Taiwan stocks side by side in one call, mixing TWSE (上市) and TPEx (上櫃) freely: latest close, 1M / 3M / 1Y price return and total return, P/E, P/B, dividend yield, latest monthly revenue YoY, gross / operating / net margin from the latest quarterly report, and foreign ownership %.',
     'Use this instead of calling get_stock_overview or get_fundamentals once per stock: it reads full-market snapshots, so its cost does not grow with the number of stocks, and `summary` already gives the highest, lowest and median of every metric, so no arithmetic is needed.',
-    'Returns are price returns between end-of-day closes, not adjusted for dividends, stock dividends or splits. Each starts at the last trading day on or before the same date 1, 3 or 12 months before the latest close; `as_of` gives the dates every source covers, per market.',
+    'return_* are price returns between end-of-day closes; total_return_* also count cash and stock dividends and rights, reinvested on the ex-day (the exchanges\' ex-dividend reference prices). Each starts at the last trading day on or before the same date 1, 3 or 12 months before the latest close; `as_of` gives the dates every source covers, per market.',
     'Margins are year to date through margins_period, as Taiwan income statements are cumulative. Prices are TWD.',
     'Accepts codes ("2330", "6488.TWO") or exact names ("台積電"). Inputs that cannot be resolved are listed in `unresolved` with suggestions. A missing value is null with the reason in `notes`; a source that failed is named in `warnings` and the rest is still returned.',
     'End-of-day data only: use get_quote for intraday prices, get_stock_overview for one stock in depth.',
@@ -133,6 +141,9 @@ export const compareStocksTool: Tool<Input> = {
             return_1m_percent: { ...nullableNumber, description: 'Price return, %, from the close on as_of.return_1m_start to `close`' },
             return_3m_percent: { ...nullableNumber, description: 'Price return, %, from the close on as_of.return_3m_start' },
             return_1y_percent: { ...nullableNumber, description: 'Price return, %, from the close on as_of.return_1y_start' },
+            total_return_1m_percent: { ...nullableNumber, description: 'Total return, %, over the same days as return_1m_percent: dividends and rights reinvested on the ex-day' },
+            total_return_3m_percent: { ...nullableNumber, description: 'Total return, %, over the same days as return_3m_percent' },
+            total_return_1y_percent: { ...nullableNumber, description: 'Total return, %, over the same days as return_1y_percent' },
             pe_ratio: { ...nullableNumber, description: 'Price / EPS of the latest four quarters; null when earnings are not positive' },
             pb_ratio: nullableNumber,
             dividend_yield_percent: { ...nullableNumber, description: 'Latest annual dividend / close, %; above 20% is usually a one-off distribution (see warnings)' },
@@ -292,6 +303,19 @@ export const compareStocksTool: Tool<Input> = {
       if (report) foreign[target] = report
     }
 
+    // Ex-dividend days from the earliest start to the latest close, one table per calendar year.
+    // The two exchanges are different hosts, so both load at once.
+    const exDividends: Partial<Record<Market, Map<string, ExDividend[]>>> = {}
+    await Promise.all(
+      markets.map(async (target) => {
+        const prices = snapshots[target]
+        const starts = Object.values(prices?.starts ?? {}).flatMap((start) => (start ? [start.date] : [])).sort()
+        if (!prices?.latest || !starts.length) return
+        const table = await section(`${LABEL[target]} ex-dividend table (for total returns)`, () => loadExDividendYears(target, starts[0], prices.latest!.date, signal))
+        if (table) exDividends[target] = table
+      })
+    )
+
     const stocks: Row[] = listed.map((entry) => {
       const prices = snapshots[entry.market]
       const latest = prices?.latest?.closes.get(entry.code)
@@ -299,6 +323,14 @@ export const compareStocksTool: Tool<Input> = {
       const priceReturn = (horizon: Horizon) => {
         const start = prices?.starts[horizon]?.closes.get(entry.code)
         return close === null || !start ? null : round((close / start.close - 1) * 100)
+      }
+      const totalReturn = (horizon: Horizon) => {
+        const start = prices?.starts[horizon]
+        const startClose = start?.closes.get(entry.code)
+        const table = exDividends[entry.market]
+        if (close === null || !start || !startClose || !table || !prices?.latest) return null
+        const factor = cumulativeFactor(adjustmentsBetween(table.get(entry.code) ?? [], start.date, prices.latest.date))
+        return round((close / (startClose.close * factor) - 1) * 100)
       }
       const company = fundamentals.get(entry.code)
       const valuation = company?.valuation ?? null
@@ -312,6 +344,9 @@ export const compareStocksTool: Tool<Input> = {
         return_1m_percent: priceReturn('1m'),
         return_3m_percent: priceReturn('3m'),
         return_1y_percent: priceReturn('1y'),
+        total_return_1m_percent: totalReturn('1m'),
+        total_return_3m_percent: totalReturn('3m'),
+        total_return_1y_percent: totalReturn('1y'),
         pe_ratio: valuation?.pe_ratio && valuation.pe_ratio > 0 ? valuation.pe_ratio : null,
         pb_ratio: valuation?.pb_ratio ?? null,
         dividend_yield_percent: valuation?.dividend_yield_percent ?? null,
@@ -351,7 +386,7 @@ export const compareStocksTool: Tool<Input> = {
     }
     if (windows.size) {
       notes.push(
-        'Returns are price returns between closing prices, not adjusted for cash or stock dividends, splits or capital changes, so they understate total return for dividend payers.'
+        'return_* are price returns between closing prices; total_return_* add cash and stock dividends and rights, reinvested on each ex-day at the exchange\'s reference price.'
       )
       for (const [window, targets] of windows) {
         notes.push(`${targets.map((target) => LABEL[target]).join(' and ')} closes: ${window} (each start is the last trading day on or before the same date 1, 3 or 12 months earlier).`)
