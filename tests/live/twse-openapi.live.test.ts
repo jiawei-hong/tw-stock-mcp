@@ -1,3 +1,4 @@
+import { parseAnnouncements } from '../../src/core/announcements.js'
 import { parseDistributions } from '../../src/core/dividends.js'
 import { parseAttention, parseDispositions, parseDividends, parseHalts, parseHolidays } from '../../src/core/events.js'
 import { parseIncome, parseRevenue } from '../../src/core/fundamentals.js'
@@ -89,5 +90,18 @@ describe('openapi.twse.com.tw', () => {
     const tsmc = parseDistributions(rows.filter((row) => row['公司代號'] === '2330'))
     expect(tsmc.length, '2330 distributions').toBeGreaterThan(0)
     expect(tsmc[0].cash_dividend, '2330 latest cash dividend').toBeGreaterThan(0)
+  })
+
+  test('opendata/t187ap04_L (material announcements)', async () => {
+    // One day of filings, the previous day's; a day without filings may be an empty array.
+    const data = await getJson(`${BASE}/opendata/t187ap04_L`)
+    expect(Array.isArray(data), 'response is a JSON array').toBe(true)
+    // TWSE names the subject "主旨 " with a trailing space; the parser trims keys.
+    const rows = (data as Row[]).map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [key.trim(), value])))
+    expect(missingKeys(rows, ['出表日期', '發言日期', '發言時間', '公司代號', '公司名稱', '主旨', '符合條款', '事實發生日', '說明'])).toEqual([])
+    expect(rows.filter((row) => !marketDate(row['發言日期']) || !/^\d{5,6}$/.test(String(row['發言時間']))).slice(0, 3), 'rows without an ROC date and HHMMSS time').toEqual([])
+    const parsed = parseAnnouncements(data as Row[], 'tse')
+    expect(parsed.announcements.length).toBe(rows.length)
+    if (rows.length) expect(parsed.asOf, 'compiled date').not.toBeNull()
   })
 })

@@ -1,4 +1,5 @@
 import { compareStocksTool } from './compare-stocks.js'
+import { getAnnouncementsTool } from './get-announcements.js'
 import { getDayTradingTool } from './get-day-trading.js'
 import { getFundamentalsTool } from './get-fundamentals.js'
 import { getHistoryTool } from './get-history.js'
@@ -29,6 +30,7 @@ export const tools = [
   getInstitutionalTool,
   getMarginTradingTool,
   getDayTradingTool,
+  getAnnouncementsTool,
   getMarketEventsTool,
   getMarketIndexTool,
   getIndexHistoryTool,

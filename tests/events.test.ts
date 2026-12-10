@@ -1,3 +1,4 @@
+import { resetAnnouncementsCache } from '../src/core/announcements.js'
 import { resetDailyQuotesCache } from '../src/core/daily-quotes.js'
 import {
   parseAttention,
@@ -156,7 +157,7 @@ describe('get_stock_overview', () => {
   const context = { signal: new AbortController().signal }
 
   beforeEach(() => {
-    for (const reset of [resetEventsCache, resetSecurityCache, resetHistoryCache, resetInstitutionalCache, resetFundamentalsCache, resetDailyQuotesCache]) reset()
+    for (const reset of [resetEventsCache, resetAnnouncementsCache, resetSecurityCache, resetHistoryCache, resetInstitutionalCache, resetFundamentalsCache, resetDailyQuotesCache]) reset()
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-11-15T04:00:00Z'))
   })
@@ -171,7 +172,17 @@ describe('get_stock_overview', () => {
       'openapi.tdcc.com.tw': () => tdccRecords,
       'mis.twse.com.tw': misRoute([misRow()]),
       'www.twse.com.tw': () => new Response('busy', { status: 403 }),
-      'openapi.twse.com.tw': (url) => (url.pathname.endsWith('TWT48U_ALL') ? [twseDividend] : []),
+      'openapi.twse.com.tw': (url) => {
+        if (url.pathname.endsWith('TWT48U_ALL')) return [twseDividend]
+        if (url.pathname.endsWith('t187ap04_L')) {
+          return [
+            { 出表日期: '1151115', 發言日期: '1151114', 發言時間: '93000', 公司代號: '2330', 公司名稱: '台積電', '主旨 ': '公告董事會決議', 說明: '...' },
+            { 出表日期: '1151115', 發言日期: '1151114', 發言時間: '173000', 公司代號: '2330', 公司名稱: '台積電', '主旨 ': '澄清媒體報導', 說明: '...' },
+            { 出表日期: '1151115', 發言日期: '1151114', 發言時間: '100000', 公司代號: '2317', 公司名稱: '鴻海', '主旨 ': '其他公司', 說明: '...' },
+          ]
+        }
+        return []
+      },
     })
     const result = await getStockOverviewTool.run({ symbol: '台積電' }, context)
 
@@ -182,6 +193,10 @@ describe('get_stock_overview', () => {
       institutional: null,
       fundamentals: null,
       events: [{ kind: 'dividend', date: '2026-12-04' }],
+      announcements: [
+        { date: '2026-11-14', time: '17:30:00', subject: '澄清媒體報導' },
+        { date: '2026-11-14', time: '09:30:00', subject: '公告董事會決議' },
+      ],
     })
     const warnings = result.warnings as string[]
     expect(warnings.some((warning) => warning.startsWith('Price summary unavailable: Cannot load TSE history for 2330'))).toBe(true)
