@@ -14,6 +14,7 @@ import { getMarketOverviewTool } from './get-market-overview.js'
 import { getOwnershipTool } from './get-ownership.js'
 import { getQuoteTool } from './get-quote.js'
 import { getRevenueHistoryTool } from './get-revenue-history.js'
+import { getSectorPerformanceTool } from './get-sector-performance.js'
 import { getStockOverviewTool } from './get-stock-overview.js'
 import { screenStocksTool } from './screen-stocks.js'
 import { searchSecurityTool } from './search-security.js'
@@ -38,5 +39,6 @@ export const tools = [
   getMarketOverviewTool,
   getMarketMoversTool,
   getFuturesPositioningTool,
+  getSectorPerformanceTool,
   screenStocksTool,
 ]

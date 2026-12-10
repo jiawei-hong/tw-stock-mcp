@@ -301,7 +301,7 @@ export const getFuturesPositioningTool: Tool<Input> = {
       warnings,
     }
     if (days > 1) {
-      if (shown.length < days) warnings.push(`Only ${shown.length} trading days with TAIFEX data in the window, not ${days}.`)
+      if (shown.length < days) warnings.push(`Only ${shown.length} trading day${shown.length === 1 ? '' : 's'} with TAIFEX data in the window, not ${days}.`)
       result.series = shown.map((day) => {
         const quoteOn = quotes?.get(day)?.regular.close ?? null
         return {
