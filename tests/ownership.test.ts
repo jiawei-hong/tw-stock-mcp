@@ -1,3 +1,4 @@
+import { resetInsidersCache } from '../src/core/insiders.js'
 import {
   parseForeignOwnership,
   parseShareholderDistribution,
@@ -5,6 +6,7 @@ import {
 } from '../src/core/ownership.js'
 import { resetSecurityCache } from '../src/core/securities.js'
 import { getOwnershipTool } from '../src/tools/get-ownership.js'
+import { tpexInsiders, tpexMajorHolders, twseInsiders, twseMajorHolders } from './data/insiders.js'
 import { stubFetch, tdccRecords } from './fixtures.js'
 
 // Real TDCC open data 1-5 rows (資料日期 2026-11-20): space-padded codes, a BOM
@@ -140,6 +142,7 @@ describe('get_ownership', () => {
   beforeEach(() => {
     resetOwnershipCache()
     resetSecurityCache()
+    resetInsidersCache()
   })
 
   afterEach(() => {
@@ -207,6 +210,54 @@ describe('get_ownership', () => {
         reason: 'No ownership data published for this security: TDCC has no shareholder distribution for it and the exchange foreign ownership report does not list it.',
       },
     ])
+  })
+
+  describe('with insiders', () => {
+    const insiderRoutes = {
+      ...routes,
+      'openapi.twse.com.tw': (url: URL) => (url.pathname.endsWith('t187ap11_L') ? twseInsiders : twseMajorHolders),
+      'www.tpex.org.tw': (url: URL) =>
+        url.pathname.endsWith('mopsfin_t187ap11_O') ? tpexInsiders : url.pathname.endsWith('mopsfin_t187ap02_O') ? tpexMajorHolders : tpexReport([tpex8291, tpex6488]),
+    }
+
+    it('sums directors\' holdings against issued shares, with pledges and holders of over 10%', async () => {
+      stubFetch(insiderRoutes)
+      const result = await getOwnershipTool.run({ symbols: ['2330', '6488', '0050'], insiders: true }, context)
+      const [tsmc, gw, etf] = result.stocks as { code: string; insiders: Record<string, unknown> | null }[]
+      const directorShares = 7656724 + 1653709980 + 24472675
+      expect(tsmc.insiders).toMatchObject({
+        month: '2026-10',
+        directors: { people: 3, shares: directorShares, pledged_shares: 1600000, percent_of_issued: Math.round((directorShares / 25_932_370_067) * 10_000) / 100 },
+        all_insiders: { people: 6, pledged_shares: 1600000 + 100000 + 28000 },
+        major_holders: [],
+        holders_total: 6,
+      })
+      expect((tsmc.insiders?.holders as { name: string }[])[0].name).toBe('行政院國家發展基金管理會')
+      expect(gw.insiders).toMatchObject({
+        directors: { people: 2, shares: 847879 + 223007864, percent_of_issued: Math.round(((847879 + 223007864) / 528_113_725) * 10_000) / 100 },
+        major_holders: ['中美矽晶製品股份有限公司'],
+      })
+      expect(etf.insiders).toBeNull()
+      expect(result.warnings).toEqual(['0050: TDCC publishes no shareholder distribution for this security.', '0050: no insider holdings filed (ETFs and other funds have none).'])
+      expect((result.coverage as { dataset: string; market: string; date: string }[]).filter((entry) => entry.dataset === 'insiders' || entry.dataset === 'major_holders')).toEqual([
+        expect.objectContaining({ dataset: 'insiders', market: 'tse', date: '2026-10' }),
+        expect.objectContaining({ dataset: 'major_holders', market: 'tse', date: '2026-12-09' }),
+        expect.objectContaining({ dataset: 'insiders', market: 'otc', date: '2026-10' }),
+        expect.objectContaining({ dataset: 'major_holders', market: 'otc', date: '2026-12-10' }),
+      ])
+    })
+
+    it('leaves insiders out unless asked, and keeps the rest when the insider data is down', async () => {
+      const { calls } = stubFetch(insiderRoutes)
+      const plain = await getOwnershipTool.run({ symbols: ['2330'] }, context)
+      expect(plain.stocks).toEqual([expect.not.objectContaining({ insiders: expect.anything() })])
+      expect(calls.some((url) => url.hostname === 'openapi.twse.com.tw')).toBe(false)
+
+      stubFetch({ ...insiderRoutes, 'openapi.twse.com.tw': (url: URL) => (url.pathname.endsWith('t187ap11_L') ? new Response('down', { status: 404 }) : twseMajorHolders) })
+      const result = await getOwnershipTool.run({ symbols: ['2330'], insiders: true }, context)
+      expect(result.stocks).toEqual([expect.objectContaining({ code: '2330', insiders: null, foreign_ownership: expect.objectContaining({ foreign_percent: 67.75 }) })])
+      expect(result.warnings).toEqual([expect.stringMatching(/^TWSE insider holdings unavailable: .*HTTP 404/)])
+    })
   })
 
   it('fails with a retry hint only when every source is down', async () => {

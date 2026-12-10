@@ -52,22 +52,61 @@ export function errorDetail(error: unknown): string {
   return detail ? `${error.message} (${detail})` : error.message
 }
 
-async function getJsonOnce<T>(url: string, timeoutMs: number): Promise<T> {
+type TextRequest = { timeoutMs?: number; form?: Record<string, string>; encoding?: string }
+
+async function getTextOnce(url: string, { timeoutMs = 90_000, form, encoding = 'utf-8' }: TextRequest): Promise<string> {
   const host = new URL(url).hostname
   const wait = (lastRequest.get(host) ?? 0) + GAP_MS - Date.now()
   if (wait > 0) await delay(wait)
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
-    const body = await response.text()
+    const signal = AbortSignal.timeout(timeoutMs)
+    // A form body is sent the way src/core/http.ts requestText sends it.
+    const response = await fetch(
+      url,
+      form
+        ? { signal, method: 'POST', body: new URLSearchParams(form).toString(), headers: { 'content-type': 'application/x-www-form-urlencoded' } }
+        : { signal }
+    )
+    const body = new TextDecoder(encoding).decode(await response.arrayBuffer())
     if (!response.ok) throw new HttpError(response.status, `HTTP ${response.status} for ${url}: ${body.slice(0, 200)}`)
-    try {
-      return JSON.parse(body) as T
-    } catch {
-      throw new Error(`Response for ${url} is not JSON: ${body.slice(0, 200)}`)
-    }
+    return body
   } finally {
     lastRequest.set(host, Date.now())
   }
+}
+
+async function getJsonOnce<T>(url: string, timeoutMs: number): Promise<T> {
+  const body = await getTextOnce(url, { timeoutMs })
+  try {
+    return JSON.parse(body) as T
+  } catch {
+    throw new Error(`Response for ${url} is not JSON: ${body.slice(0, 200)}`)
+  }
+}
+
+/** Retries `attempt` on a transient failure, after RETRY_DELAYS_MS. */
+async function withRetries<T>(url: string, attempt: () => Promise<T>): Promise<T> {
+  for (let tries = 0; ; tries += 1) {
+    try {
+      return await attempt()
+    } catch (error) {
+      if (!isTransient(error)) throw error
+      if (tries >= RETRY_DELAYS_MS.length) {
+        throw new Error(`${errorDetail(error)} for ${url}, ${tries + 1} attempts`, { cause: error })
+      }
+      const pause = RETRY_DELAYS_MS[tries]
+      console.warn(`Retrying ${url} in ${pause / 1000} s after ${errorDetail(error)}`)
+      await delay(pause)
+    }
+  }
+}
+
+/**
+ * Fetches a text body (MOPS HTML, TAIFEX CSV) as requestText does: a GET, or a
+ * POST of `form`, decoded with `encoding` (default UTF-8). Retried like getJson.
+ */
+export function getText(url: string, request: TextRequest = {}): Promise<string> {
+  return withRetries(url, () => getTextOnce(url, request))
 }
 
 /**
@@ -77,19 +116,7 @@ async function getJsonOnce<T>(url: string, timeoutMs: number): Promise<T> {
  * the body on a non-2xx answer or a body that is not JSON.
  */
 export async function getJson<T = unknown>(url: string, timeoutMs = 90_000): Promise<T> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await getJsonOnce<T>(url, timeoutMs)
-    } catch (error) {
-      if (!isTransient(error)) throw error
-      if (attempt >= RETRY_DELAYS_MS.length) {
-        throw new Error(`${errorDetail(error)} for ${url}, ${attempt + 1} attempts`, { cause: error })
-      }
-      const pause = RETRY_DELAYS_MS[attempt]
-      console.warn(`Retrying ${url} in ${pause / 1000} s after ${errorDetail(error)}`)
-      await delay(pause)
-    }
-  }
+  return withRetries(url, () => getJsonOnce<T>(url, timeoutMs))
 }
 
 export const compact = (date: string) => date.replaceAll('-', '')

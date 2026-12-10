@@ -237,19 +237,65 @@ export async function requestJson<T>(
   url: string,
   options: RequestJsonOptions = {}
 ): Promise<T> {
-  const disk = options.cache ? getDiskCache() : null
-  if (disk && options.cache) {
-    const hit = await disk.read(url, options.cache)
-    if (hit !== undefined) return hit as T
-  }
-  options.onNetwork?.()
-  const data = await fetchWithRetries(url, options)
-  // The cache keeps only complete answers for the requested period; see disk-cache.ts.
-  if (disk && options.cache) await disk.write(url, options.cache, data)
-  return data as T
+  return (await cachedRequest(url, '', options, () => fetchWithRetries(url, options, parseJson))) as T
 }
 
-async function fetchWithRetries(url: string, options: RequestJsonOptions): Promise<unknown> {
+export type RequestTextOptions = RequestJsonOptions & {
+  /** A form body (application/x-www-form-urlencoded) sends a POST; without one the request is a GET. */
+  form?: Record<string, string>
+  /**
+   * The body's character encoding, as TextDecoder names it. MOPS pages and TAIFEX
+   * downloads are Big5 (MS950), which Node decodes with its built-in ICU data.
+   */
+  encoding?: string
+}
+
+/**
+ * Fetches a text body (HTML, CSV) with the same queueing, retries and opt-in disk
+ * cache as requestJson. A disk-cached text request needs a policy with `complete`,
+ * since the TWSE/TPEx JSON check cannot read text.
+ */
+export async function requestText(url: string, options: RequestTextOptions = {}): Promise<string> {
+  const body = options.form ? new URLSearchParams(options.form).toString() : ''
+  const decoder = new TextDecoder(options.encoding ?? 'utf-8')
+  const parse = async (response: Response) => decoder.decode(await response.arrayBuffer())
+  const data = await cachedRequest(url, body, options, () => fetchWithRetries(url, options, parse, body))
+  if (typeof data !== 'string') throw new Error(`Unexpected cached answer for ${getRequestContext(url)}`)
+  return data
+}
+
+async function cachedRequest(
+  url: string,
+  body: string,
+  options: RequestJsonOptions,
+  fetchFresh: () => Promise<unknown>
+): Promise<unknown> {
+  const disk = options.cache ? getDiskCache() : null
+  if (disk && options.cache) {
+    const hit = await disk.read(url, options.cache, body)
+    if (hit !== undefined) return hit
+  }
+  options.onNetwork?.()
+  const data = await fetchFresh()
+  // The cache keeps only complete answers for the requested period; see disk-cache.ts.
+  if (disk && options.cache) await disk.write(url, options.cache, data, body)
+  return data
+}
+
+async function parseJson(response: Response): Promise<unknown> {
+  const data: unknown = await response.json()
+  if (isRecord(data) && 'rtcode' in data && data.rtcode !== '0000') {
+    throw new Error(`Upstream error ${String(data.rtcode)}: ${String(data.rtmessage ?? 'unknown')}`)
+  }
+  return data
+}
+
+async function fetchWithRetries(
+  url: string,
+  options: RequestJsonOptions,
+  parse: (response: Response) => Promise<unknown>,
+  body = ''
+): Promise<unknown> {
   const maxRetries = Math.floor(
     clamp(options.maxRetries, DEFAULT_MAX_RETRIES, 0, MAX_ALLOWED_RETRIES)
   )
@@ -284,17 +330,15 @@ async function fetchWithRetries(url: string, options: RequestJsonOptions): Promi
     let wait = 0
 
     try {
-      const response = await fetch(url, { signal })
+      const response = await fetch(
+        url,
+        body
+          ? { signal, method: 'POST', body, headers: { 'content-type': 'application/x-www-form-urlencoded' } }
+          : { signal }
+      )
       responseReceived = true
       if (!response.ok) throw new HttpStatusError(response.status)
-
-      const data: unknown = await response.json()
-      if (isRecord(data) && 'rtcode' in data && data.rtcode !== '0000') {
-        throw new Error(
-          `Upstream error ${String(data.rtcode)}: ${String(data.rtmessage ?? 'unknown')}`
-        )
-      }
-      return data
+      return await parse(response)
     } catch (error) {
       options.signal?.throwIfAborted()
       lastError = error

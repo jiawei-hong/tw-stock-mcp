@@ -22,7 +22,7 @@ export const getFundamentalsTool: Tool<Input> = {
     'All amounts are TWD (converted from the exchanges\' thousands). The income statement is year-to-date (cumulative from January through the reported quarter), as filed in Taiwan.',
     'P/E uses the latest four quarters of EPS, which can lag the income statement (see earnings_period); dividend yield uses the latest annual dividend (see dividend_year and dividend_per_share). Yields above 20% are flagged in warnings because they usually reflect a one-off distribution.',
     'Optional sections via `include`: "balance_sheet" (latest quarter\'s assets, liabilities, equity, debt ratio, current ratio, ROE and ROA, both year-to-date and annualised), "dividends" (recent dividend resolutions with cash and stock per share, and ex-dividend days since January of last year) and "profile" (company profile: industry, listing and founding dates, paid-in capital in TWD, chairman, general manager, website, full and English names; no business description is published). They are left out unless asked for.',
-    'Only the latest month of revenue is published; there is no revenue history.',
+    'Only the latest month of revenue is included; for monthly revenue history use get_revenue_history.',
     'ETFs and some securities have no fundamentals; such inputs are listed in `unresolved`.',
     'Sources: TWSE / TPEx OpenAPI, refreshed daily (valuation, profile) to monthly/quarterly (revenue, financials); ex-dividend days from the TWSE / TPEx websites.',
   ].join(' '),

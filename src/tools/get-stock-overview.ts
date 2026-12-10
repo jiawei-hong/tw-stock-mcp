@@ -1,4 +1,5 @@
 import { summarise } from '../core/analysis.js'
+import { loadAnnouncements } from '../core/announcements.js'
 import { loadEvents } from '../core/events.js'
 import { loadFundamentals } from '../core/fundamentals.js'
 import { loadBarsWithReference, rangeWindow } from '../core/history.js'
@@ -30,7 +31,7 @@ export const getStockOverviewTool: Tool<Input> = {
   name: 'get_stock_overview',
   title: 'Get a one-call stock overview',
   description: [
-    'Everything about one Taiwan stock in a single call: a short company profile (industry, listing date, paid-in capital), the latest quote, a rolling 1-month price summary, fundamentals (valuation, monthly revenue, latest income statement), the latest day of institutional trading (三大法人), the latest margin balances (融資 / 融券) with their day change, foreign ownership against its legal ceiling, and events from 14 days ago to 45 days ahead (ex-dividend, disposition, attention, halts; attention notices only exist for the latest trading day, see `events_coverage`).',
+    'Everything about one Taiwan stock in a single call: a short company profile (industry, listing date, paid-in capital), the latest quote, a rolling 1-month price summary, fundamentals (valuation, monthly revenue, latest income statement), the latest day of institutional trading (三大法人), the latest margin balances (融資 / 融券) with their day change, foreign ownership against its legal ceiling, events from 14 days ago to 45 days ahead (ex-dividend, disposition and attention notices, halts, near-disposition, altered trading, margin and day-trade suspensions, shareholder meetings, insiders\' declared share transfers; attention notices only exist for the latest trading day, see `events_coverage`), and the subjects of the company\'s material announcements (重大訊息) from the latest day the exchange published.',
     'Each part states its own date: margin data is published around 21:00 Taipei, so during the trading day it is usually one trading day behind the quote.',
     'Use this first when asked about a specific stock; call the individual tools only for more detail (e.g. get_history for a longer window).',
     'Sections that fail to load are null and explained in `warnings`; the rest are still returned.',
@@ -97,6 +98,19 @@ export const getStockOverviewTool: Tool<Input> = {
         },
       },
       events: { type: 'array', items: { type: 'object' } },
+      announcements: {
+        type: ['array', 'null'],
+        description:
+          'Material announcements (重大訊息) from the latest day the exchange published, usually yesterday\'s filings, newest first. get_announcements has the full text. Empty when the company filed none that day.',
+        items: {
+          type: 'object',
+          properties: {
+            date: { type: 'string', description: 'YYYY-MM-DD filed' },
+            time: { type: ['string', 'null'], description: 'HH:MM:SS filed' },
+            subject: { type: 'string' },
+          },
+        },
+      },
       events_coverage: {
         type: 'array',
         description: 'Date range each event dataset contained (see get_market_events coverage). Attention notices cover the latest trading day only.',
@@ -105,7 +119,7 @@ export const getStockOverviewTool: Tool<Input> = {
       warnings: { type: 'array', items: { type: 'string' } },
     },
     required: [
-      'code', 'profile', 'quote', 'price_summary_1m', 'fundamentals', 'institutional', 'margin', 'foreign_ownership', 'events', 'warnings',
+      'code', 'profile', 'quote', 'price_summary_1m', 'fundamentals', 'institutional', 'margin', 'foreign_ownership', 'events', 'announcements', 'warnings',
     ],
   },
   annotations: { readOnlyHint: true, idempotentHint: false, openWorldHint: true },
@@ -182,7 +196,7 @@ export const getStockOverviewTool: Tool<Input> = {
       })
       return { profile, margin, foreignOwnership }
     }
-    const [history, fundamentals, institutional, events, extra] = await Promise.all([
+    const [history, fundamentals, institutional, events, announcements, extra] = await Promise.all([
       section('Price summary', async () => {
         if (!market) throw new Error('market unknown')
         const window = rangeWindow('1m')
@@ -205,7 +219,11 @@ export const getStockOverviewTool: Tool<Input> = {
         return row ? { date: found.date, ...row } : null
       }),
       section('Events', async () => {
-        const result = await loadEvents(['dividend', 'disposition', 'attention', 'halt'], market ? [market] : ['tse', 'otc'], signal)
+        const result = await loadEvents(
+          ['dividend', 'disposition', 'attention', 'halt', 'disposition_watch', 'altered_trading', 'margin_suspension', 'day_trade_suspension', 'shareholder_meeting', 'insider_transfer'],
+          market ? [market] : ['tse', 'otc'],
+          signal
+        )
         warnings.push(...result.warnings.map((warning) => `Events: ${warning}`))
         const from = shift(today, -14)
         const to = shift(today, 45)
@@ -213,6 +231,14 @@ export const getStockOverviewTool: Tool<Input> = {
         return result.events
           .filter((event) => event.code === code && event.date <= to && (event.end_date ?? event.date) >= from)
           .sort((left, right) => left.date.localeCompare(right.date))
+      }),
+      section('Announcements', async () => {
+        if (!market) throw new Error('market unknown')
+        const { announcements: filed } = await loadAnnouncements(market, signal)
+        return filed
+          .filter((entry) => entry.code === code)
+          .reverse()
+          .map(({ date, time, subject }) => ({ date, time, subject }))
       }),
       context(),
     ])
@@ -230,6 +256,7 @@ export const getStockOverviewTool: Tool<Input> = {
       foreign_ownership: extra.foreignOwnership,
       events: events ?? [],
       events_coverage: eventsCoverage,
+      announcements,
       warnings,
     }
   },

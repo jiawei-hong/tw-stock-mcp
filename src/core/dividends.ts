@@ -1,3 +1,4 @@
+import type { CachePolicy } from './disk-cache.js'
 import { loadDataset } from './fundamentals.js'
 import { requestJson } from './http.js'
 import { type Market, marketDate, strictNumber, taipeiToday } from './market.js'
@@ -20,6 +21,8 @@ type Row = Record<string, unknown>
 
 const DISTRIBUTIONS_PATH = 'opendata/t187ap45_L'
 const EX_DIVIDENDS_TTL_MS = 60 * 60_000
+/** TWT49U refuses earlier start dates ("查詢開始日期小於92年5月5日"). */
+const TWSE_EX_DIVIDENDS_START = '2003-05-05'
 
 export type DividendDistribution = {
   /** Year of the earnings being distributed. */
@@ -222,16 +225,48 @@ export function resetDividendsCache(): void {
 }
 
 /** Every ex-dividend / ex-rights day on one market within the window, indexed by code. */
-export function loadExDividends(market: Market, window: { start: string; end: string }, signal?: AbortSignal) {
+export function loadExDividends(market: Market, window: { start: string; end: string }, signal?: AbortSignal, cache?: CachePolicy) {
   const url = exDividendsUrl(market, window)
   const hit = exCache.get(url)
   if (hit && hit.expiresAt > Date.now()) return hit.value
-  const value = requestJson<unknown>(url, { signal, timeoutMs: 30_000 }).then(
+  const value = requestJson<unknown>(url, { signal, timeoutMs: 60_000, cache }).then(
     market === 'tse' ? parseTwseExDividends : parseTpexExDividends
   )
   exCache.set(url, { expiresAt: Date.now() + EX_DIVIDENDS_TTL_MS, value })
   value.catch(() => exCache.delete(url))
   return value
+}
+
+/** A table answer with rows on either exchange. */
+function hasExRows(data: unknown): boolean {
+  const response = (data ?? {}) as { data?: unknown; tables?: { data?: unknown }[] }
+  const rows = Array.isArray(response.data) ? response.data : response.tables?.[0]?.data
+  return Array.isArray(rows) && rows.length > 0
+}
+
+/**
+ * Ex-dividend days from `from` to `to` (YYYY-MM-DD), asked one calendar year at a
+ * time: TWT49U answers a year in well under a second but several years in up to
+ * a minute (2026-12-10). A year that has ended is kept on disk.
+ */
+export async function loadExDividendYears(market: Market, from: string, to: string, signal?: AbortSignal): Promise<Map<string, ExDividend[]>> {
+  const today = taipeiToday()
+  const earliest = market === 'tse' ? TWSE_EX_DIVIDENDS_START : from
+  const windows: { start: string; end: string }[] = []
+  for (let year = Number(from.slice(0, 4)); year <= Number(to.slice(0, 4)); year += 1) {
+    const start = `${year}-01-01` < earliest ? earliest : `${year}-01-01`
+    const end = `${year}-12-31` < today ? `${year}-12-31` : today
+    if (start <= end) windows.push({ start, end })
+  }
+  const tables = await Promise.all(
+    windows.map((window) => {
+      const policy: CachePolicy | undefined = window.end < today ? { mode: 'immutable', date: window.end, complete: hasExRows } : undefined
+      return loadExDividends(market, window, signal, policy)
+    })
+  )
+  const merged = new Map<string, ExDividend[]>()
+  for (const table of tables) for (const [code, events] of table) merged.set(code, [...(merged.get(code) ?? []), ...events])
+  return merged
 }
 
 async function settle<T>(label: string, promise: Promise<T>, warnings: string[]): Promise<T | null> {

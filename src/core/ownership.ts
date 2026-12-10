@@ -299,7 +299,7 @@ export function loadForeignOwnership(market: Market, signal?: AbortSignal): Prom
 
 /** What a dataset covers, so a missing week or day is not mistaken for no change. */
 export type OwnershipCoverage = {
-  dataset: 'shareholder_distribution' | 'foreign_ownership'
+  dataset: 'shareholder_distribution' | 'foreign_ownership' | 'insiders' | 'major_holders'
   /** null for TDCC, which covers both exchanges. */
   market: Market | null
   date: string

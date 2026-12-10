@@ -107,6 +107,17 @@ const tpexForeign = {
   }],
 }
 
+// Real TWT49U and exDailyQ rows (2026), as in fundamentals.test.ts; each yearly request gets its year's rows.
+const TWSE_EX_FIELDS = ['資料日期', '股票代號', '股票名稱', '除權息前收盤價', '除權息參考價', '權值+息值', '權/息', '漲停價格', '跌停價格']
+const twseEx = [
+  ['115年06月11日', '2330', '台積電', '2,255.00', '2,248.99', '6.000035', '息'],
+  ['115年09月16日', '2330', '台積電', '2,385.00', '2,377.99', '7.000001', '息'],
+  ['115年08月05日', '2801', '彰銀', '25.20', '23.80', '1.395122', '權息'],
+]
+const TPEX_EX_FIELDS = ['除權息日期', '代號', '名稱', '除權息前收盤價', '除權息參考價', '權值', '息值', '權值+息值', '權/息', '漲停價', '跌停價', '開始交易基準價', '減除股利參考價', '現金股利', '每仟股無償配股']
+const tpexEx = [['115/07/16', '6488', '環球晶', '1480.00', '1474.30', '0.000000', '5.700000', '5.700000', '除息', '1620.00', '1330.00', '1475.00', '1474.30', '5.70000000', '0.00000000']]
+const rocYear = (gregorian: string) => String(Number(gregorian.slice(0, 4)) - 1911)
+
 type Overrides = Partial<Record<'twseDaily' | 'tpexDaily' | 'twseForeign' | 'tpexForeign' | 'directory', (url: URL) => unknown>>
 
 function routes(overrides: Overrides = {}) {
@@ -120,6 +131,10 @@ function routes(overrides: Overrides = {}) {
       }
       if (url.pathname.endsWith('/BWIBBU_d')) return twseValuation
       if (url.pathname.endsWith('/MI_QFIIS')) return overrides.twseForeign ? overrides.twseForeign(url) : twseForeign
+      if (url.pathname.endsWith('/TWT49U')) {
+        const year = rocYear(url.searchParams.get('startDate') ?? '')
+        return { stat: 'OK', fields: TWSE_EX_FIELDS, data: twseEx.filter((row) => row[0].startsWith(year)) }
+      }
       return notFound()
     },
     'openapi.twse.com.tw': (url) => {
@@ -137,6 +152,10 @@ function routes(overrides: Overrides = {}) {
         return tpexDaily(date, TPEX_CLOSES[date] ? [tpexRow('6488', TPEX_CLOSES[date])] : [])
       }
       if (url.pathname === '/www/zh-tw/insti/qfii') return overrides.tpexForeign ? overrides.tpexForeign(url) : tpexForeign
+      if (url.pathname === '/www/zh-tw/bulletin/exDailyQ') {
+        const year = rocYear(url.searchParams.get('startDate') ?? '')
+        return { stat: 'ok', tables: [{ fields: TPEX_EX_FIELDS, data: tpexEx.filter((row) => row[0].startsWith(year)) }] }
+      }
       if (url.pathname.endsWith('/tpex_mainboard_peratio_analysis')) return [tpexValuation]
       if (url.pathname.endsWith('/mopsfin_t187ap05_O')) return [revenue('6488', '11510', '-5.5')]
       if (url.pathname.endsWith('/mopsfin_t187ap06_O_ci')) return [income('6488', '3', '45000', '13500', '9000', '6750')]
@@ -186,6 +205,10 @@ describe('price return helpers', () => {
   })
 })
 
+/** Total return, %, from `start` to `close` with each [reference, close before] ex-day reinvested. */
+const total = (close: number, start: number, exDays: [number, number][]) =>
+  Math.round((close / (start * exDays.reduce((product, [reference, before]) => product * (reference / before), 1)) - 1) * 10_000) / 100
+
 describe('compare_stocks', () => {
   it('lines up both markets from full-market snapshots, one request per market per day', async () => {
     const { calls } = routes()
@@ -195,6 +218,10 @@ describe('compare_stocks', () => {
       {
         code: '2330', name: '台積電', market: 'tse', close: 1500,
         return_1m_percent: 7.14, return_3m_percent: 25, return_1y_percent: 50,
+        // The September dividend falls in the 3M and 1Y windows, June's in 1Y only.
+        total_return_1m_percent: 7.14,
+        total_return_3m_percent: total(1500, 1200, [[2377.99, 2385]]),
+        total_return_1y_percent: total(1500, 1000, [[2377.99, 2385], [2248.99, 2255]]),
         pe_ratio: 23.92, pb_ratio: 8.71, dividend_yield_percent: 1.47, revenue_yoy_percent: 59.71, revenue_month: '2026-10',
         gross_margin_percent: 66.79, operating_margin_percent: 59.05, net_margin_percent: 52.38, margins_period: '2026 Q3',
         foreign_ownership_percent: 67.75,
@@ -206,6 +233,7 @@ describe('compare_stocks', () => {
       {
         code: '6488', name: '環球晶', market: 'otc', close: 477,
         return_1m_percent: 6, return_3m_percent: 19.25, return_1y_percent: 59,
+        total_return_1m_percent: 6, total_return_3m_percent: 19.25, total_return_1y_percent: total(477, 300, [[1474.3, 1480]]),
         pe_ratio: 35.47, pb_ratio: 2.28, dividend_yield_percent: 1.22, revenue_yoy_percent: -5.5, revenue_month: '2026-10',
         gross_margin_percent: 30, operating_margin_percent: 20, net_margin_percent: 15, margins_period: '2026 Q3',
         foreign_ownership_percent: 30.83,
@@ -215,7 +243,7 @@ describe('compare_stocks', () => {
         net_margin_percent: null, foreign_ownership_percent: 3,
       }),
       expect.objectContaining({
-        code: '2801', close: 26, return_1y_percent: 30, pe_ratio: null, pb_ratio: 1.2,
+        code: '2801', close: 26, return_1y_percent: 30, total_return_1y_percent: total(26, 20, [[23.8, 25.2]]), pe_ratio: null, pb_ratio: 1.2,
         gross_margin_percent: null, operating_margin_percent: null, net_margin_percent: 44.13, margins_period: '2026 Q3',
       }),
     ])
@@ -237,7 +265,7 @@ describe('compare_stocks', () => {
       foreign_ownership: { tse: '2026-11-24', otc: '2026-11-24' },
     })
     expect(result.notes).toEqual([
-      'Returns are price returns between closing prices, not adjusted for cash or stock dividends, splits or capital changes, so they understate total return for dividend payers.',
+      'return_* are price returns between closing prices; total_return_* add cash and stock dividends and rights, reinvested on each ex-day at the exchange\'s reference price.',
       'TWSE and TPEx closes: 1M from 2026-10-23, 3M from 2026-08-24, 1Y from 2025-11-25, all to 2026-11-25 (each start is the last trading day on or before the same date 1, 3 or 12 months earlier).',
       'TPEx P/E, P/B and yield are from 2026-11-13; closes are from 2026-11-25.',
       'Margins are year to date through margins_period (Taiwan income statements are cumulative), not for that quarter alone.',
@@ -266,8 +294,12 @@ describe('compare_stocks', () => {
     // No per-stock history, no 10 MB TDCC distribution, one directory request.
     expect(calls.some((url) => /STOCK_DAY|tradingStock|\/1-5$/.test(url.pathname))).toBe(false)
     expect(calls.filter((url) => url.hostname === 'openapi.tdcc.com.tw')).toHaveLength(1)
-    // Directory 1, closes 5 + 5, TWSE fundamentals 4 (valuation, revenue, ci and basi income), TPEx 3, foreign ownership 2.
-    expect(calls).toHaveLength(20)
+    // Directory 1, closes 5 + 5, TWSE fundamentals 4 (valuation, revenue, ci and basi income), TPEx 3, foreign ownership 2,
+    // ex-dividend tables for 2025 and 2026 on each market 4.
+    expect(calls).toHaveLength(24)
+    expect(calls.filter((url) => url.pathname.endsWith('/TWT49U')).map((url) => `${url.searchParams.get('startDate')}-${url.searchParams.get('endDate')}`)).toEqual([
+      '20250101-20251231', '20260101-20261125',
+    ])
   })
 
   it('costs the same however many stocks are compared, and skips markets nobody asked for', async () => {

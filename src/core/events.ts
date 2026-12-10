@@ -1,14 +1,30 @@
 import { requestJson } from './http.js'
-import { type Market, marketDate, strictNumber } from './market.js'
+import { type Market, marketDate, strictNumber, taipeiToday } from './market.js'
 
 /**
  * Corporate and market events from the TWSE / TPEx OpenAPI.
  * Ported from tw-stock-cli src/commands/events/handler.ts; field names verified
- * against live data (2026-11-15).
+ * against live data (2026-11-15; the kinds after `halt` 2026-12-10).
  */
 
-export type EventKind = 'holiday' | 'dividend' | 'disposition' | 'attention' | 'halt'
-export const EVENT_KINDS: readonly EventKind[] = ['holiday', 'dividend', 'disposition', 'attention', 'halt']
+export type EventKind =
+  | 'holiday'
+  | 'dividend'
+  | 'disposition'
+  | 'attention'
+  | 'halt'
+  | 'disposition_watch'
+  | 'altered_trading'
+  | 'margin_suspension'
+  | 'day_trade_suspension'
+  | 'shareholder_meeting'
+  | 'listing'
+  | 'insider_transfer'
+export const EVENT_KINDS: readonly EventKind[] = [
+  'holiday', 'dividend', 'disposition', 'attention', 'halt',
+  'disposition_watch', 'altered_trading', 'margin_suspension', 'day_trade_suspension', 'shareholder_meeting', 'listing',
+  'insider_transfer',
+]
 
 export type MarketEvent = {
   kind: EventKind
@@ -154,12 +170,316 @@ function haltEvent(code: string, name: string, market: Market, halted: string | 
   }
 }
 
+/** A cell as text: OpenAPI cells are strings, rwd table cells can be numbers. */
+const cell = (row: Row, key: string) => {
+  const value = row[key]
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+/** Y, full-width Ｙ or ** mark a set flag in these datasets. */
+const flagged = (row: Row, key: string) => /[YＹ*]/.test(cell(row, key))
+
+function trimKeys(row: Row): Row {
+  return Object.fromEntries(Object.entries(row).map(([key, value]) => [key.trim(), value]))
+}
+
+function shiftDay(date: string, days: number): string {
+  const day = new Date(`${date}T00:00:00Z`)
+  day.setUTCDate(day.getUTCDate() + days)
+  return day.toISOString().slice(0, 10)
+}
+
+/** "115年12月10日" -> "2026-12-10", for every such date in the text. */
+function chineseRocDates(value: string): string[] {
+  return [...value.matchAll(/(\d{2,3})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/g)].flatMap(
+    ([, year, month, day]) => marketDate(`${year.padStart(3, '0')}${month.padStart(2, '0')}${day.padStart(2, '0')}`) ?? []
+  )
+}
+
+/**
+ * Rows of a www.twse.com.tw rwd table ({ stat, title, fields, data }) as objects
+ * keyed by field name, each with the table's title under `標題`. "No data" is no rows.
+ */
+export function tableRows(data: unknown): Row[] {
+  const report = (data ?? {}) as { stat?: unknown; title?: unknown; fields?: unknown; data?: unknown }
+  const stat = typeof report.stat === 'string' ? report.stat : ''
+  if (stat.toLowerCase() !== 'ok') {
+    if (stat.includes('沒有符合')) return []
+    throw new Error(`unexpected stat "${stat}"`)
+  }
+  if (!Array.isArray(report.fields) || !Array.isArray(report.data)) throw new Error('response has no fields or data')
+  const fields = report.fields.map(String)
+  const title = typeof report.title === 'string' ? report.title : ''
+  return report.data
+    .filter((row): row is unknown[] => Array.isArray(row))
+    .map((row) => Object.fromEntries([...fields.map((field, index) => [field, row[index]]), ['標題', title]]))
+}
+
+/**
+ * 公布注意累計次數可能達處置標準: stocks whose attention notices may reach the
+ * disposition criteria with one more notice. TWSE (rwd notetrans) dates the list
+ * in its title; TPEx dates each row (YYYYMMDD).
+ */
+export function parseDispositionWatch(rows: Row[], market: Market): MarketEvent[] {
+  return rows.flatMap((row): MarketEvent[] => {
+    const code = (market === 'tse' ? cell(row, '證券代號') : cell(row, 'SecuritiesCompanyCode')).toUpperCase()
+    const situationKey = market === 'tse' ? Object.keys(row).find((key) => key.startsWith('近期達')) : 'AccumulationSituation'
+    const situation = situationKey ? cell(row, situationKey) : ''
+    const date =
+      (market === 'tse' ? chineseRocDates(cell(row, '標題'))[0] : marketDate(cell(row, 'Date'))) ?? chineseRocDates(situation).at(-1) ?? null
+    if (!code || !date) return []
+    return [{
+      kind: 'disposition_watch', date, end_date: null, code,
+      name: market === 'tse' ? cell(row, '證券名稱') : cell(row, 'CompanyName'), market,
+      details: { situation: situation || null },
+    }]
+  })
+}
+
+/**
+ * Altered trading (變更交易, settled in full), periodic call auctions (分盤交易),
+ * managed stocks (管理股票) and suspensions. TWSE TWT85U lists 變更交易 stocks only,
+ * with `**` for those also on periodic call auction, and no date: `asOf` is the
+ * day it was read. TPEx tpex_cmode flags each measure (full-width Ｙ).
+ */
+export function parseAlteredTrading(rows: Row[], market: Market, asOf: string): MarketEvent[] {
+  return rows.flatMap((raw): MarketEvent[] => {
+    const row = trimKeys(raw)
+    if (market === 'tse') {
+      const code = cell(row, 'Code').toUpperCase()
+      if (!code) return []
+      return [{
+        kind: 'altered_trading', date: asOf, end_date: null, code, name: cell(row, 'Name'), market,
+        details: { altered_trading: true, periodic_call_auction: flagged(row, 'PeriodicCallAuctionTrading'), managed_stock: null, suspended: null, matching_frequency: null },
+      }]
+    }
+    const code = cell(row, 'SecuritiesCompanyCode').toUpperCase()
+    const date = marketDate(cell(row, 'Date')) ?? asOf
+    if (!code) return []
+    return [{
+      kind: 'altered_trading', date, end_date: null, code, name: cell(row, 'CompanyName'), market,
+      details: {
+        altered_trading: flagged(row, 'AlteredTrading'),
+        periodic_call_auction: flagged(row, 'PeriodicTrading'),
+        managed_stock: flagged(row, 'ManagedStock'),
+        suspended: flagged(row, 'SuspensionOfTrading'),
+        matching_frequency: cell(row, 'MatchingFrequency') || null,
+      },
+    }]
+  })
+}
+
+/** A dated restriction with a reason: TWSE Code/Name/StartDate/EndDate, TPEx with its own keys. */
+function restrictions(
+  rows: Row[],
+  market: Market,
+  kind: EventKind,
+  keys: { start: string; end: string },
+  endIsResumption = false
+): MarketEvent[] {
+  return rows.flatMap((row): MarketEvent[] => {
+    const code = cell(row, market === 'tse' ? 'Code' : 'SecuritiesCompanyCode').toUpperCase()
+    const start = marketDate(cell(row, keys.start))
+    const end = marketDate(cell(row, keys.end))
+    if (!code || !start) return []
+    const details: MarketEvent['details'] = { reason: cell(row, 'Reason') || null }
+    if (endIsResumption) details.resumes_on = end
+    return [{
+      kind, date: start, end_date: end && endIsResumption ? shiftDay(end, -1) : end, code,
+      name: cell(row, market === 'tse' ? 'Name' : 'CompanyName'), market, details,
+    }]
+  })
+}
+
+/**
+ * 停資停券預告 (TWSE BFI84U: margin purchases and/or short sales stop; the
+ * dataset does not say which) and 暫停融券賣出預告 (TPEx: short sales stop), mostly
+ * around ex-dividend days, shareholder meetings and capital changes.
+ */
+export function parseMarginSuspensions(rows: Row[], market: Market): MarketEvent[] {
+  return restrictions(rows, market, 'margin_suspension', market === 'tse'
+    ? { start: 'StartDate', end: 'EndDate' }
+    : { start: 'ShortSaleSuspensionStartDate', end: 'ShortSaleSuspensionEndDate' })
+}
+
+/**
+ * 暫停先賣後買當日沖銷: days on which day trades that sell first are not allowed.
+ * TWSE gives the last suspended day; TPEx gives the day it is allowed again, so
+ * end_date is the calendar day before it.
+ */
+export function parseDayTradeSuspensions(rows: Row[], market: Market): MarketEvent[] {
+  return market === 'tse'
+    ? restrictions(rows, market, 'day_trade_suspension', { start: 'StartDate', end: 'EndDate' })
+    : restrictions(rows, market, 'day_trade_suspension', { start: 'FirstDayToSuspendSellThenBuy', end: 'DayOfReinstatingSellThenBuy' }, true)
+}
+
+/** 股東常(臨時)會: both exchanges use the same Chinese keys (t187ap41_L / t187ap41_O). */
+export function parseShareholderMeetings(rows: Row[], market: Market): MarketEvent[] {
+  return rows.flatMap((row): MarketEvent[] => {
+    const code = cell(row, '公司代號').toUpperCase()
+    const date = marketDate(cell(row, '開會日期'))
+    if (!code || !date) return []
+    const type = cell(row, '股東常(臨時)會')
+    const election = cell(row, '是否改選董監')
+    return [{
+      kind: 'shareholder_meeting', date, end_date: null, code, name: cell(row, '公司名稱'), market,
+      details: {
+        meeting: type === '常會' ? 'annual' : type === '臨時會' ? 'extraordinary' : null,
+        // Venues can carry numeric HTML entities for rare characters ("&#29319;").
+        venue: cell(row, '開會地點').replace(/&#(\d+);/g, (_match, code: string) => String.fromCodePoint(Number(code))) || null,
+        director_election: election === '是' ? true : election === '否' ? false : null,
+        e_voting_required: cell(row, '是否採電子投票') === '強制' ? true : null,
+      },
+    }]
+  })
+}
+
+/** "115/12/08", and before ROC 100 "99/11/24": marketDate needs three-digit years. */
+function slashRocDate(value: string): string | null {
+  const match = /^(\d{2,3})\/(\d{1,2})\/(\d{1,2})$/.exec(value)
+  if (!match) return marketDate(value)
+  return marketDate(`${match[1].padStart(3, '0')}${match[2].padStart(2, '0')}${match[3].padStart(2, '0')}`)
+}
+
+/** An application still under way counts as current for this long after its latest milestone. */
+const PENDING_DAYS = 365
+
+/**
+ * Listing applications and new listings. TWSE: rwd company/applylisting, every
+ * application since 2000 with its milestones (the OpenAPI copies are either
+ * listings only or have their field names shifted one column). TPEx:
+ * tpex_esb_applicant_companies, recent applications. An application whose note
+ * says 撤件 was withdrawn. TWSE capital is in thousands of TWD, TPEx in TWD.
+ */
+export function parseListings(rows: Row[], market: Market, today: string): MarketEvent[] {
+  const keys =
+    market === 'tse'
+      ? {
+          code: '公司代號', name: '公司簡稱', applied: '申請日期', reviewed: '上市審議委員會審議日期', board: '交易所董事會通過上市日期',
+          regulator: '上市契約報請主管機關備查(主管機關核准)日期', listed: '股票上市買賣日期', underwriter: '承銷商', price: '承銷價',
+          capital: '申請時股本(仟元)', note: '備註',
+        }
+      : {
+          code: 'SecuritiesCompanyCode', name: 'CompanyName', applied: 'Date', reviewed: 'TPExListingScreeningCommitteeDate', board: 'TPExSanctionedDate',
+          regulator: 'TPExApprovedTradingDate', listed: 'ListingDate', underwriter: 'LeadUnderwriter', price: 'OfferingPrice',
+          capital: 'CapitalWhileApplying', note: 'Note',
+        }
+  return rows.flatMap((row): MarketEvent[] => {
+    const code = cell(row, keys.code).toUpperCase()
+    const dates = {
+      application_date: slashRocDate(cell(row, keys.applied)),
+      review_date: slashRocDate(cell(row, keys.reviewed)),
+      board_approval_date: slashRocDate(cell(row, keys.board)),
+      regulator_date: slashRocDate(cell(row, keys.regulator)),
+      listing_date: slashRocDate(cell(row, keys.listed)),
+    }
+    const latest = [dates.application_date, dates.review_date, dates.board_approval_date, dates.regulator_date].filter(Boolean).sort().at(-1) ?? null
+    const date = dates.listing_date ?? latest
+    if (!code || !date) return []
+    const note = cell(row, keys.note)
+    const status = /撤件|撤回/.test(note)
+      ? 'withdrawn'
+      : dates.listing_date
+        ? dates.listing_date <= today ? 'listed' : 'scheduled'
+        : dates.board_approval_date || dates.regulator_date ? 'approved' : 'under_review'
+    const capital = strictNumber(cell(row, keys.capital))
+    return [{
+      kind: 'listing', date, end_date: null, code, name: cell(row, keys.name), market,
+      details: {
+        status,
+        ...dates,
+        underwriter: cell(row, keys.underwriter) || null,
+        offering_price: strictNumber(cell(row, keys.price)),
+        capital: capital === null ? null : market === 'tse' ? capital * 1000 : capital,
+        note: note || null,
+        pending: (status === 'approved' || status === 'under_review') && shiftDay(date, PENDING_DAYS) >= today,
+      },
+    }]
+  })
+}
+
+/** Own shares plus shares in a trust with retained discretion (保留運用決定權信託). */
+function ownAndTrust(row: Row, key: string): number | null {
+  const own = strictNumber(cell(row, `${key}自有持股`))
+  const trust = strictNumber(cell(row, `${key}保留運用決定權信託股數`))
+  return own === null && trust === null ? null : (own ?? 0) + (trust ?? 0)
+}
+
+/** TWSE keys are Chinese with dashes ("目前持有股數-自有持股"); TPEx uses English for the company columns and drops some dashes. */
+function insiderRow(row: Row): { code: string; name: string; filed: string | null; role: string; holder: string; row: Row } {
+  const plain = Object.fromEntries(Object.entries(row).map(([key, value]) => [key.trim().replaceAll('-', ''), value]))
+  return {
+    code: (cell(plain, '公司代號') || cell(plain, 'SecuritiesCompanyCode')).toUpperCase(),
+    name: cell(plain, '公司名稱') || cell(plain, 'CompanyName'),
+    filed: marketDate(cell(plain, '出表日期') || cell(plain, 'Date')),
+    role: cell(plain, '申報人身分') || cell(plain, '申請人身分'),
+    holder: cell(plain, '姓名'),
+    row: plain,
+  }
+}
+
+/**
+ * 內部人持股轉讓事前申報 (t187ap12_L / mopsfin_t187ap12_O): transfers declared on the
+ * latest filing day, dated by their valid period (有效轉讓期間 "1151209~1151211").
+ */
+export function parseInsiderTransfers(rows: Row[], market: Market): MarketEvent[] {
+  return rows.flatMap((raw): MarketEvent[] => {
+    const { code, name, filed, role, holder, row } = insiderRow(raw)
+    const [start, end] = rocDates(cell(row, '有效轉讓期間'))
+    const date = start ?? filed
+    if (!code || !date) return []
+    return [{
+      kind: 'insider_transfer', date, end_date: end ?? null, code, name, market,
+      details: {
+        status: 'declared',
+        filed_on: filed,
+        holder: holder || null,
+        role: role || null,
+        method: cell(row, '預定轉讓方式及股數轉讓方式') || null,
+        transferee: cell(row, '受讓人') || null,
+        shares: ownAndTrust(row, '預定轉讓總股數'),
+        holding_before: ownAndTrust(row, '目前持有股數'),
+        holding_after: ownAndTrust(row, '預定轉讓後持股'),
+        max_daily_on_market: positive(cell(row, '每日於盤中交易最大得轉讓股數')),
+      },
+    }]
+  })
+}
+
+/**
+ * 內部人持股轉讓事後申報 of transfers not carried out (t187ap13_L /
+ * mopsfin_t187ap13_O): declared shares left untransferred when the period ended,
+ * with the reason. TPEx sends a row of blanks when there are none.
+ */
+export function parseUntransferred(rows: Row[], market: Market): MarketEvent[] {
+  return rows.flatMap((raw): MarketEvent[] => {
+    const { code, name, filed, role, holder, row } = insiderRow(raw)
+    if (!code || !filed) return []
+    return [{
+      kind: 'insider_transfer', date: filed, end_date: null, code, name, market,
+      details: {
+        status: 'not_transferred',
+        filed_on: filed,
+        holder: holder || null,
+        role: role || null,
+        shares: ownAndTrust(row, '未轉讓股數'),
+        declared_shares: ownAndTrust(row, '原申報預定轉讓股數'),
+        holding: ownAndTrust(row, '目前持股'),
+        reason: cell(row, '未轉讓理由') || null,
+      },
+    }]
+  })
+}
+
 type Source = {
   kind: EventKind
   market: Market | null
   url: string
-  /** What the exchange keeps in this dataset (observed 2026-11-15). */
+  /** What the exchange keeps in this dataset (observed 2026-11-15; later kinds 2026-12-10). */
   scope: string
+  /** Rows from the response; default: an OpenAPI array of objects. */
+  extract?: (data: unknown) => Row[]
   parse: (rows: Row[]) => MarketEvent[]
 }
 
@@ -173,6 +493,23 @@ const SOURCES: Source[] = [
   { kind: 'disposition', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/tpex_disposal_information', scope: 'Recently announced dispositions only.', parse: (rows) => parseDispositions(rows, 'otc') },
   { kind: 'attention', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/tpex_trading_warning_information', scope: 'Latest trading day only.', parse: (rows) => parseAttention(rows, 'otc') },
   { kind: 'halt', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/tpex_spendi_history', scope: 'Current calendar year.', parse: (rows) => parseHalts(rows, 'otc') },
+  // The OpenAPI copy (announcement/notetrans) lagged the website on 2026-12-10, so TWSE comes from rwd.
+  { kind: 'disposition_watch', market: 'tse', url: 'https://www.twse.com.tw/rwd/zh/announcement/notetrans?response=json', scope: 'Latest trading day only.', extract: tableRows, parse: (rows) => parseDispositionWatch(rows, 'tse') },
+  { kind: 'disposition_watch', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/tpex_trading_warning_note', scope: 'Latest trading day only.', parse: (rows) => parseDispositionWatch(rows, 'otc') },
+  { kind: 'altered_trading', market: 'tse', url: 'https://openapi.twse.com.tw/v1/exchangeReport/TWT85U', scope: 'Current list of 變更交易 stocks; TWSE gives no date, so the date is the day it was read.', parse: (rows) => parseAlteredTrading(rows, 'tse', taipeiToday()) },
+  { kind: 'altered_trading', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/tpex_cmode', scope: 'Current list, dated the day TPEx compiled it.', parse: (rows) => parseAlteredTrading(rows, 'otc', taipeiToday()) },
+  { kind: 'margin_suspension', market: 'tse', url: 'https://openapi.twse.com.tw/v1/exchangeReport/BFI84U', scope: 'Current and announced suspensions.', parse: (rows) => parseMarginSuspensions(rows, 'tse') },
+  { kind: 'margin_suspension', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/tpex_margin_trading_term', scope: 'Current and announced short-sale suspensions.', parse: (rows) => parseMarginSuspensions(rows, 'otc') },
+  { kind: 'day_trade_suspension', market: 'tse', url: 'https://openapi.twse.com.tw/v1/exchangeReport/TWTBAU1', scope: 'Current and announced suspensions.', parse: (rows) => parseDayTradeSuspensions(rows, 'tse') },
+  { kind: 'day_trade_suspension', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/tpex_intraday_trading_pre', scope: 'Current and announced suspensions.', parse: (rows) => parseDayTradeSuspensions(rows, 'otc') },
+  { kind: 'shareholder_meeting', market: 'tse', url: 'https://openapi.twse.com.tw/v1/opendata/t187ap41_L', scope: 'Meetings of the current calendar year, held and announced.', parse: (rows) => parseShareholderMeetings(rows, 'tse') },
+  { kind: 'shareholder_meeting', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/t187ap41_O', scope: 'Meetings of the current calendar year, held and announced.', parse: (rows) => parseShareholderMeetings(rows, 'otc') },
+  { kind: 'listing', market: 'tse', url: 'https://www.twse.com.tw/rwd/zh/company/applylisting?response=json', scope: 'Every TWSE listing application since 2000, with its milestones.', extract: tableRows, parse: (rows) => parseListings(rows, 'tse', taipeiToday()) },
+  { kind: 'listing', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/tpex_esb_applicant_companies', scope: 'Recent TPEx listing applications (about the last nine months), with their milestones.', parse: (rows) => parseListings(rows, 'otc', taipeiToday()) },
+  { kind: 'insider_transfer', market: 'tse', url: 'https://openapi.twse.com.tw/v1/opendata/t187ap12_L', scope: 'Transfers declared on the latest filing day only.', parse: (rows) => parseInsiderTransfers(rows, 'tse') },
+  { kind: 'insider_transfer', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap12_O', scope: 'Transfers declared on the latest filing day only.', parse: (rows) => parseInsiderTransfers(rows, 'otc') },
+  { kind: 'insider_transfer', market: 'tse', url: 'https://openapi.twse.com.tw/v1/opendata/t187ap13_L', scope: 'Declared transfers reported as not carried out, latest filing day only.', parse: (rows) => parseUntransferred(rows, 'tse') },
+  { kind: 'insider_transfer', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap13_O', scope: 'Declared transfers reported as not carried out, latest filing day only.', parse: (rows) => parseUntransferred(rows, 'otc') },
 ]
 
 const TTL_MS = 30 * 60_000
@@ -185,7 +522,8 @@ export function resetEventsCache(): void {
 function loadSource(source: Source, signal?: AbortSignal): Promise<MarketEvent[]> {
   const hit = cache.get(source.url)
   if (hit && hit.expiresAt > Date.now()) return hit.events
-  const events = requestJson<unknown>(source.url, { signal }).then((data) => {
+  const events = requestJson<unknown>(source.url, { signal, timeoutMs: 30_000 }).then((data) => {
+    if (source.extract) return source.parse(source.extract(data))
     if (!Array.isArray(data)) throw new Error('response is not an array')
     return source.parse(data.filter((row): row is Row => !!row && typeof row === 'object' && !Array.isArray(row)))
   })

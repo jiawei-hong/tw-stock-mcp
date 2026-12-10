@@ -26,6 +26,8 @@ import { taipeiToday } from './market.js'
  * - TPEx tradingStock, 3itrade_hedge_result.php, margin_bal_result.php,
  *   afterTrading/dailyQuotes: `stat` "ok", `date` YYYYMMDD (tables carry ROC dates),
  *   rows in `tables[].data`. No data: `stat` "ok" with empty `tables[0].data`.
+ * - MOPS monthly revenue pages (revenue-history.ts) are HTML, stored as decoded
+ *   text; their policy's `complete` checks the page is for the month and has rows.
  * - The date check matters: the older TPEx stk_quote_result.php ignored `d` and
  *   answered with the latest day (asked for 2026-11-12, got `date` 20261125).
  *   core/daily-quotes now uses dailyQuotes, which honours the date.
@@ -58,8 +60,14 @@ const STALE_TEMP_MS = 60 * 60_000
 /**
  * Marks a request for data that can no longer change. `date` is the trading day
  * (YYYY-MM-DD) or month (YYYY-MM) asked for; the answer must be for it.
+ * `complete` replaces isCompleteAnswer for answers that are not TWSE/TPEx JSON
+ * reports (MOPS pages, TAIFEX CSV): it must say whether `data` is a complete
+ * answer for `date`.
  */
-export type CachePolicy = { mode: 'immutable'; date: string }
+export type CachePolicy = { mode: 'immutable'; date: string; complete?: (data: unknown) => boolean }
+
+const isComplete = (data: unknown, policy: CachePolicy) =>
+  policy.complete ? policy.complete(data) : isCompleteAnswer(data, policy)
 
 /** A policy when `date` (YYYY-MM-DD) is before today in Asia/Taipei; undefined for today. */
 export function cacheIfPastDay(date: string, now = new Date()): CachePolicy | undefined {
@@ -159,7 +167,7 @@ export class DiskCache {
         entry.version === FORMAT_VERSION &&
         entry.url === url &&
         entry.body === body &&
-        isCompleteAnswer(entry.data, policy)
+        isComplete(entry.data, policy)
       ) {
         // Mark it recently used, for eviction. Best effort.
         const now = new Date()
@@ -175,7 +183,7 @@ export class DiskCache {
 
   /** Stores a complete answer; returns false when it is not one or the disk refused it. */
   async write(url: string, policy: CachePolicy, data: unknown, body = ''): Promise<boolean> {
-    if (!isCompleteAnswer(data, policy)) return false
+    if (!isComplete(data, policy)) return false
     const file = this.fileFor(url, body)
     const text = JSON.stringify({
       version: FORMAT_VERSION,
