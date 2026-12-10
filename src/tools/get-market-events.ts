@@ -13,6 +13,12 @@ type Input = {
   limit?: number
 }
 
+/**
+ * Left out by default without symbols: each can add a hundred or more rows to the
+ * window (on 2026-12-10, 199 margin and day-trade suspensions, most of them ETFs
+ * around distributions; hundreds of shareholder meetings in May and June).
+ */
+const BROAD_KINDS: readonly EventKind[] = ['margin_suspension', 'day_trade_suspension', 'shareholder_meeting', 'listing']
 const DEFAULT_PAST_DAYS = 14
 const DEFAULT_FUTURE_DAYS = 45
 
@@ -26,9 +32,11 @@ export const getMarketEventsTool: Tool<Input> = {
   name: 'get_market_events',
   title: 'Get market and corporate events',
   description: [
-    'Upcoming and recent events on TWSE and TPEx: market holidays (休市), ex-dividend / ex-rights dates (除權息) with cash dividend per share, disposition stocks under restricted trading (處置股), attention notices for unusual trading (注意股), and trading halts (暫停交易).',
-    'Filter by `symbols`, `kinds` and a date window; events whose period overlaps the window are included. Default window: 14 days ago to 45 days ahead; giving only `start` or `end` keeps the other default.',
-    'Each exchange dataset covers only a limited period, reported in `coverage` per kind and market: attention notices are for the latest trading day only, dispositions are recent announcements, ex-dividend schedules run a few weeks ahead, and holidays cover only the calendar year TWSE currently publishes. No event outside a dataset\'s from/to range means no data, not that nothing happened.',
+    'Upcoming and recent events on TWSE and TPEx: market holidays (休市), ex-dividend / ex-rights dates (除權息) with cash dividend per share, disposition stocks under restricted trading (處置股), attention notices for unusual trading (注意股), trading halts (暫停交易),',
+    'stocks one attention notice away from disposition (disposition_watch, 注意累計次數可能達處置標準), altered-trading and managed stocks (altered_trading: 變更交易 / 全額交割, 分盤交易, 管理股票), margin and short-sale suspensions (margin_suspension, 停資停券), suspensions of sell-first day trading (day_trade_suspension, 暫停先賣後買當沖), shareholder meetings (shareholder_meeting, 股東會) and listing applications and new listings (listing, 申請上市櫃 / 新上市櫃).',
+    'Filter by `symbols`, `kinds` and a date window; events whose period overlaps the window are included, and a listing application still under way counts as current. Default window: 14 days ago to 45 days ahead; giving only `start` or `end` keeps the other default.',
+    'Default kinds: all of them when `symbols` is given; otherwise all but margin_suspension, day_trade_suspension, shareholder_meeting and listing, which can each add hundreds of rows (ask for them in `kinds`).',
+    'Each exchange dataset covers only a limited period, reported in `coverage` per kind and market: attention notices and disposition_watch are for the latest trading day only, dispositions are recent announcements, ex-dividend schedules run a few weeks ahead, altered_trading is the current list, shareholder meetings cover the current calendar year, and holidays cover only the calendar year TWSE currently publishes. No event outside a dataset\'s from/to range means no data, not that nothing happened.',
   ].join(' '),
   inputSchema: {
     type: 'object',
@@ -45,7 +53,7 @@ export const getMarketEventsTool: Tool<Input> = {
         minItems: 1,
         maxItems: EVENT_KINDS.length,
         items: { type: 'string', enum: EVENT_KINDS },
-        description: `Default: all of ${JSON.stringify(EVENT_KINDS)}.`,
+        description: `Any of ${JSON.stringify(EVENT_KINDS)}. Default: all with symbols; without symbols, all but ${BROAD_KINDS.join(', ')}.`,
       },
       market: { type: 'string', enum: ['tse', 'otc'], description: 'Omit for both markets.' },
       start: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Window start, YYYY-MM-DD.' },
@@ -75,7 +83,12 @@ export const getMarketEventsTool: Tool<Input> = {
             details: {
               type: 'object',
               description:
-                'holiday: description, market_open. dividend: type (cash/stock/cash_and_stock), cash_dividend_per_share (TWD), stock_dividend_ratio. disposition: reason, measure, announced. attention: reason. halt: halted_on, resumes_on.',
+                'holiday: description, market_open. dividend: type (cash/stock/cash_and_stock), cash_dividend_per_share (TWD), stock_dividend_ratio. disposition: reason, measure, announced. attention: reason. halt: halted_on, resumes_on. ' +
+                'disposition_watch: situation (the notices counted so far). ' +
+                'altered_trading: altered_trading (變更交易, settled in full), periodic_call_auction (分盤交易), managed_stock and suspended (TPEx only, null for TWSE), matching_frequency (TPEx, as published, e.g. "030"). ' +
+                'margin_suspension: reason (TWSE 停資停券 does not say whether margin purchases, short sales or both stop; TPEx lists short-sale suspensions). day_trade_suspension: reason, resumes_on (TPEx). ' +
+                'shareholder_meeting: meeting (annual/extraordinary), venue, director_election, e_voting_required. ' +
+                'listing: status (under_review, approved, scheduled, listed, withdrawn), application_date, review_date, board_approval_date, regulator_date, listing_date, underwriter, offering_price (TWD), capital (TWD at application), note, pending; date is the listing date, or the latest milestone while it is under way.',
             },
           },
           required: ['kind', 'date', 'name', 'details'],
@@ -104,7 +117,8 @@ export const getMarketEventsTool: Tool<Input> = {
   },
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
-  async run({ symbols, kinds = [...EVENT_KINDS], market, start, end, limit = 100 }, { signal }) {
+  async run({ symbols, kinds, market, start, end, limit = 100 }, { signal }) {
+    kinds ??= symbols ? [...EVENT_KINDS] : EVENT_KINDS.filter((kind) => !BROAD_KINDS.includes(kind))
     const today = taipeiToday()
     // Defaults stay anchored on today: only `end` given still starts 14 days ago.
     const from = start ?? shift(end !== undefined && end < today ? end : today, -DEFAULT_PAST_DAYS)
@@ -142,9 +156,10 @@ export const getMarketEventsTool: Tool<Input> = {
       throw new ToolError(error instanceof Error ? error.message : String(error))
     }
 
-    // A halt with no resumption date yet is still in effect.
-    const finish = (event: (typeof loaded.events)[number]) =>
-      event.end_date ?? (event.kind === 'halt' && event.details.halted_on && !event.details.resumes_on ? to : event.date)
+    // A halt with no resumption date yet is still in effect, and so is a listing application under way.
+    const ongoing = (event: (typeof loaded.events)[number]) =>
+      (event.kind === 'halt' && event.details.halted_on && !event.details.resumes_on) || (event.kind === 'listing' && event.details.pending === true)
+    const finish = (event: (typeof loaded.events)[number]) => event.end_date ?? (ongoing(event) ? to : event.date)
     const events = loaded.events
       .filter((event) => event.date <= to && finish(event) >= from)
       .filter((event) => !codes || event.code === null || codes.has(event.code))

@@ -31,7 +31,7 @@ export const getStockOverviewTool: Tool<Input> = {
   name: 'get_stock_overview',
   title: 'Get a one-call stock overview',
   description: [
-    'Everything about one Taiwan stock in a single call: a short company profile (industry, listing date, paid-in capital), the latest quote, a rolling 1-month price summary, fundamentals (valuation, monthly revenue, latest income statement), the latest day of institutional trading (三大法人), the latest margin balances (融資 / 融券) with their day change, foreign ownership against its legal ceiling, events from 14 days ago to 45 days ahead (ex-dividend, disposition, attention, halts; attention notices only exist for the latest trading day, see `events_coverage`), and the subjects of the company\'s material announcements (重大訊息) from the latest day the exchange published.',
+    'Everything about one Taiwan stock in a single call: a short company profile (industry, listing date, paid-in capital), the latest quote, a rolling 1-month price summary, fundamentals (valuation, monthly revenue, latest income statement), the latest day of institutional trading (三大法人), the latest margin balances (融資 / 融券) with their day change, foreign ownership against its legal ceiling, events from 14 days ago to 45 days ahead (ex-dividend, disposition and attention notices, halts, near-disposition, altered trading, margin and day-trade suspensions, shareholder meetings; attention notices only exist for the latest trading day, see `events_coverage`), and the subjects of the company\'s material announcements (重大訊息) from the latest day the exchange published.',
     'Each part states its own date: margin data is published around 21:00 Taipei, so during the trading day it is usually one trading day behind the quote.',
     'Use this first when asked about a specific stock; call the individual tools only for more detail (e.g. get_history for a longer window).',
     'Sections that fail to load are null and explained in `warnings`; the rest are still returned.',
@@ -219,7 +219,11 @@ export const getStockOverviewTool: Tool<Input> = {
         return row ? { date: found.date, ...row } : null
       }),
       section('Events', async () => {
-        const result = await loadEvents(['dividend', 'disposition', 'attention', 'halt'], market ? [market] : ['tse', 'otc'], signal)
+        const result = await loadEvents(
+          ['dividend', 'disposition', 'attention', 'halt', 'disposition_watch', 'altered_trading', 'margin_suspension', 'day_trade_suspension', 'shareholder_meeting'],
+          market ? [market] : ['tse', 'otc'],
+          signal
+        )
         warnings.push(...result.warnings.map((warning) => `Events: ${warning}`))
         const from = shift(today, -14)
         const to = shift(today, 45)
