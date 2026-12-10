@@ -37,22 +37,56 @@ export const tdccRecords = [
   { 證券代號: '9999', 證券名稱: '興櫃股', 市場別: '興櫃', 證券狀態: '正常' },
 ]
 
-type Route = (url: URL) => unknown
+type Route = (url: URL, init?: RequestInit) => unknown
 
 /** A fetch stub that routes by hostname and records requested URLs. */
 export function stubFetch(routes: Record<string, Route>) {
   const calls: URL[] = []
-  const fetchMock = vi.fn(async (input: string | URL) => {
+  const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
     const url = new URL(String(input))
     calls.push(url)
     const route = routes[url.hostname]
     if (!route) throw new TypeError(`fetch failed: no route for ${url.hostname}`)
-    const body = route(url)
+    const body = route(url, init)
     if (body instanceof Response) return body
     return new Response(JSON.stringify(body), { status: 200 })
   })
   vi.stubGlobal('fetch', fetchMock)
   return { calls, fetchMock }
+}
+
+let big5Codes: Map<string, [number, number]> | null = null
+
+/**
+ * Encodes text as Big5, the encoding of MOPS pages and TAIFEX downloads. Node
+ * ships only a Big5 decoder, so the table is built by decoding every byte pair,
+ * standard Big5 lead bytes (0xA1-0xF9) first.
+ */
+export function encodeBig5(text: string): Uint8Array<ArrayBuffer> {
+  if (!big5Codes) {
+    big5Codes = new Map()
+    const decoder = new TextDecoder('big5')
+    const leads = [...Array.from({ length: 0xf9 - 0xa1 + 1 }, (_, i) => 0xa1 + i), ...Array.from({ length: 0xa1 - 0x81 }, (_, i) => 0x81 + i)]
+    const trails = [...Array.from({ length: 0x7f - 0x40 }, (_, i) => 0x40 + i), ...Array.from({ length: 0xff - 0xa1 }, (_, i) => 0xa1 + i)]
+    for (const lead of leads) {
+      for (const trail of trails) {
+        const char = decoder.decode(new Uint8Array([lead, trail]))
+        if (char.length === 1 && char !== '�' && !big5Codes.has(char)) big5Codes.set(char, [lead, trail])
+      }
+    }
+  }
+  const bytes: number[] = []
+  for (const char of text) {
+    const code = char.codePointAt(0)!
+    if (code < 0x80) {
+      bytes.push(code)
+      continue
+    }
+    const pair = big5Codes.get(char)
+    if (!pair) throw new Error(`No Big5 code for "${char}"`)
+    bytes.push(...pair)
+  }
+  return new Uint8Array(bytes)
 }
 
 /** Builds an MIS response containing only the requested tickers that exist. */
