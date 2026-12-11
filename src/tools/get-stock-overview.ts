@@ -1,3 +1,4 @@
+import { adjustPrices } from '../core/adjust.js'
 import { summarise } from '../core/analysis.js'
 import { loadAnnouncements } from '../core/announcements.js'
 import { loadEvents } from '../core/events.js'
@@ -10,6 +11,7 @@ import { loadForeignOwnership } from '../core/ownership.js'
 import { loadProfiles } from '../core/profile.js'
 import { fetchQuotes } from '../core/quotes.js'
 import { resolveSecurity } from '../core/resolve.js'
+import { laterChangeNote, loadShareChanges, shareChangeFailureNote, shareChangeNote } from '../core/share-changes.js'
 import { findTradingDay } from '../core/trading-day.js'
 import { type Tool, ToolError } from '../mcp/server.js'
 import { describeUnresolved } from './shared.js'
@@ -67,7 +69,7 @@ export const getStockOverviewTool: Tool<Input> = {
       price_summary_1m: {
         type: ['object', 'null'],
         description:
-          'Same shape as get_history summary for a rolling month ending today (not month-to-date; use get_history with start for that). change is from reference_close; average_daily_volume is in shares, total_turnover in TWD.',
+          'Same shape as get_history summary for a rolling month ending today (not month-to-date; use get_history with start for that). change is from reference_close; average_daily_volume is in shares, total_turnover in TWD. Prices are restated for splits, par value changes and capital reductions (warnings says so), not for dividends.',
       },
       fundamentals: { type: ['object', 'null'], description: 'Same shape as a get_fundamentals company' },
       institutional: {
@@ -200,7 +202,20 @@ export const getStockOverviewTool: Tool<Input> = {
       section('Price summary', async () => {
         if (!market) throw new Error('market unknown')
         const window = rangeWindow('1m')
-        return summarise(await loadBarsWithReference(code, market, window, signal), window.start)
+        const bars = await loadBarsWithReference(code, market, window, signal)
+        if (!bars.length) return summarise(bars, window.start)
+        const changes = await loadShareChanges(market, bars[0].date, signal).then(
+          (all) => all.get(code) ?? [],
+          (error: unknown) => {
+            warnings.push(`Price summary: ${shareChangeFailureNote(message(error))}`)
+            return []
+          }
+        )
+        const adjusted = adjustPrices(bars, [], changes)
+        if (adjusted.adjustments.length) warnings.push(`Price summary: ${shareChangeNote(adjusted.adjustments)}`)
+        const later = changes.filter((change) => change.date > bars.at(-1)!.date)
+        if (later.length) warnings.push(`Price summary: ${laterChangeNote(later)}`)
+        return summarise(adjusted.bars, window.start)
       }),
       section('Fundamentals', async () => {
         if (!market) throw new Error('market unknown')

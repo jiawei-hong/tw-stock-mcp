@@ -1,3 +1,4 @@
+import { factorAt, type PriceAdjustment, shareAdjustmentsBetween } from '../core/adjust.js'
 import { type DailyQuote, loadTpexDaily, loadTwseDaily } from '../core/daily-quotes.js'
 import {
   highYieldNote,
@@ -12,6 +13,7 @@ import { loadMargin } from '../core/margin.js'
 import type { Market } from '../core/market.js'
 import { INDUSTRY_NAMES, loadIndustries, resolveIndustries } from '../core/profile.js'
 import { classifySecurity, SECURITY_TYPES, type SecurityType } from '../core/securities.js'
+import { describeShareChanges, loadShareChanges, type ShareChange, shareChangeFailureNote } from '../core/share-changes.js'
 import {
   TECHNICAL_DEPTH,
   TECHNICAL_METRIC_NAMES,
@@ -143,7 +145,7 @@ export const screenStocksTool: Tool<Input> = {
     'For example {"sort_by": "trust_net"} lists the stocks investment trusts bought most, {"sort_by": "foreign_net", "order": "asc"} those foreign investors sold most, {"min_foreign_net": 1, "min_trust_net": 1} those both bought, and {"sort_by": "margin_change"} those whose margin balance grew most.',
     'Flows are in shares, so low-priced stocks rank higher than their TWD value suggests. Without `date`, a flow metric moves the default day back to the latest one whose flows are published (institutional around 15:00-16:30, margin around 21:00 Taipei).',
     '`industry` keeps only the given exchange industries (exact Chinese names such as "半導體業", from the companies\' current profiles).',
-    'Technical metrics come from the last trading days\' closes, highs, lows and volumes, as traded (an ex-dividend drop counts as a fall): return_5d / return_20d, ma5_gap / ma20_gap (% above the moving average), rsi14, from_20d_high / from_20d_low and volume_ratio (量比). For example {"min_ma20_gap": 0, "min_volume_ratio": 2} finds stocks above their 20-day average on double their usual volume, {"min_from_20d_high": 0} those at a 20-day high, {"max_rsi14": 30} oversold ones.',
+    'Technical metrics come from the last trading days\' closes, highs, lows and volumes, restated for splits, par value changes and capital reductions but not for dividends (an ex-dividend drop counts as a fall): return_5d / return_20d, ma5_gap / ma20_gap (% above the moving average), rsi14, from_20d_high / from_20d_low and volume_ratio (量比). For example {"min_ma20_gap": 0, "min_volume_ratio": 2} finds stocks above their 20-day average on double their usual volume, {"min_from_20d_high": 0} those at a 20-day high, {"max_rsi14": 30} oversold ones.',
     'They need up to 21 trading days of full-market quotes, one request per exchange and day (5 or 6 days for return_5d, ma5_gap and volume_ratio); later calls reuse them.',
   ].join(' '),
   inputSchema: {
@@ -315,8 +317,15 @@ export const screenStocksTool: Tool<Input> = {
       }
     }
 
+    // The exchanges publish no valuation or revenue for funds, so an empty answer must not read as "none qualifies".
+    if (needsFundamentals && types.some((type) => type === 'etf' || type === 'etn')) {
+      notes.push('The exchanges publish no P/E, dividend yield, P/B or revenue for ETFs and ETNs, so they never pass those filters or sorts: their absence is missing data, not a yield of zero.')
+    }
+
     // Technical metrics: earlier days of full-market quotes, as many as the metrics used need.
     const technicalValues = new Map<string, Partial<Record<TechnicalMetric, number>>>()
+    /** Share changes inside the technical window, by code. */
+    const restated = new Map<string, PriceAdjustment[]>()
     const technicalUsed = TECHNICAL_METRIC_NAMES.filter((metric) => filters[metric] || sort_by === metric)
     if (technicalUsed.length) {
       const depth = Math.max(...technicalUsed.map((metric) => TECHNICAL_DEPTH[metric]))
@@ -330,11 +339,26 @@ export const screenStocksTool: Tool<Input> = {
         progress?.(loaded, total, `Loaded ${loaded} of about ${total} daily quote reports`)
         return data
       })
+      // Splits, par value changes and capital reductions inside those days, so older prices compare.
+      const earliest = days.at(-1)!.date
+      for (const entry of markets) {
+        const changes = await loadShareChanges(entry, earliest, signal).catch((error: unknown) => {
+          notes.push(`${EXCHANGE[entry]}: ${shareChangeFailureNote(errorText(error))}`)
+          return new Map<string, ShareChange[]>()
+        })
+        for (const [code, list] of changes) {
+          const adjustments = shareAdjustmentsBetween(list, earliest, found.date)
+          if (adjustments.length) restated.set(code, adjustments)
+        }
+      }
       const series = new Map<string, TechnicalBar[]>()
-      const add = (dayQuotes: readonly DailyQuote[]) => {
+      const add = (day: string, dayQuotes: readonly DailyQuote[]) => {
         for (const quote of dayQuotes) {
           const bars = series.get(quote.code) ?? []
-          bars.push({ close: quote.close, high: quote.high, low: quote.low, volume: quote.volume })
+          const factor = factorAt(restated.get(quote.code) ?? [], day)
+          const scale = (value: number | null) => (value === null ? null : value * factor)
+          // Volume before the change is in the old shares, so it is left out and volume_ratio with it.
+          bars.push({ close: quote.close * factor, high: scale(quote.high), low: scale(quote.low), volume: factor === 1 ? quote.volume : null })
           series.set(quote.code, bars)
         }
       }
@@ -353,10 +377,10 @@ export const screenStocksTool: Tool<Input> = {
               return dayQuotes ?? []
             })
           )
-      days.forEach(({ data }, index) => add([...data, ...others[index]]))
+      days.forEach(({ date: day, data }, index) => add(day, [...data, ...others[index]]))
       for (const [code, bars] of series) technicalValues.set(code, technicals(bars))
       notes.push(
-        `Technical metrics use ${days.length} trading days of quotes, ${days.at(-1)!.date} to ${found.date}, as traded (not adjusted for dividends); a stock that did not trade on a day skips it.`
+        `Technical metrics use ${days.length} trading days of quotes, ${days.at(-1)!.date} to ${found.date}, not adjusted for dividends (splits and other share changes are restated); a stock that did not trade on a day skips it.`
       )
       if (days.length < depth) notes.push(`Only ${days.length} trading days were found, so metrics needing more are null.`)
     }
@@ -406,6 +430,10 @@ export const screenStocksTool: Tool<Input> = {
     for (const row of results) {
       const note = highYieldNote(row.code, valuations.get(row.code) ?? null)
       if (note) notes.push(note)
+      const changed = restated.get(row.code)
+      if (changed) {
+        notes.push(`${row.code}: technical metrics are restated for its ${describeShareChanges(changed)}; volume_ratio is left out when that falls in the last 5 trading days.`)
+      }
     }
     return { date: found.date, matched: matched.length, results, filters: industry ? { ...filters, industry: [...industry.names] } : filters, notes }
   },

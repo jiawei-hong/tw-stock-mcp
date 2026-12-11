@@ -1,3 +1,4 @@
+import { factorAt, type PriceAdjustment, scaleBar, shareAdjustmentsBetween } from './adjust.js'
 import {
   CURRENT_MONTH_TTL_MS,
   type DailyBar,
@@ -14,6 +15,7 @@ import {
   stockMonthly,
 } from './history.js'
 import { isIsoDate, type Market, strictNumber, taipeiToday } from './market.js'
+import { laterChangeNote, loadShareChanges, type ShareChange, shareChangeFailureNote, shareChangeNote } from './share-changes.js'
 
 /**
  * Monthly and yearly trading statistics for one security, so month and year
@@ -39,6 +41,10 @@ import { isIsoDate, type Market, strictNumber, taipeiToday } from './market.js'
  * year bars take their close from each December's daily page (one request per
  * year). No data: TWSE stat "很抱歉，沒有符合條件的資料!", TPEx stat
  * "查無該筆資料,請重新查詢!!" with no tables.
+ *
+ * The statistics are as traded, so share changes (share-changes.ts) are applied
+ * here: periods before one are rescaled, and the period holding one, which mixes
+ * both share bases, takes its high and low from daily data.
  */
 
 export type StatisticsInterval = 'month' | 'year'
@@ -60,6 +66,8 @@ export type PeriodStat = {
   trades: number | null
   /** Month rows: percent of listed shares traded. */
   turnover_rate?: number | null
+  /** `volume` restated in the window's last share basis, for average_price; absent when it is `volume`. */
+  price_volume?: number | null
 }
 
 /** An output bar built from statistics. */
@@ -111,6 +119,8 @@ export type StatisticsHistory = {
   bars: StatBar[]
   summary: StatisticsSummary | null
   notes: string[]
+  /** Share changes applied inside the window, oldest first. */
+  adjustments: PriceAdjustment[]
 }
 
 const round = (value: number, digits = 2) => Math.round(value * 10 ** digits) / 10 ** digits
@@ -264,6 +274,8 @@ function averagePrice(turnover: number | null, volume: number | null): number | 
   return turnover === null || !volume ? null : round(turnover / volume)
 }
 
+const priceVolume = (stat: PeriodStat) => (stat.price_volume === undefined ? stat.volume : stat.price_volume)
+
 type Part = { price: number | null; date: string | null }
 
 function extreme(parts: Part[], pick: (left: number, right: number) => boolean): Part {
@@ -287,14 +299,18 @@ function combine(period: string, parts: readonly PeriodStat[]): PeriodStat {
     volume: sum(parts.map((part) => part.volume)),
     turnover: sum(parts.map((part) => part.turnover)),
     trades: sum(parts.map((part) => part.trades)),
+    price_volume: sum(parts.map(priceVolume)),
   }
 }
 
 /** A daily bar as a one-day period, so it can be combined. TPEx month highs are closes, so use closes there. */
-function dayStat(bar: DailyBar, closesOnly: boolean): PeriodStat {
+function dayStat(traded: DailyBar, closesOnly: boolean, adjustments: readonly PriceAdjustment[]): PeriodStat {
+  const factor = factorAt(adjustments, traded.date)
+  const bar = scaleBar(traded, factor)
   const high = closesOnly ? bar.close : (bar.high ?? bar.close)
   const low = closesOnly ? bar.close : (bar.low ?? bar.close)
   return {
+    price_volume: bar.volume === null ? null : bar.volume / factor,
     period: bar.date,
     high,
     low,
@@ -304,6 +320,23 @@ function dayStat(bar: DailyBar, closesOnly: boolean): PeriodStat {
     turnover: bar.turnover,
     trades: bar.trades,
   }
+}
+
+/**
+ * A statistics row restated in the window's last share basis. `days` are the
+ * loaded daily bars as traded; a month holding a share change needs all of its own.
+ */
+function restate(stat: PeriodStat, adjustments: readonly PriceAdjustment[], days: readonly DailyBar[], closesOnly: boolean): PeriodStat {
+  const isMonth = stat.period.length === 7
+  if (isMonth && adjustments.some((entry) => entry.date.startsWith(stat.period))) {
+    const own = days.filter((bar) => bar.date.startsWith(stat.period))
+    const { high, low, price_volume } = combine(stat.period, own.map((bar) => dayStat(bar, closesOnly, adjustments)))
+    return { ...stat, high, low, price_volume }
+  }
+  const factor = factorAt(adjustments, isMonth ? `${stat.period}-31` : `${stat.period}-12-31`)
+  if (factor === 1) return stat
+  const scale = (value: number | null) => (value === null ? null : round(value * factor))
+  return { ...stat, high: scale(stat.high), low: scale(stat.low), price_volume: stat.volume === null ? null : stat.volume / factor }
 }
 
 type Page = { stats: PeriodStat[] } | { daily: DailyBar[] }
@@ -339,6 +372,8 @@ const EXCHANGE: Record<Market, string> = { tse: 'TWSE', otc: 'TPEx' }
  * month bars, one statistics page per calendar year plus two daily pages (the
  * month before the window, and the last month); year bars, one yearly page
  * (TWSE adds this year's monthly page) plus one December daily page per year.
+ * A share change adds the daily page of its month (and, for year bars, that
+ * year's monthly page) and the exchange's resume price tables.
  */
 export async function loadStatisticsHistory(
   code: string,
@@ -355,6 +390,18 @@ export async function loadStatisticsHistory(
   const dailyStep = (month: string) => tagged(monthStep(daily, month, signal), (bars) => ({ daily: bars }))
   const exchange = EXCHANGE[market]
   const years = [...new Set(window.periods.map((period) => Number(period.slice(0, 4))))]
+  let failure: string | undefined
+  const changes = await loadShareChanges(market, window.start, signal).then(
+    (all) => all.get(code) ?? [],
+    (error: unknown): ShareChange[] => {
+      signal?.throwIfAborted()
+      failure = error instanceof Error ? error.message : String(error)
+      return []
+    }
+  )
+  const adjustments = shareAdjustmentsBetween(changes, '', window.end).filter((entry) => entry.date >= window.start)
+  const changedMonths = [...new Set(adjustments.map((entry) => entry.date.slice(0, 7)))]
+  const changedYears = new Set(adjustments.map((entry) => entry.date.slice(0, 4)))
   const monthlyStep = (year: number) =>
     statsStep(
       `${exchange} monthly statistics for ${code} in ${year}`,
@@ -368,7 +415,7 @@ export async function loadStatisticsHistory(
   let dailyMonths: string[]
   if (interval === 'month') {
     steps.push(...years.map(monthlyStep))
-    dailyMonths = [previousMonth(window.periods[0]), window.end.slice(0, 7)]
+    dailyMonths = [previousMonth(window.periods[0]), window.end.slice(0, 7), ...changedMonths]
   } else {
     steps.push(
       statsStep(
@@ -379,35 +426,40 @@ export async function loadStatisticsHistory(
         signal
       )
     )
-    // FMNPTK has no row for the current year; build it from this year's months.
-    if (market === 'tse' && years.includes(currentYear)) steps.push(monthlyStep(currentYear))
+    // Years built from their months: the current one on TWSE (FMNPTK has no row for
+    // it) and any with a share change.
+    const fromMonths = new Set([...(market === 'tse' && years.includes(currentYear) ? [currentYear] : []), ...[...changedYears].map(Number)])
+    steps.push(...[...fromMonths].map(monthlyStep))
     // Each year's last close, and the close before the first year.
-    dailyMonths = [years[0] - 1, ...years].map((year) => (year >= currentYear ? currentMonth : `${year}-12`))
+    dailyMonths = [...[years[0] - 1, ...years].map((year) => (year >= currentYear ? currentMonth : `${year}-12`)), ...changedMonths]
   }
   steps.push(...[...new Set(dailyMonths)].map(dailyStep))
 
   // The one multi-request loop for long windows.
   const pages = await runSequentially(steps, signal, onStep)
-  const stats = pages.flatMap((page) => ('stats' in page ? page.stats : []))
-  const days = mergeBars(pages.flatMap((page) => ('daily' in page ? [page.daily] : [])))
+  const traded = mergeBars(pages.flatMap((page) => ('daily' in page ? [page.daily] : [])))
+  const days = traded.map((bar) => scaleBar(bar, factorAt(adjustments, bar.date)))
+  const closesOnly = market === 'otc' && (interval === 'month' || adjustments.length > 0)
+  const stats = pages.flatMap((page) => ('stats' in page ? page.stats : [])).map((stat) => restate(stat, adjustments, traded, closesOnly))
 
   const notes: string[] = []
   const filled: string[] = []
   const byPeriod = new Map(stats.map((stat) => [stat.period, stat]))
-  const closesOnly = interval === 'month' && market === 'otc'
   const periodStats: PeriodStat[] = []
   for (const period of window.periods) {
-    let stat = byPeriod.get(period)
+    const months = interval === 'year' ? stats.filter((entry) => entry.period.startsWith(`${period}-`)) : []
+    // A year with a share change mixes both bases in its yearly row, so it is built from its months.
+    const rebuild = changedYears.has(period) && months.length > 0
+    let stat = rebuild ? undefined : byPeriod.get(period)
     if (!stat) {
-      // Not in the statistics yet (the current month on TWSE, or the current year): combine what is known.
-      const months = interval === 'year' ? stats.filter((entry) => entry.period.startsWith(`${period}-`)) : []
+      // Rebuilt, or not in the statistics yet (the current month on TWSE, or the current year): combine what is known.
       const known = new Set(months.map((entry) => entry.period))
-      const rest = days
+      const rest = traded
         .filter((bar) => bar.date.startsWith(period) && bar.date <= window.end && !known.has(bar.date.slice(0, 7)))
-        .map((bar) => dayStat(bar, closesOnly))
+        .map((bar) => dayStat(bar, closesOnly, adjustments))
       if (!months.length && !rest.length) continue
       stat = combine(period, [...months, ...rest])
-      filled.push(period)
+      if (!rebuild) filled.push(period)
     }
     periodStats.push(stat)
   }
@@ -426,7 +478,7 @@ export async function loadStatisticsHistory(
       low: stat.low,
       close,
       change: close !== null && previous !== undefined ? round(close - previous, 4) : null,
-      average_price: averagePrice(stat.turnover, stat.volume),
+      average_price: averagePrice(stat.turnover, priceVolume(stat)),
       volume: stat.volume,
       turnover: stat.turnover,
       trades: stat.trades,
@@ -443,7 +495,17 @@ export async function loadStatisticsHistory(
       `${filled.join(', ')} ${filled.length === 1 ? 'is' : 'are'} not in the ${interval === 'month' ? 'monthly' : 'yearly'} statistics yet; ${filled.length === 1 ? 'its bar combines' : 'their bars combine'} ${interval === 'year' && market === 'tse' ? 'monthly statistics and ' : ''}daily data${latest ? ` through ${latest.date}` : ''}.`
     )
   }
-  return { bars, summary: summariseStatistics(bars, days, window, notes), notes }
+  if (failure !== undefined) notes.push(shareChangeFailureNote(failure))
+  if (adjustments.length) {
+    notes.push(shareChangeNote(adjustments))
+    const mixed = interval === 'month' ? changedMonths.join(', ') : [...changedYears].join(', ')
+    const source = interval === 'month' ? 'daily data' : `monthly statistics and daily data${market === 'otc' ? ' (closing prices, not intraday extremes)' : ''}`
+    notes.push(`High and low of ${mixed} come from ${source}, as ${interval === 'month' ? 'that month mixes' : 'that year mixes'} both share bases.`)
+  }
+  const later = changes.filter((change) => change.date > window.end)
+  if (later.length) notes.push(laterChangeNote(later))
+  const summary = summariseStatistics(bars, days, window, sum(periodStats.map(priceVolume)), notes)
+  return { bars, summary, notes, adjustments }
 }
 
 function periodBounds(period: string): [string, string] {
@@ -468,6 +530,7 @@ function summariseStatistics(
   bars: readonly StatBar[],
   days: readonly DailyBar[],
   window: StatisticsWindow,
+  totalPriceVolume: number | null,
   notes: string[]
 ): StatisticsSummary | null {
   if (!bars.length) return null
@@ -496,7 +559,7 @@ function summariseStatistics(
     ...(reference ? { reference_date: reference.date, reference_close: reference.close } : {}),
     ...(high ? { high } : {}),
     ...(low ? { low } : {}),
-    average_price: averagePrice(totalTurnover, totalVolume),
+    average_price: averagePrice(totalTurnover, totalPriceVolume),
     total_volume: totalVolume,
     total_turnover: totalTurnover,
   }

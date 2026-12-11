@@ -1,4 +1,4 @@
-import { adjustmentsBetween, cumulativeFactor } from '../core/adjust.js'
+import { adjustmentsBetween, cumulativeFactor, shareAdjustmentsBetween } from '../core/adjust.js'
 import { type ExDividend, loadExDividendYears } from '../core/dividends.js'
 import { type Fundamentals, loadFundamentals } from '../core/fundamentals.js'
 import { type Market, MARKETS, normaliseCode } from '../core/market.js'
@@ -6,6 +6,7 @@ import { type ForeignOwnershipReport, loadForeignOwnership } from '../core/owner
 import { HORIZONS, type Horizon, loadPriceSnapshots, type PriceSnapshots } from '../core/price-returns.js'
 import { type Resolution, resolveSecurity } from '../core/resolve.js'
 import { getSecurities, type Security } from '../core/securities.js'
+import { describeShareChanges, loadShareChanges, type ShareChange } from '../core/share-changes.js'
 import { type Tool } from '../mcp/server.js'
 import { securityOutputSchema } from './search-security.js'
 import { describeUnresolved } from './shared.js'
@@ -105,7 +106,7 @@ export const compareStocksTool: Tool<Input> = {
   description: [
     'Compare 2-10 Taiwan stocks side by side in one call, mixing TWSE (上市) and TPEx (上櫃) freely: latest close, 1M / 3M / 1Y price return and total return, P/E, P/B, dividend yield, latest monthly revenue YoY, gross / operating / net margin from the latest quarterly report, and foreign ownership %.',
     'Use this instead of calling get_stock_overview or get_fundamentals once per stock: it reads full-market snapshots, so its cost does not grow with the number of stocks, and `summary` already gives the highest, lowest and median of every metric, so no arithmetic is needed.',
-    'return_* are price returns between end-of-day closes; total_return_* also count cash and stock dividends and rights, reinvested on the ex-day (the exchanges\' ex-dividend reference prices). Each starts at the last trading day on or before the same date 1, 3 or 12 months before the latest close; `as_of` gives the dates every source covers, per market.',
+    'return_* are price returns between end-of-day closes; total_return_* also count cash and stock dividends and rights, reinvested on the ex-day (the exchanges\' ex-dividend reference prices). Both are restated for splits, par value changes and capital reductions (`notes` names the stocks). Each starts at the last trading day on or before the same date 1, 3 or 12 months before the latest close; `as_of` gives the dates every source covers, per market.',
     'Margins are year to date through margins_period, as Taiwan income statements are cumulative. Prices are TWD.',
     'Accepts codes ("2330", "6488.TWO") or exact names ("台積電"). Inputs that cannot be resolved are listed in `unresolved` with suggestions. A missing value is null with the reason in `notes`; a source that failed is named in `warnings` and the rest is still returned.',
     'End-of-day data only: use get_quote for intraday prices, get_stock_overview for one stock in depth.',
@@ -303,34 +304,47 @@ export const compareStocksTool: Tool<Input> = {
       if (report) foreign[target] = report
     }
 
-    // Ex-dividend days from the earliest start to the latest close, one table per calendar year.
-    // The two exchanges are different hosts, so both load at once.
+    // Ex-dividend days (one table per calendar year) and share changes from the earliest
+    // start to the latest close. The two exchanges are different hosts, so both load at once.
     const exDividends: Partial<Record<Market, Map<string, ExDividend[]>>> = {}
+    const shareChanges: Partial<Record<Market, Map<string, ShareChange[]>>> = {}
     await Promise.all(
       markets.map(async (target) => {
         const prices = snapshots[target]
         const starts = Object.values(prices?.starts ?? {}).flatMap((start) => (start ? [start.date] : [])).sort()
         if (!prices?.latest || !starts.length) return
-        const table = await section(`${LABEL[target]} ex-dividend table (for total returns)`, () => loadExDividendYears(target, starts[0], prices.latest!.date, signal))
+        const [table, changes] = await Promise.all([
+          section(`${LABEL[target]} ex-dividend table (for total returns)`, () => loadExDividendYears(target, starts[0], prices.latest!.date, signal)),
+          section(`${LABEL[target]} split and capital reduction tables (a return across such an event is wrong without them)`, () => loadShareChanges(target, starts[0], signal)),
+        ])
         if (table) exDividends[target] = table
+        if (changes) shareChanges[target] = changes
       })
     )
+    const changesFor = (target: Market, code: string, after: string) =>
+      shareAdjustmentsBetween(shareChanges[target]?.get(code) ?? [], after, snapshots[target]!.latest!.date)
 
     const stocks: Row[] = listed.map((entry) => {
       const prices = snapshots[entry.market]
       const latest = prices?.latest?.closes.get(entry.code)
       const close = latest?.close ?? null
+      /** The start close of a horizon restated in today's shares, with the start date. */
+      const startOf = (horizon: Horizon) => {
+        const start = prices?.starts[horizon]
+        const found = start?.closes.get(entry.code)
+        if (close === null || !start || !found || !prices?.latest) return null
+        return { date: start.date, close: found.close * cumulativeFactor(changesFor(entry.market, entry.code, start.date)) }
+      }
       const priceReturn = (horizon: Horizon) => {
-        const start = prices?.starts[horizon]?.closes.get(entry.code)
-        return close === null || !start ? null : round((close / start.close - 1) * 100)
+        const start = startOf(horizon)
+        return start ? round((close! / start.close - 1) * 100) : null
       }
       const totalReturn = (horizon: Horizon) => {
-        const start = prices?.starts[horizon]
-        const startClose = start?.closes.get(entry.code)
+        const start = startOf(horizon)
         const table = exDividends[entry.market]
-        if (close === null || !start || !startClose || !table || !prices?.latest) return null
-        const factor = cumulativeFactor(adjustmentsBetween(table.get(entry.code) ?? [], start.date, prices.latest.date))
-        return round((close / (startClose.close * factor) - 1) * 100)
+        if (!start || !table) return null
+        const factor = cumulativeFactor(adjustmentsBetween(table.get(entry.code) ?? [], start.date, prices!.latest!.date))
+        return round((close! / (start.close * factor) - 1) * 100)
       }
       const company = fundamentals.get(entry.code)
       const valuation = company?.valuation ?? null
@@ -403,9 +417,14 @@ export const compareStocksTool: Tool<Input> = {
       notes.push('Margins are year to date through margins_period (Taiwan income statements are cumulative), not for that quarter alone.')
     }
 
-    // Why each null is null.
+    // Share changes restated in the returns, then why each null is null.
     for (const row of stocks) {
       const prices = snapshots[row.market]
+      const earliest = Object.values(prices?.starts ?? {}).flatMap((start) => (start ? [start.date] : [])).sort()[0]
+      const changed = prices?.latest && earliest ? changesFor(row.market, row.code, earliest) : []
+      if (changed.length) {
+        notes.push(`${row.code}: returns are restated for its ${describeShareChanges(changed)}, so the change of share basis is not counted as a gain or loss.`)
+      }
       if (prices?.latest && row.close === null) {
         notes.push(`${row.code}: no close on ${prices.latest.date} (suspended, or no trades that day), so close and every return are null; get_history shows its last trade.`)
       } else if (prices?.latest) {

@@ -1,7 +1,7 @@
 import { resetDailyQuotesCache } from '../src/core/daily-quotes.js'
 import { type TechnicalBar, technicals } from '../src/core/technicals.js'
 import { screenStocksTool } from '../src/tools/screen-stocks.js'
-import { stubFetch } from './fixtures.js'
+import { shareTable, splitTable, stubFetch } from './fixtures.js'
 
 /** Newest first, closes as given; high and low 1 either side; volume 1000 unless given. */
 const bars = (closes: number[], volumes: number[] = []): TechnicalBar[] =>
@@ -90,11 +90,50 @@ describe('screen_stocks with technical metrics', () => {
       ['6488', round((420 / 400 - 1) * 100), 1, round((420 / 412 - 1) * 100), null],
     ])
     expect(result.notes).toContain(
-      'Technical metrics use 6 trading days of quotes, 2026-11-19 to 2026-11-26, as traded (not adjusted for dividends); a stock that did not trade on a day skips it.'
+      'Technical metrics use 6 trading days of quotes, 2026-11-19 to 2026-11-26, not adjusted for dividends (splits and other share changes are restated); a stock that did not trade on a day skips it.'
     )
     // Six days on each exchange, nothing earlier.
     expect(calls.filter((url) => url.pathname.endsWith('/MI_INDEX')).map((url) => url.searchParams.get('date'))).toEqual(DAYS)
     expect(calls.filter((url) => url.pathname.endsWith('/dailyQuotes'))).toHaveLength(6)
     expect(progress).toHaveBeenCalled()
+  })
+
+  it('restates prices before a split and leaves volume_ratio out, then says so', async () => {
+    // 2330 traded at four times today's basis until it split 1:4 on 2026-11-24.
+    const traded = (age: number) => (age <= 2 ? 262.5 - 2.5 * age : 1050 - 10 * age)
+    stubFetch(
+      {
+        'www.twse.com.tw': (url) => {
+          const date = url.searchParams.get('date')!
+          const age = DAYS.indexOf(date)
+          if (age < 0) return { stat: '很抱歉，沒有符合條件的資料!' }
+          return { stat: 'OK', date, tables: [{ title: '每日收盤行情(全部)', data: [twseQuote('2330', traded(age), 1000)] }] }
+        },
+      },
+      (url) =>
+        shareTable(url) === 'TWTCAU'
+          ? splitTable([['115/11/24', '2330', '台積電', '分割', '1,020.00', '255.00']])
+          : { stat: 'OK', fields: [], data: [] }
+    )
+    const result = await screenStocksTool.run({ market: 'tse', min_return_5d: -50, sort_by: 'return_5d' }, context)
+
+    const [row] = result.results as Record<string, unknown>[]
+    expect(row).toMatchObject({ code: '2330', return_5d: round((262.5 / (1000 * 0.25) - 1) * 100), volume_ratio: null })
+    expect(result.notes).toContain(
+      '2330: technical metrics are restated for its split on 2026-11-24; volume_ratio is left out when that falls in the last 5 trading days.'
+    )
+  })
+
+  it('says an ETF without a published yield is missing data, not a zero yield', async () => {
+    stubFetch({
+      'www.twse.com.tw': (url) => {
+        if (url.pathname.endsWith('/BWIBBU_d')) return { stat: '很抱歉，沒有符合條件的資料!' }
+        const date = url.searchParams.get('date')!
+        return date === DAYS[0] ? { stat: 'OK', date, tables: [{ title: '每日收盤行情(全部)', data: [twseQuote('0050', 60, 1000)] }] } : { stat: '很抱歉，沒有符合條件的資料!' }
+      },
+    })
+    const result = await screenStocksTool.run({ market: 'tse', types: ['etf'], min_dividend_yield: 5 }, context)
+    expect(result.matched).toBe(0)
+    expect((result.notes as string[]).join(' ')).toContain('The exchanges publish no P/E, dividend yield, P/B or revenue for ETFs and ETNs')
   })
 })

@@ -1,7 +1,7 @@
 import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { adjustForDividends, adjustmentsBetween, cumulativeFactor } from '../src/core/adjust.js'
+import { adjustmentsBetween, adjustPrices, cumulativeFactor } from '../src/core/adjust.js'
 import { CACHE_DIR_ENV, resetDiskCache } from '../src/core/disk-cache.js'
 import { type ExDividend, loadExDividendYears, resetDividendsCache } from '../src/core/dividends.js'
 import type { DailyBar } from '../src/core/history.js'
@@ -28,7 +28,7 @@ describe('dividend adjustment', () => {
 
   it('multiplies every earlier price by the factors after it and recomputes changes', () => {
     const bars = [bar('2026-06-09', 2250, -5), bar('2026-06-10', 2255, 5), bar('2026-06-11', 2260, null), bar('2026-06-12', 2265, 5)]
-    const { bars: adjusted, adjustments } = adjustForDividends(bars, [exDay('2026-06-11', 2255, 2248.99), exDay('2026-01-05', 100, 99)])
+    const { bars: adjusted, adjustments } = adjustPrices(bars, [exDay('2026-06-11', 2255, 2248.99), exDay('2026-01-05', 100, 99)])
     const factor = 2248.99 / 2255
     expect(adjustments).toEqual([{ date: '2026-06-11', type: 'ex_dividend', cash_dividend: 2255 - 2248.99, stock_dividend_per_thousand_shares: 0, factor }])
     expect(adjusted.map((entry) => entry.close)).toEqual([Math.round(2250 * factor * 100) / 100, 2248.99, 2260, 2265])
@@ -36,7 +36,7 @@ describe('dividend adjustment', () => {
     // On the ex-day the change is from the reference price, as the exchange publishes it.
     expect(adjusted.map((entry) => entry.change).slice(1)).toEqual([Math.round((2248.99 - 2250 * factor) * 100) / 100, 11.01, 5])
     // Nothing to apply: the bars come back as they were.
-    expect(adjustForDividends(bars, []).bars).toEqual(bars)
+    expect(adjustPrices(bars, []).bars).toEqual(bars)
   })
 })
 

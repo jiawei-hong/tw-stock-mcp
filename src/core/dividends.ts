@@ -119,7 +119,8 @@ function exType(label: string): ExDividendType | null {
 /** "115年09月16日" or "115/09/16" -> "2026-09-16" */
 const exDate = (value: unknown) => marketDate(String(value ?? '').replace(/[年月]/g, '/').replace('日', ''))
 
-function columns<K extends string>(fields: unknown, names: Record<K, string>, source: string): Record<K, number> {
+/** Column positions by header name, so a reordered table fails loudly instead of misreading. */
+export function columns<K extends string>(fields: unknown, names: Record<K, string>, source: string): Record<K, number> {
   const list = Array.isArray(fields) ? fields.map((name) => String(name).trim()) : []
   const index = {} as Record<K, number>
   for (const [key, name] of Object.entries(names) as [K, string][]) {

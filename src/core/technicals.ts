@@ -1,7 +1,8 @@
 /**
  * Short-horizon technical measures for screening the whole market, computed from
  * the exchanges' all-market daily quotes (one request per market and trading day)
- * rather than per-stock history. Closes are as traded, not dividend-adjusted.
+ * rather than per-stock history. The caller restates prices for share changes
+ * (share-changes.ts); they are not dividend-adjusted.
  */
 
 export const TECHNICAL_METRICS = {

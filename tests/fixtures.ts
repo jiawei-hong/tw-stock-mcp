@@ -1,4 +1,5 @@
 import type { MisRow } from '../src/core/quotes.js'
+import { resetShareChangeCache, SHARE_CHANGE_TABLES } from '../src/core/share-changes.js'
 
 /** Shaped like real TWSE MIS getStockInfo.jsp rows. */
 export function misRow(overrides: Partial<MisRow> = {}): MisRow {
@@ -39,20 +40,45 @@ export const tdccRecords = [
 
 type Route = (url: URL, init?: RequestInit) => unknown
 
-/** A fetch stub that routes by hostname and records requested URLs. */
-export function stubFetch(routes: Record<string, Route>) {
+/** The split, capital reduction or par value table a URL asks for, e.g. "TWTCAU". */
+export function shareTable(url: URL): string | null {
+  const name = url.pathname.split('/').at(-1)!
+  const table = SHARE_CHANGE_TABLES.find((entry) => entry.path.endsWith(name) && url.pathname.endsWith(entry.path))
+  return table ? name : null
+}
+
+/** TWSE TWTCAU with its real headers; rows are [date, code, name, kind, last close, resume reference]. */
+export const splitTable = (rows: string[][]) => ({
+  stat: 'OK',
+  fields: ['恢復買賣日期', 'ETF代號', '名稱', '分割(反分割)', '停止買賣前收盤價格', '恢復買賣參考價', '漲停價格', '跌停價格', '開盤競價基準'],
+  data: rows,
+})
+
+const noShareChanges: Route = (url) =>
+  url.hostname === 'www.twse.com.tw' ? { stat: 'OK', fields: [], data: [] } : { stat: 'ok', tables: [{ fields: [], data: [] }] }
+
+/**
+ * A fetch stub that routes by hostname and records requested URLs. The split,
+ * capital reduction and par value tables are answered by `shareChanges` (empty
+ * unless given) and recorded apart, so `calls` stays about the data under test.
+ */
+export function stubFetch(routes: Record<string, Route>, shareChanges: Route = noShareChanges) {
   const calls: URL[] = []
+  const shareCalls: URL[] = []
   const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
     const url = new URL(String(input))
-    calls.push(url)
-    const route = routes[url.hostname]
+    const isShareTable = shareTable(url) !== null
+    ;(isShareTable ? shareCalls : calls).push(url)
+    const route = isShareTable ? shareChanges : routes[url.hostname]
     if (!route) throw new TypeError(`fetch failed: no route for ${url.hostname}`)
     const body = route(url, init)
     if (body instanceof Response) return body
     return new Response(JSON.stringify(body), { status: 200 })
   })
   vi.stubGlobal('fetch', fetchMock)
-  return { calls, fetchMock }
+  // A new stub is a new world: forget tables another test loaded.
+  resetShareChangeCache()
+  return { calls, shareCalls, fetchMock }
 }
 
 let big5Codes: Map<string, [number, number]> | null = null

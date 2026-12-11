@@ -57,7 +57,7 @@ If the first start never finishes, npm probably cannot reach `registry.npmjs.org
 | `compare_stocks` | 2–10 stocks side by side: close, 1M/3M/1Y price return and total return (dividends reinvested), P/E, P/B, yield, revenue YoY, margins and foreign ownership, with the highest, lowest and median per metric. Costs the same however many stocks you compare. |
 | `search_security` | Find securities by code or name fragment. Excludes warrants and convertible bonds unless asked. |
 | `get_quote` | Near-realtime quotes for up to 50 stocks/ETFs: price, change, OHLC, limits, volume, 5-level bid/ask, status. ETFs add estimated NAV, premium/discount and previous NAV; ETNs add the issuer's estimated indicative value (指標價值) and premium. |
-| `get_history` | Daily/weekly bars for up to a year, monthly/yearly bars for up to 10 years (from exchange statistics), with a summary, and moving averages and RSI, MACD, KD and Bollinger Bands on windows up to a year. With `adjusted: true`, dividend-adjusted prices (還原股價) for total return. |
+| `get_history` | Daily/weekly bars for up to a year, monthly/yearly bars for up to 10 years (from exchange statistics), with a summary, and moving averages and RSI, MACD, KD and Bollinger Bands on windows up to a year. Prices before a split, par value change or capital reduction are always rescaled to the new share basis; with `adjusted: true`, they are dividend-adjusted too (還原股價) for total return. |
 | `get_fundamentals` | P/E, dividend yield, P/B; latest monthly revenue with MoM/YoY; latest income statement with EPS and margins. Optional (`include`): balance sheet with debt ratio, current ratio and ROE/ROA; dividend history with cash/stock dividends and ex-dividend dates; company profile with industry, listing and founding dates, paid-in capital, chairman, general manager and website. |
 | `get_revenue_history` | Monthly revenue (月營收) for up to 20 companies and 36 months back to 2016: revenue, MoM, YoY and year to date, with trailing-12-month totals, the window's highest and lowest months and the current YoY growth or decline streak. |
 | `get_announcements` | Material announcements (重大訊息) from the latest filing day on both exchanges, by company or keyword, with the full text on request. |
@@ -84,6 +84,7 @@ Conventions:
 - Prices and amounts in TWD (the exchanges' thousands-of-TWD figures are converted); dates and times in Asia/Taipei.
 - `get_quote` reports volume in lots (1 lot = 1,000 shares); every end-of-day tool reports shares. TPEx lots are converted so both exchanges match.
 - End-of-day tools default to the latest trading day with published data and say which date they used.
+- Splits, reverse splits, par value changes and capital reductions (分割、反分割、變更面額、減資) are not price moves: wherever prices from different days are compared (history, comparisons, overviews, sector windows, technical screens), earlier prices are rescaled by the exchange's resume reference price and the response says so. Volume stays as traded.
 - Unresolvable inputs come back in `unresolved` with suggestions instead of failing the whole call.
 - Slow multi-request calls (long history windows, multi-day institutional totals and streaks, revenue history, sector windows, technical screens) send progress notifications when the client asks for them.
 
@@ -101,12 +102,12 @@ npx -y npm:tw-stock-mcp@0.4.0 --http
 claude mcp add --transport http tw-stock http://127.0.0.1:8886/mcp
 ```
 
-**Disk cache.** Set `TW_STOCK_MCP_CACHE_DIR` to keep past data that cannot change on disk across sessions: months of history that have ended, institutional trading and daily quotes for days before today in Taipei, ex-dividend tables for years that have ended, TAIFEX downloads for past days, and monthly revenue for months at least two months old (past the filing deadline and late filers). Margin, securities lending and day trading reports can be restated after the day, so they are kept only once they are 14 days old. Today's data, errors and empty answers are never cached. `TW_STOCK_MCP_CACHE_MAX_MB` caps its size (default 512); the least recently used files go first. Delete the directory to clear it.
+**Disk cache.** Set `TW_STOCK_MCP_CACHE_DIR` to keep past data that cannot change on disk across sessions: months of history that have ended, institutional trading and daily quotes for days before today in Taipei, ex-dividend, split, capital reduction and par value tables for years that have ended, TAIFEX downloads for past days, and monthly revenue for months at least two months old (past the filing deadline and late filers). Margin, securities lending and day trading reports can be restated after the day, so they are kept only once they are 14 days old. Today's data, errors and empty answers are never cached. `TW_STOCK_MCP_CACHE_MAX_MB` caps its size (default 512); the least recently used files go first. Delete the directory to clear it.
 
 ## Data sources
 
 - Realtime quotes and indices: TWSE MIS (`mis.twse.com.tw`)
-- End-of-day prices, history, index history, multi-year statistics, institutional, margin, day trading and securities lending, foreign ownership, ex-dividend history: `www.twse.com.tw`, `www.tpex.org.tw`
+- End-of-day prices, history, index history, multi-year statistics, institutional, margin, day trading and securities lending, foreign ownership, ex-dividend history, splits, capital reductions and par value changes: `www.twse.com.tw`, `www.tpex.org.tw`
 - ETF estimated NAV and ETN indicative value: the TWSE MIS ETF and ETN disclosure feeds (TWSE and TPEx)
 - Fundamentals (including balance sheets, dividend resolutions and company profiles), material announcements, insider holdings and transfers, and events: TWSE / TPEx OpenAPI (`openapi.twse.com.tw`, `www.tpex.org.tw/openapi`)
 - Monthly revenue history: MOPS monthly revenue summaries (`mopsov.twse.com.tw`)

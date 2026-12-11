@@ -1,10 +1,11 @@
 import { resetDailyQuotesCache } from '../src/core/daily-quotes.js'
+import { resetDividendsCache } from '../src/core/dividends.js'
 import { resetFundamentalsCache } from '../src/core/fundamentals.js'
 import { resetOwnershipCache } from '../src/core/ownership.js'
 import { monthsBefore, tradingDayOnOrBefore } from '../src/core/price-returns.js'
 import { resetSecurityCache } from '../src/core/securities.js'
 import { compareStocksTool } from '../src/tools/compare-stocks.js'
-import { stubFetch, tdccRecords } from './fixtures.js'
+import { shareTable, splitTable, stubFetch, tdccRecords } from './fixtures.js'
 
 const context = { signal: new AbortController().signal }
 const NO_DATA = { stat: '很抱歉，沒有符合條件的資料!' }
@@ -118,7 +119,7 @@ const TPEX_EX_FIELDS = ['除權息日期', '代號', '名稱', '除權息前收�
 const tpexEx = [['115/07/16', '6488', '環球晶', '1480.00', '1474.30', '0.000000', '5.700000', '5.700000', '除息', '1620.00', '1330.00', '1475.00', '1474.30', '5.70000000', '0.00000000']]
 const rocYear = (gregorian: string) => String(Number(gregorian.slice(0, 4)) - 1911)
 
-type Overrides = Partial<Record<'twseDaily' | 'tpexDaily' | 'twseForeign' | 'tpexForeign' | 'directory', (url: URL) => unknown>>
+type Overrides = Partial<Record<'twseDaily' | 'tpexDaily' | 'twseForeign' | 'tpexForeign' | 'directory' | 'shareChanges', (url: URL) => unknown>>
 
 function routes(overrides: Overrides = {}) {
   return stubFetch({
@@ -162,7 +163,7 @@ function routes(overrides: Overrides = {}) {
       if (url.pathname.startsWith('/openapi/')) return []
       return notFound()
     },
-  })
+  }, overrides.shareChanges)
 }
 
 const dailyCalls = (calls: URL[]) =>
@@ -172,6 +173,7 @@ const dailyCalls = (calls: URL[]) =>
 
 beforeEach(() => {
   resetDailyQuotesCache()
+  resetDividendsCache()
   resetFundamentalsCache()
   resetOwnershipCache()
   resetSecurityCache()
@@ -210,6 +212,24 @@ const total = (close: number, start: number, exDays: [number, number][]) =>
   Math.round((close / (start * exDays.reduce((product, [reference, before]) => product * (reference / before), 1)) - 1) * 10_000) / 100
 
 describe('compare_stocks', () => {
+  it('restates price and total returns across a split, and says so', async () => {
+    // A 1:4 split on 2026-10-01: after the 3M and 1Y starts, before the 1M start.
+    routes({
+      shareChanges: (url) =>
+        shareTable(url) === 'TWTCAU' && url.searchParams.get('startDate')!.startsWith('2026')
+          ? splitTable([['115/10/01', '2330', '台積電', '分割', '1,000.00', '250.00']])
+          : { stat: 'OK', fields: [], data: [] },
+    })
+    const result = await compareStocksTool.run({ symbols: ['2330', '2317'] }, context)
+    const [split, other] = result.stocks as Record<string, unknown>[]
+    expect(split).toMatchObject({
+      return_1m_percent: 7.14, return_3m_percent: 400, return_1y_percent: 500,
+      total_return_3m_percent: total(1500, 300, [[2377.99, 2385]]),
+    })
+    expect(other).toMatchObject({ return_1m_percent: 25, return_3m_percent: 8.7 })
+    expect(result.notes).toContain('2330: returns are restated for its split on 2026-10-01, so the change of share basis is not counted as a gain or loss.')
+  })
+
   it('lines up both markets from full-market snapshots, one request per market per day', async () => {
     const { calls } = routes()
     const result = await compareStocksTool.run({ symbols: ['2330', '鴻海', '6488.TWO', '0050', '2801', '台積電', '台積'] }, context)
@@ -307,6 +327,7 @@ describe('compare_stocks', () => {
     await compareStocksTool.run({ symbols: ['2330', '2317'] }, context)
     const two = calls.length
     resetDailyQuotesCache()
+    resetDividendsCache()
     resetFundamentalsCache()
     resetOwnershipCache()
     resetSecurityCache()

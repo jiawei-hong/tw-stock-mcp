@@ -4,7 +4,7 @@ import { resetInstitutionalCache } from '../src/core/institutional.js'
 import { resetOwnershipCache } from '../src/core/ownership.js'
 import { aggregateSectors, type SectorStock, sortSectors } from '../src/core/sectors.js'
 import { getSectorPerformanceTool } from '../src/tools/get-sector-performance.js'
-import { stubFetch } from './fixtures.js'
+import { shareTable, splitTable, stubFetch } from './fixtures.js'
 
 const stock = (code: string, industry: string, reference: number | null, close: number | null, extra: Partial<SectorStock> = {}): SectorStock => ({
   code, name: code, market: 'tse', industry, close, reference_close: reference, issued_shares: 1000, turnover: 100,
@@ -137,6 +137,24 @@ describe('get_sector_performance', () => {
     })
     expect(shipping).toMatchObject({ industry: '航運業', weighted_change_percent: -5, turnover: 3e9, turnover_share_percent: Math.round((3 / 16) * 10_000) / 100 })
     expect(result.totals).toMatchObject({ stocks: 4, turnover: 16e9 })
+  })
+
+  it('restates the reference close of a stock that split in the window', async () => {
+    // 2303 split 1:2 on 2026-11-26: 49 against a restated 25, not against 50.
+    stubFetch(routes(), (url) =>
+      shareTable(url) === 'TWTCAU'
+        ? splitTable([['115/11/26', '2303', '聯電', '分割', '50.00', '25.00']])
+        : url.hostname === 'www.twse.com.tw' ? { stat: 'OK', fields: [], data: [] } : { stat: 'ok', tables: [{ fields: [], data: [] }] }
+    )
+    const result = await getSectorPerformanceTool.run({ market: 'tse' }, context)
+    const [chips] = result.industries as { industry: string; [key: string]: unknown }[]
+    expect(chips).toMatchObject({
+      industry: '半導體業',
+      advancers: 2,
+      weighted_change_percent: Math.round(((1100 * 25e9 + 49 * 12e9) / (1000 * 25e9 + 25 * 12e9) - 1) * 10_000) / 100,
+      median_change_percent: Math.round(((10 + 96) / 2) * 100) / 100,
+    })
+    expect(result.notes).toContain('Reference closes are restated for a split, par value change or capital reduction in between: 2303.')
   })
 
   it('measures several days from the day before the window and keeps going when flows fail', async () => {

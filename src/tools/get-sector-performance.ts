@@ -1,9 +1,11 @@
+import { cumulativeFactor, shareAdjustmentsBetween } from '../core/adjust.js'
 import { type DailyQuote, loadTpexDaily, loadTwseDaily } from '../core/daily-quotes.js'
 import { type InstitutionalRow, loadInstitutional } from '../core/institutional.js'
 import { type Market, MARKETS } from '../core/market.js'
 import { loadForeignOwnership } from '../core/ownership.js'
 import { loadIndustries } from '../core/profile.js'
 import { aggregateSectors, type Flows, SECTOR_SORTS, type SectorSort, type SectorStock, sortSectors } from '../core/sectors.js'
+import { loadShareChanges, type ShareChange, shareChangeFailureNote } from '../core/share-changes.js'
 import { findTradingDay, noTradingDataMessage, previousTradingDays } from '../core/trading-day.js'
 import { type Tool, ToolError } from '../mcp/server.js'
 
@@ -40,7 +42,7 @@ export const getSectorPerformanceTool: Tool<Input> = {
   description: [
     'How each exchange industry (類股, e.g. 半導體業, 航運業, 金融保險業) did over the last 1-10 trading days on TWSE and TPEx, to see sector rotation (類股輪動) and where money is going:',
     'market-cap weighted and median price change, advancers and decliners, turnover and its share of all stocks\' turnover, three institutional groups\' (三大法人) net buying in TWD, and the three best and worst stocks.',
-    'Changes run from the close on the trading day before the window (reference_date) to the close on `date`. They are price changes: a stock going ex-dividend in the window counts its drop.',
+    'Changes run from the close on the trading day before the window (reference_date) to the close on `date`. They are price changes: a stock going ex-dividend in the window counts its drop, while splits, par value changes and capital reductions are restated.',
     'Covers common stocks with an exchange industry (ETFs and warrants have none). Industries with the same name on both exchanges are combined; pass `market` to see one exchange.',
     `Each day costs about two requests per exchange (quotes and institutional trades), so a ${MAX_DAYS}-day window is around 40 requests the first time; earlier days are cached.`,
   ].join(' '),
@@ -154,7 +156,18 @@ export const getSectorPerformanceTool: Tool<Input> = {
       })
     )
 
-    const [industries, ...ownership] = await Promise.all([
+    // Splits, par value changes and capital reductions since the reference day, per market.
+    const shareChanges = Promise.all(
+      markets.map((target) =>
+        loadShareChanges(target, reference, signal).catch((error: unknown) => {
+          warnings.push(`${LABEL[target]}: ${shareChangeFailureNote(message(error))}`)
+          return new Map<string, ShareChange[]>()
+        })
+      )
+    )
+    const restated: string[] = []
+    const [changesByMarket, industries, ...ownership] = await Promise.all([
+      shareChanges,
       loadIndustries(markets, signal),
       ...markets.map((target) =>
         loadForeignOwnership(target, signal).catch((error: unknown) => {
@@ -190,13 +203,16 @@ export const getSectorPerformanceTool: Tool<Input> = {
           flows.total += row.total_net * quote.close
         }
         const quote = latest.get(code) ?? before.get(code)!
+        const changed = shareAdjustmentsBetween(changesByMarket[index].get(code) ?? [], reference, window[0])
+        const referenceClose = before.get(code)?.close ?? null
+        if (changed.length && referenceClose !== null && latest.has(code)) restated.push(code)
         stocks.push({
           code,
           name: quote.name,
           market: target,
           industry,
           close: latest.get(code)?.close ?? null,
-          reference_close: before.get(code)?.close ?? null,
+          reference_close: referenceClose === null ? null : referenceClose * cumulativeFactor(changed),
           issued_shares: shares?.get(code)?.ownership.issued_shares ?? null,
           turnover,
           flows,
@@ -212,6 +228,9 @@ export const getSectorPerformanceTool: Tool<Input> = {
       `Changes are from the ${reference} closes to the ${window[0]} closes; a stock that went ex-dividend in between counts the drop.`,
       'institutional_net values each day\'s net shares at that day\'s close, so it approximates the TWD traded.'
     )
+    if (restated.length) {
+      notes.push(`Reference closes are restated for a split, par value change or capital reduction in between: ${restated.join(', ')}.`)
+    }
     return {
       date: window[0],
       start_date: window.at(-1)!,

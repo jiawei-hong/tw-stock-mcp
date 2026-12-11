@@ -1,4 +1,4 @@
-import { adjustForDividends, type PriceAdjustment } from '../core/adjust.js'
+import { adjustPrices, isShareChange, type PriceAdjustment } from '../core/adjust.js'
 import { type Bar, buildBars, type Interval, type Summary, summarise } from '../core/analysis.js'
 import { loadExDividendYears } from '../core/dividends.js'
 import {
@@ -31,6 +31,7 @@ import {
   STATISTICS_YEARS,
 } from '../core/period-stats.js'
 import { resolveSecurity } from '../core/resolve.js'
+import { laterChangeNote, loadShareChanges, type ShareChange, shareChangeFailureNote, shareChangeNote } from '../core/share-changes.js'
 import { type Tool, ToolError } from '../mcp/server.js'
 import { describeUnresolved } from './shared.js'
 
@@ -129,9 +130,10 @@ export async function finishDaily(
     }
   }
 
+  // Drop the rest of the last month first, so an event after the window does not rescale it.
+  bars = bars.filter((bar) => bar.date <= span.end)
   if (adjust && bars.length) bars = await adjust(bars)
   if (source.derivesChange) bars = deriveChanges(bars)
-  bars = bars.filter((bar) => bar.date <= span.end)
   return {
     summary: summarise(bars, span.start),
     bars: buildBars(bars, span.start, interval, periods, indicators),
@@ -269,6 +271,12 @@ function plan(input: Input): Plan {
   return { kind: 'statistics', requested: span, interval, window: statisticsWindow(interval, span.start, span.end) }
 }
 
+/** `adjusted` only when asked for; `adjustments` also whenever a share change was applied. */
+function adjustmentFields(requested: boolean | undefined, dividendAdjusted: boolean, adjustments: PriceAdjustment[]) {
+  if (requested) return { adjusted: dividendAdjusted, adjustments }
+  return adjustments.length ? { adjustments } : {}
+}
+
 const noTradingNote = (start: string, end: string) =>
   `No trading days between ${start} and ${end}. The security may not have been listed yet, may have been suspended, or the window has only holidays.`
 
@@ -283,7 +291,8 @@ export const getHistoryTool: Tool<Input> = {
     `Over ${MAX_SPAN_DAYS} days (\`basis\` "monthly_statistics" or "yearly_statistics"), bars come from the exchanges' monthly or yearly statistics at about one request per year: whole calendar periods with high, low, average_price, volume, turnover and trades but no open; month bars have no close, year bars carry each year's last close. Moving averages and indicators are not available there.`,
     '`summary` gives the change from `reference_close` (the close of the last trading day before the window, as "how did it do this month" means), high/low with dates and volume totals.',
     'Units are normalised across both exchanges: prices in TWD, `volume` in shares, `turnover` in TWD. Dates are Asia/Taipei.',
-    `With \`adjusted: true\` (daily data, windows up to ${MAX_SPAN_DAYS} days), prices are dividend-adjusted (還原股價): every price before an ex-dividend or ex-rights day is multiplied by that day's reference price / previous close, so changes, the summary, moving averages and indicators reflect total return with distributions reinvested; \`adjustments\` lists the ex-days applied. Volume and turnover stay as traded.`,
+    'Splits, reverse splits, par value changes and capital reductions are always accounted for, with or without `adjusted`: earlier prices are multiplied by the exchange\'s resume reference price / last close, so a change across one is not a false gain or loss; `adjustments` lists them and `notes` says so.',
+    `With \`adjusted: true\` (daily data, windows up to ${MAX_SPAN_DAYS} days), prices are also dividend-adjusted (還原股價): every price before an ex-dividend or ex-rights day is multiplied by that day's reference price / previous close, so changes, the summary, moving averages and indicators reflect total return with distributions reinvested. Volume and turnover stay as traded.`,
     'Data is end-of-day and updates after the close (about 14:30 Taipei); use get_quote for intraday prices.',
   ].join(' '),
   inputSchema: {
@@ -372,14 +381,15 @@ export const getHistoryTool: Tool<Input> = {
       adjusted: { type: 'boolean', description: 'Only when adjusted was requested: whether the prices are dividend-adjusted (false if the ex-dividend table was unavailable or the window is over ' + MAX_SPAN_DAYS + ' days; notes says why)' },
       adjustments: {
         type: 'array',
-        description: 'Only with adjusted: the ex-days applied, oldest first, including any before the window that affect moving averages and indicators',
+        description: 'The events applied, oldest first, including any before the window that affect moving averages and indicators: share changes whenever there are any, ex-days only with adjusted. Left out when adjusted was not requested and there is no share change.',
         items: {
           type: 'object',
           properties: {
-            date: { type: 'string' },
-            type: { type: 'string', enum: ['ex_dividend', 'ex_rights', 'ex_rights_and_dividend'] },
-            cash_dividend: { ...nullableNumber, description: 'TWD per share; null when TWSE does not split a combined ex-rights-and-dividend day' },
+            date: { type: 'string', description: 'The ex-day, or the day trading resumed on the new share basis' },
+            type: { type: 'string', enum: ['ex_dividend', 'ex_rights', 'ex_rights_and_dividend', 'split', 'reverse_split', 'par_value_change', 'capital_reduction'] },
+            cash_dividend: { ...nullableNumber, description: 'TWD per share; null for share changes, and when TWSE does not split a combined ex-rights-and-dividend day' },
             stock_dividend_per_thousand_shares: nullableNumber,
+            reason: { type: 'string', enum: ['offset_losses', 'cash_refund'], description: 'Capital reductions only' },
             factor: { type: 'number', description: 'reference price / previous close; earlier prices are multiplied by it' },
           },
         },
@@ -425,7 +435,8 @@ export const getHistoryTool: Tool<Input> = {
         )
       }
       if (input.adjusted) {
-        notes.push(`Prices are as traded, not dividend-adjusted: adjustment needs daily data, so a window of ${MAX_SPAN_DAYS} days or less.`)
+        const traded = history.adjustments.length ? 'Prices are' : 'Prices are as traded,'
+        notes.push(`${traded} not dividend-adjusted: adjustment needs daily data, so a window of ${MAX_SPAN_DAYS} days or less.`)
       }
       if (!history.summary) notes.push(noTradingNote(window.start, window.end))
       return {
@@ -438,7 +449,7 @@ export const getHistoryTool: Tool<Input> = {
         end: window.end,
         summary: history.summary,
         bars: history.bars,
-        ...(input.adjusted ? { adjusted: false, adjustments: [] } : {}),
+        ...adjustmentFields(input.adjusted, false, history.adjustments),
         notes,
       }
     }
@@ -452,30 +463,47 @@ export const getHistoryTool: Tool<Input> = {
       if (bars.length) break
     }
 
-    let adjustments: PriceAdjustment[] | null = null
-    const adjustNotes: string[] = []
-    const adjust = input.adjusted
-      ? async (daily: DailyBar[]) => {
-          try {
-            const events = (await loadExDividendYears(market, daily[0].date, daily.at(-1)!.date, signal)).get(resolution.code) ?? []
-            const result = adjustForDividends(daily, events)
-            adjustments = result.adjustments
-            return result.bars
-          } catch (error) {
-            adjustNotes.push(`Prices are as traded, not dividend-adjusted: the ex-dividend table is unavailable (${error instanceof Error ? error.message : String(error)}).`)
-            return daily
-          }
-        }
-      : undefined
-    const result = await finishDaily(stockMonthly(resolution.code, market), span, bars, dailyOptions(input, interval), signal, adjust)
-    result.notes.push(...adjustNotes)
-    if (!result.summary) result.notes.push(noTradingNote(span.start, span.end))
-    const applied = adjustments as PriceAdjustment[] | null
-    if (applied?.length) {
-      result.notes.push(`Dividend-adjusted for ${applied.length} ex-day${applied.length > 1 ? 's' : ''} (${applied.map((entry) => entry.date).join(', ')}); prices from ${applied.at(-1)!.date} on are as traded.`)
-    } else if (applied) {
-      result.notes.push('No ex-dividend or ex-rights days in the loaded period, so the prices need no adjustment.')
+    let adjustments: PriceAdjustment[] = []
+    /** Share changes after the last bar (past the window, or resumed today), which the prices do not reflect. */
+    let later: ShareChange[] = []
+    let dividendAdjusted = false
+    const failures: { shares?: string; dividends?: string } = {}
+    const adjust = async (daily: DailyBar[]) => {
+      const [first, last] = [daily[0].date, daily.at(-1)!.date]
+      const failed = (key: keyof typeof failures) => (error: unknown) => {
+        signal.throwIfAborted()
+        failures[key] = error instanceof Error ? error.message : String(error)
+        return null
+      }
+      const [changes, events] = await Promise.all([
+        loadShareChanges(market, first, signal).then((all) => all.get(resolution.code) ?? [], failed('shares')),
+        input.adjusted
+          ? loadExDividendYears(market, first, last, signal).then((all) => all.get(resolution.code) ?? [], failed('dividends'))
+          : null,
+      ])
+      later = (changes ?? []).filter((change) => change.date > last)
+      dividendAdjusted = events !== null
+      const result = adjustPrices(daily, events ?? [], changes ?? [])
+      adjustments = result.adjustments
+      return result.bars
     }
+    const result = await finishDaily(stockMonthly(resolution.code, market), span, bars, dailyOptions(input, interval), signal, adjust)
+
+    const shareDays = adjustments.filter(isShareChange)
+    const exDays = adjustments.filter((entry) => !isShareChange(entry))
+    if (failures.dividends !== undefined) {
+      const traded = shareDays.length ? 'Prices are' : 'Prices are as traded,'
+      result.notes.push(`${traded} not dividend-adjusted: the ex-dividend table is unavailable (${failures.dividends}).`)
+    }
+    if (failures.shares !== undefined) result.notes.push(shareChangeFailureNote(failures.shares))
+    if (!result.summary) result.notes.push(noTradingNote(span.start, span.end))
+    if (dividendAdjusted && exDays.length) {
+      result.notes.push(`Dividend-adjusted for ${exDays.length} ex-day${exDays.length > 1 ? 's' : ''} (${exDays.map((entry) => entry.date).join(', ')}); prices from ${adjustments.at(-1)!.date} on are as traded.`)
+    } else if (dividendAdjusted) {
+      result.notes.push(`No ex-dividend or ex-rights days in the loaded period${shareDays.length ? '.' : ', so the prices need no adjustment.'}`)
+    }
+    if (shareDays.length) result.notes.push(shareChangeNote(shareDays))
+    if (later.length) result.notes.push(laterChangeNote(later))
     return {
       code: resolution.code,
       name: resolution.name,
@@ -486,7 +514,7 @@ export const getHistoryTool: Tool<Input> = {
       end: span.end,
       summary: result.summary,
       bars: result.bars,
-      ...(input.adjusted ? { adjusted: applied !== null, adjustments: applied ?? [] } : {}),
+      ...adjustmentFields(input.adjusted, dividendAdjusted, adjustments),
       notes: result.notes,
     }
   },
