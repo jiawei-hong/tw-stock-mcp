@@ -3,7 +3,7 @@
   "name": "io.github.jiawei-hong/tw-stock-mcp",
   "title": "Taiwan Stock",
   "description": "Taiwan stock market data from TWSE and TPEx: quotes, history, fundamentals, flows and screens",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "repository": {
     "url": "https://github.com/jiawei-hong/tw-stock-mcp",
     "source": "github"
@@ -13,7 +13,7 @@
     {
       "registryType": "npm",
       "identifier": "tw-stock-mcp",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "transport": {
         "type": "stdio"
       },

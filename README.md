@@ -15,19 +15,19 @@ Requires Node.js 22 or later. Pin a version so an upstream change can never reac
 **Claude Code**
 
 ```bash
-claude mcp add tw-stock -- npx -y npm:tw-stock-mcp@0.5.0
+claude mcp add tw-stock -- npx -y npm:tw-stock-mcp@0.6.0
 ```
 
 **Codex CLI**
 
 ```bash
-codex mcp add tw-stock -- npx -y npm:tw-stock-mcp@0.5.0
+codex mcp add tw-stock -- npx -y npm:tw-stock-mcp@0.6.0
 ```
 
 **VS Code**
 
 ```bash
-code --add-mcp '{"name":"tw-stock","command":"npx","args":["-y","npm:tw-stock-mcp@0.5.0"]}'
+code --add-mcp '{"name":"tw-stock","command":"npx","args":["-y","npm:tw-stock-mcp@0.6.0"]}'
 ```
 
 **Claude Desktop, one click** — download [`tw-stock-mcp.mcpb`](https://github.com/jiawei-hong/tw-stock-mcp/releases/latest/download/tw-stock-mcp.mcpb) from the latest release and open it.
@@ -39,7 +39,7 @@ code --add-mcp '{"name":"tw-stock","command":"npx","args":["-y","npm:tw-stock-mc
   "mcpServers": {
     "tw-stock": {
       "command": "npx",
-      "args": ["-y", "npm:tw-stock-mcp@0.5.0"]
+      "args": ["-y", "npm:tw-stock-mcp@0.6.0"]
     }
   }
 }
@@ -101,7 +101,7 @@ Conventions:
 **HTTP mode.** `tw-stock-mcp --http [port]` serves Streamable HTTP at `http://127.0.0.1:8886/mcp`; stdio stays the default. `--host` changes the address, and a non-loopback address requires `TW_STOCK_MCP_TOKEN`, which clients send as `Authorization: Bearer <token>`. Browser origins other than localhost are rejected unless allowed with `--allow-origin`.
 
 ```bash
-npx -y npm:tw-stock-mcp@0.5.0 --http
+npx -y npm:tw-stock-mcp@0.6.0 --http
 claude mcp add --transport http tw-stock http://127.0.0.1:8886/mcp
 ```
 
