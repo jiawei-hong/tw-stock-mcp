@@ -124,16 +124,23 @@ describe('screen_stocks with technical metrics', () => {
     )
   })
 
-  it('says an ETF without a published yield is missing data, not a zero yield', async () => {
+  it('computes ETF yields from distributions, and says what ETFs do not have', async () => {
+    const exFields = ['資料日期', '股票代號', '股票名稱', '除權息前收盤價', '除權息參考價', '權值+息值', '權/息']
     stubFetch({
       'www.twse.com.tw': (url) => {
-        if (url.pathname.endsWith('/BWIBBU_d')) return { stat: '很抱歉，沒有符合條件的資料!' }
-        const date = url.searchParams.get('date')!
-        return date === DAYS[0] ? { stat: 'OK', date, tables: [{ title: '每日收盤行情(全部)', data: [twseQuote('0050', 60, 1000)] }] } : { stat: '很抱歉，沒有符合條件的資料!' }
+        if (url.pathname.endsWith('/TWT49U')) {
+          return url.searchParams.get('startDate')!.startsWith('2026')
+            ? { stat: 'OK', fields: exFields, data: [['115年07月16日', '0056', '元大高股息', '40.00', '36.00', '4.00', '息']] }
+            : { stat: '很抱歉，沒有符合條件的資料!' }
+        }
+        const date = url.searchParams.get('date')
+        return date === DAYS[0]
+          ? { stat: 'OK', date, tables: [{ title: '每日收盤行情(全部)', data: [twseQuote('0050', 60, 1000), twseQuote('0056', 40, 1000)] }] }
+          : { stat: '很抱歉，沒有符合條件的資料!' }
       },
     })
     const result = await screenStocksTool.run({ market: 'tse', types: ['etf'], min_dividend_yield: 5 }, context)
-    expect(result.matched).toBe(0)
-    expect((result.notes as string[]).join(' ')).toContain('The exchanges publish no P/E, dividend yield, P/B or revenue for ETFs and ETNs')
+    expect(result.results).toEqual([expect.objectContaining({ code: '0056', dividend_yield: 10 })])
+    expect((result.notes as string[]).join(' ')).toContain('ETF dividend_yield is computed here, not published')
   })
 })

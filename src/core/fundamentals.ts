@@ -270,7 +270,7 @@ export function parseIncome(row: Row | undefined): IncomeStatement | null {
     gross_profit: gross,
     operating_income: operating,
     net_income: net,
-    eps: number(row, '基本每股盈餘（元）', 'EPS'),
+    eps: number(row, '基本每股盈餘（元）', '基本每股盈餘', 'EPS'),
     gross_margin_percent: ratio(gross, revenue),
     operating_margin_percent: ratio(operating, revenue),
     net_margin_percent: ratio(net, revenue),
@@ -403,6 +403,48 @@ async function latestQuarters(
     }
   }
   return found
+}
+
+export type Statements = { income: IncomeStatement | null; balance: BalanceSheet | null }
+
+/**
+ * Every company's latest income statement on one market, across all templates, and
+ * with `balanceSheet` its latest balance sheet too. A failed template becomes a warning.
+ */
+export async function loadLatestStatements(
+  market: Market,
+  signal?: AbortSignal,
+  options: FundamentalsOptions = {}
+): Promise<{ results: Map<string, Statements>; warnings: string[] }> {
+  const warnings: string[] = []
+  const latest = async (kind: 'income' | 'balance') => {
+    const label = kind === 'income' ? 'Income statements' : 'Balance sheets'
+    const datasets = await Promise.all(
+      INDUSTRIES.map((industry) =>
+        settle(`${market.toUpperCase()} ${label.toLowerCase()} (${industry})`, loadDataset(market, PATHS[market][kind](industry), signal), warnings)
+      )
+    )
+    const rows = new Map<string, Row>()
+    const order = (row: Row) => {
+      const period = incomePeriod(row)!
+      return period.year * 10 + period.season
+    }
+    for (const dataset of datasets) {
+      for (const [code, entries] of dataset ?? []) {
+        for (const row of entries) {
+          if (incomePeriod(row) && (!rows.has(code) || order(row) > order(rows.get(code)!))) rows.set(code, row)
+        }
+      }
+    }
+    return rows
+  }
+  const [incomes, balances] = await Promise.all([latest('income'), options.balanceSheet ? latest('balance') : new Map<string, Row>()])
+  const results = new Map<string, Statements>()
+  for (const code of new Set([...incomes.keys(), ...balances.keys()])) {
+    const income = parseIncome(incomes.get(code))
+    results.set(code, { income, balance: parseBalanceSheet(balances.get(code), income) })
+  }
+  return { results, warnings }
 }
 
 export type FundamentalsOptions = {

@@ -1,11 +1,15 @@
 import { factorAt, type PriceAdjustment, shareAdjustmentsBetween } from '../core/adjust.js'
 import { type DailyQuote, loadTpexDaily, loadTwseDaily } from '../core/daily-quotes.js'
+import { loadDistributionLookup } from '../core/etf-funds.js'
 import {
+  HIGH_YIELD_PERCENT,
   highYieldNote,
   loadDataset,
+  loadLatestStatements,
   loadValuations,
   parseRevenue,
   revenuePath,
+  type Statements,
   type Valuation,
 } from '../core/fundamentals.js'
 import { loadInstitutional } from '../core/institutional.js'
@@ -35,6 +39,12 @@ const METRICS = {
   dividend_yield: 'Dividend yield, %, on the latest annual dividend; above 20% is usually a one-off distribution (flagged in notes)',
   pb_ratio: 'Price/book ratio',
   revenue_yoy: 'Latest monthly revenue growth year over year, %',
+  eps: 'Basic EPS, TWD, year to date through statement_period',
+  gross_margin: 'Gross margin, %, year to date (banks, brokers, holding companies and insurers have none)',
+  operating_margin: 'Operating margin, %, year to date (banks and holding companies have none)',
+  net_margin: 'Net margin to owners of the parent, %, year to date',
+  roe: 'Return on equity, %, annualised: year-to-date net income to the parent x 4 / quarters elapsed, over period-end parent equity',
+  debt_ratio: 'Total liabilities / total assets, % (banks and insurers normally run around 90%)',
   foreign_net: 'Foreign investor (外資, incl. foreign dealers) net buy on the screened day, shares; negative = net sell',
   trust_net: 'Investment trust (投信) net buy on the screened day, shares; negative = net sell',
   dealer_net: 'Dealer (自營商, proprietary + hedge) net buy on the screened day, shares; negative = net sell',
@@ -44,7 +54,24 @@ const METRICS = {
   ...TECHNICAL_METRICS,
 } as const
 type Metric = keyof typeof METRICS
-const FUNDAMENTAL: readonly Metric[] = ['pe_ratio', 'dividend_yield', 'pb_ratio', 'revenue_yoy']
+/** From the latest quarterly statements, loaded only when one of them is used. */
+const STATEMENT = ['eps', 'gross_margin', 'operating_margin', 'net_margin', 'roe', 'debt_ratio'] as const
+type StatementMetric = (typeof STATEMENT)[number]
+const NEEDS_BALANCE: readonly Metric[] = ['roe', 'debt_ratio']
+const FUNDAMENTAL: readonly Metric[] = ['pe_ratio', 'dividend_yield', 'pb_ratio', 'revenue_yoy', ...STATEMENT]
+
+function statementValues(statements: Statements | undefined): Record<StatementMetric, number | null> {
+  const income = statements?.income
+  const balance = statements?.balance
+  return {
+    eps: income?.eps ?? null,
+    gross_margin: income?.gross_margin_percent ?? null,
+    operating_margin: income?.operating_margin_percent ?? null,
+    net_margin: income?.net_margin_percent ?? null,
+    roe: balance?.roe_annualised_percent ?? null,
+    debt_ratio: balance?.debt_ratio_percent ?? null,
+  }
+}
 const INSTITUTIONAL: readonly Metric[] = ['foreign_net', 'trust_net', 'dealer_net', 'institutional_net']
 const CREDIT: readonly Metric[] = ['margin_change', 'short_change']
 
@@ -113,7 +140,9 @@ type Row = {
   margin_change: number | null
   short_change: number | null
   industry: string | null
-} & Record<TechnicalMetric, number | null>
+  statement_period: string | null
+} & Record<TechnicalMetric, number | null> &
+  Record<StatementMetric, number | null>
 
 const boundProperties = Object.fromEntries(
   (Object.entries(METRICS) as [Metric, string][]).flatMap(([metric, label]) => [
@@ -137,7 +166,8 @@ export const screenStocksTool: Tool<Input> = {
   name: 'screen_stocks',
   title: 'Screen Taiwan stocks',
   description: [
-    'Filter all TWSE and TPEx stocks by end-of-day price, change, volume and turnover, and by valuation (P/E, dividend yield, P/B) and monthly revenue growth.',
+    'Filter all TWSE and TPEx stocks by end-of-day price, change, volume and turnover, by valuation (P/E, dividend yield, P/B) and monthly revenue growth, and by profitability from the latest quarterly statements (eps, gross_margin, operating_margin, net_margin, roe, debt_ratio), e.g. {"min_roe": 15, "max_debt_ratio": 50}.',
+    'For ETFs (types ["etf"]) dividend_yield is the last 12 months of cash distributions / close, computed here; they have no other fundamentals.',
     'Every filter is an optional min_/max_ bound, e.g. {"min_dividend_yield": 5, "max_pe_ratio": 15, "min_turnover": 100000000}. Rows missing a filtered metric are excluded.',
     'Defaults to common stocks only; results are sorted by `sort_by` (default turnover, descending).',
     'Price filters use the latest (or given) trading day; fundamental filters always use the latest published snapshot, so `date` cannot be combined with them.',
@@ -188,6 +218,10 @@ export const screenStocksTool: Tool<Input> = {
             type: { type: 'string', enum: SECURITY_TYPES }, price: { type: 'number' }, change_percent: nullableNumber,
             volume: nullableNumber, turnover: nullableNumber, pe_ratio: nullableNumber, dividend_yield: nullableNumber,
             pb_ratio: nullableNumber, revenue_yoy: nullableNumber, revenue_month: { type: ['string', 'null'] },
+            ...Object.fromEntries(
+              STATEMENT.map((metric) => [metric, { ...nullableNumber, description: `${METRICS[metric]}. null unless a statement metric is filtered or sorted on` }])
+            ),
+            statement_period: { type: ['string', 'null'], description: 'Quarter of the statements used, e.g. "2026 Q3"' },
             ...flowProperties,
             ...Object.fromEntries(
               TECHNICAL_METRIC_NAMES.map((metric) => [metric, { ...nullableNumber, description: `${TECHNICAL_METRICS[metric]}. null unless a technical metric is filtered or sorted on, or with too few trading days` }])
@@ -317,10 +351,39 @@ export const screenStocksTool: Tool<Input> = {
       }
     }
 
-    // The exchanges publish no valuation or revenue for funds, so an empty answer must not read as "none qualifies".
-    if (needsFundamentals && types.some((type) => type === 'etf' || type === 'etn')) {
-      notes.push('The exchanges publish no P/E, dividend yield, P/B or revenue for ETFs and ETNs, so they never pass those filters or sorts: their absence is missing data, not a yield of zero.')
+    const uses = (metric: Metric) => Boolean(filters[metric]) || sort_by === metric
+
+    // Statement metrics: every company's latest quarter, only when one of them is used.
+    const statements = new Map<string, Statements>()
+    if (STATEMENT.some(uses)) {
+      for (const entry of markets) {
+        const loaded = await loadLatestStatements(entry, signal, { balanceSheet: NEEDS_BALANCE.some(uses) })
+        notes.push(...loaded.warnings.map((warning) => `${warning}, so those companies fail its filters.`))
+        for (const [code, value] of loaded.results) statements.set(code, value)
+      }
+      notes.push('Statement metrics are year to date through each company\'s statement_period (ROE annualised from it), so compare companies on the same quarter.')
     }
+
+    // ETF yields are computed from distributions, as the exchanges publish none.
+    const etfYields = new Map<Market, Awaited<ReturnType<typeof loadDistributionLookup>>>()
+    if (types.includes('etf') && uses('dividend_yield')) {
+      for (const entry of markets) {
+        const lookup = await loadDistributionLookup(entry, found.date, signal).catch((error: unknown) => {
+          signal.throwIfAborted()
+          notes.push(`${EXCHANGE[entry]} ETF distributions unavailable (${errorText(error)}), so its ETFs have no dividend_yield.`)
+          return null
+        })
+        if (lookup) etfYields.set(entry, lookup)
+      }
+      notes.push(`ETF dividend_yield is computed here, not published: cash distributions with an ex-date in the 12 months to ${found.date} / that day's close. Funds listed less than a year ago show less than a full year; 0 means nothing was paid.`)
+    }
+
+    // An empty answer must not read as "no fund qualifies" when the data does not exist.
+    const fundLacks = FUNDAMENTAL.filter((metric) => uses(metric) && metric !== 'dividend_yield')
+    if (types.some((type) => type === 'etf' || type === 'etn') && fundLacks.length) {
+      notes.push(`ETFs and ETNs have no ${fundLacks.join(', ')}, so they never pass those filters or sorts: their absence is missing data, not a value of zero.`)
+    }
+    if (types.includes('etn') && uses('dividend_yield')) notes.push('ETNs have no dividend_yield data, so none passes that filter or sort.')
 
     // Technical metrics: earlier days of full-market quotes, as many as the metrics used need.
     const technicalValues = new Map<string, Partial<Record<TechnicalMetric, number>>>()
@@ -401,8 +464,12 @@ export const screenStocksTool: Tool<Input> = {
         code: quote.code, name: quote.name, market: quote.market, type, price: quote.close,
         change_percent: quote.change_percent, volume: quote.volume, turnover: quote.turnover,
         pe_ratio: valuation?.pe_ratio && valuation.pe_ratio > 0 ? valuation.pe_ratio : null,
-        dividend_yield: valuation?.dividend_yield_percent ?? null,
+        dividend_yield: type === 'etf'
+          ? (etfYields.get(quote.market)?.(quote.code, quote.close).trailing_yield_percent ?? null)
+          : (valuation?.dividend_yield_percent ?? null),
         pb_ratio: valuation?.pb_ratio ?? null,
+        ...statementValues(statements.get(quote.code)),
+        statement_period: statements.get(quote.code)?.income?.period ?? null,
         revenue_yoy: revenue?.yoy_percent ?? null,
         revenue_month: revenue?.month ?? null,
         foreign_net: flowValue(quote, 'foreign_net'), trust_net: flowValue(quote, 'trust_net'),
@@ -430,6 +497,9 @@ export const screenStocksTool: Tool<Input> = {
     for (const row of results) {
       const note = highYieldNote(row.code, valuations.get(row.code) ?? null)
       if (note) notes.push(note)
+      if (row.type === 'etf' && row.dividend_yield !== null && row.dividend_yield > HIGH_YIELD_PERCENT) {
+        notes.push(`${row.code}: trailing yield ${row.dividend_yield}% is unusually high; check get_fundamentals for a one-off distribution before treating it as recurring.`)
+      }
       const changed = restated.get(row.code)
       if (changed) {
         notes.push(`${row.code}: technical metrics are restated for its ${describeShareChanges(changed)}; volume_ratio is left out when that falls in the last 5 trading days.`)

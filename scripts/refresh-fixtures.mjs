@@ -105,6 +105,8 @@ const ENDPOINTS = {
   'tpex-capital-reductions': ({ date, start }) => `${TPEX}/www/zh-tw/bulletin/revivt?${query({ startDate: start.replaceAll('-', '/'), endDate: date.replaceAll('-', '/'), response: 'json' })}`,
   'tpex-par-value-changes': ({ date, start }) => `${TPEX}/www/zh-tw/bulletin/pvChgRslt?${query({ startDate: start.replaceAll('-', '/'), endDate: date.replaceAll('-', '/'), response: 'json' })}`,
   'tpex-foreign-ownership': () => `${TPEX}/www/zh-tw/insti/qfii?date=&response=json`,
+  'tpex-etf-list': () => `${TPEX}/www/zh-tw/ETF/list?type=bond&response=json`,
+  'twse-fund-profiles': () => `${TWSE_OPENAPI}/opendata/t187ap47_L`,
 
   'twse-holidays': () => `${TWSE_OPENAPI}/holidaySchedule/holidaySchedule`,
   'twse-ex-dividend-schedule': () => `${TWSE_OPENAPI}/exchangeReport/TWT48U_ALL`,

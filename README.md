@@ -53,12 +53,12 @@ If the first start never finishes, npm probably cannot reach `registry.npmjs.org
 
 | Tool | What it does |
 | --- | --- |
-| `get_stock_overview` | Everything in one call: quote, 1-month price summary, fundamentals, company profile (industry, listing date, capital), latest institutional and margin trading, foreign ownership against its ceiling, upcoming events, and the latest material announcements (重大訊息). |
-| `compare_stocks` | 2–10 stocks side by side: close, 1M/3M/1Y price return and total return (dividends reinvested), P/E, P/B, yield, revenue YoY, margins and foreign ownership, with the highest, lowest and median per metric. Costs the same however many stocks you compare. |
+| `get_stock_overview` | Everything in one call: quote, 1-month price summary, fundamentals, company profile (industry, listing date, capital), latest institutional and margin trading, foreign ownership against its ceiling, upcoming events, and the latest material announcements (重大訊息). For an ETF: fund type, tracked index, listing date, the last 12 months of distributions and the trailing yield. |
+| `compare_stocks` | 2–10 stocks side by side: close, 1M/3M/1Y price return and total return (dividends reinvested), P/E, P/B, yield (for ETFs, computed from their distributions), revenue YoY, margins and foreign ownership, with the highest, lowest and median per metric. Costs the same however many stocks you compare. |
 | `search_security` | Find securities by code or name fragment. Excludes warrants and convertible bonds unless asked. |
 | `get_quote` | Near-realtime quotes for up to 50 stocks/ETFs: price, change, OHLC, limits, volume, 5-level bid/ask, status. ETFs add estimated NAV, premium/discount and previous NAV; ETNs add the issuer's estimated indicative value (指標價值) and premium. |
 | `get_history` | Daily/weekly bars for up to a year, monthly/yearly bars for up to 10 years (from exchange statistics), with a summary, and moving averages and RSI, MACD, KD and Bollinger Bands on windows up to a year. Prices before a split, par value change or capital reduction are always rescaled to the new share basis; with `adjusted: true`, they are dividend-adjusted too (還原股價) for total return. |
-| `get_fundamentals` | P/E, dividend yield, P/B; latest monthly revenue with MoM/YoY; latest income statement with EPS and margins. Optional (`include`): balance sheet with debt ratio, current ratio and ROE/ROA; dividend history with cash/stock dividends and ex-dividend dates; company profile with industry, listing and founding dates, paid-in capital, chairman, general manager and website. |
+| `get_fundamentals` | P/E, dividend yield, P/B; latest monthly revenue with MoM/YoY; latest income statement with EPS and margins. Optional (`include`): balance sheet with debt ratio, current ratio and ROE/ROA; dividend history with cash/stock dividends and ex-dividend dates; company profile with industry, listing and founding dates, paid-in capital, chairman, general manager and website; up to 12 quarters of history (`include: ["history"]`) with single-quarter revenue, EPS, margins, ROE, debt ratio and operating, investing and financing cash flow. ETFs, which file no statements, get their fund type, tracked index (TWSE funds), listing date, distributions and trailing 12-month yield instead. |
 | `get_revenue_history` | Monthly revenue (月營收) for up to 20 companies and 36 months back to 2016: revenue, MoM, YoY and year to date, with trailing-12-month totals, the window's highest and lowest months and the current YoY growth or decline streak. |
 | `get_announcements` | Material announcements (重大訊息) from the latest filing day on both exchanges, by company or keyword, with the full text on request. |
 | `get_ownership` | Shareholder distribution by holding tier (集保股權分散, latest week) with large and small holder shares; foreign ownership against its ceiling (外資持股). With `insiders: true`, directors' and insiders' holdings and pledges (董監持股, 質押比) and holders of over 10% (大股東). |
@@ -77,7 +77,7 @@ If the first start never finishes, npm probably cannot reach `registry.npmjs.org
 | `get_market_movers` | Top gainers, losers, volume or turnover across both exchanges. |
 | `get_sector_performance` | Each industry (類股) over 1–10 trading days: market-cap weighted and median change, breadth, share of turnover, 三大法人 net buying in TWD and the leading stocks, for sector rotation. |
 | `get_futures_positioning` | TAIFEX positioning: 三大法人 open interest in TAIEX futures (net TX-equivalent lots, with the day's change) and TXO calls and puts, the put/call ratio, the TX near-month price and basis, and the largest traders' open interest, for up to 60 days. |
-| `screen_stocks` | Filter every stock by price, change, volume, turnover, P/E, yield, P/B, revenue growth, industry, the day's 三大法人 net buying (foreign, trust, dealer, total) or 融資/融券 balance change, and technicals: 5/20-day return, gap to the 5/20-day average, RSI, distance from the 20-day high and low, and volume ratio (量比). |
+| `screen_stocks` | Filter every stock by price, change, volume, turnover, P/E, yield, P/B, revenue growth, EPS, margins, ROE, debt ratio, industry, the day's 三大法人 net buying (foreign, trust, dealer, total) or 融資/融券 balance change, and technicals: 5/20-day return, gap to the 5/20-day average, RSI, distance from the 20-day high and low, and volume ratio (量比). |
 
 Conventions:
 
@@ -85,8 +85,9 @@ Conventions:
 - `get_quote` reports volume in lots (1 lot = 1,000 shares); every end-of-day tool reports shares. TPEx lots are converted so both exchanges match.
 - End-of-day tools default to the latest trading day with published data and say which date they used.
 - Splits, reverse splits, par value changes and capital reductions (分割、反分割、變更面額、減資) are not price moves: wherever prices from different days are compared (history, comparisons, overviews, sector windows, technical screens), earlier prices are rescaled by the exchange's resume reference price and the response says so. Volume stays as traded.
+- The exchanges publish no ETF yield. The one here is the cash distributions with an ex-date in the last 12 months, restated across splits, divided by the latest close: it is not a forecast, and a fund listed less than a year ago shows less than a full year.
 - Unresolvable inputs come back in `unresolved` with suggestions instead of failing the whole call.
-- Slow multi-request calls (long history windows, multi-day institutional totals and streaks, revenue history, sector windows, technical screens) send progress notifications when the client asks for them.
+- Slow multi-request calls (long history windows, multi-day institutional totals and streaks, revenue history, quarterly statement history, sector windows, technical screens) send progress notifications when the client asks for them.
 
 **Prompts and resources**
 
@@ -102,7 +103,7 @@ npx -y npm:tw-stock-mcp@0.4.1 --http
 claude mcp add --transport http tw-stock http://127.0.0.1:8886/mcp
 ```
 
-**Disk cache.** Set `TW_STOCK_MCP_CACHE_DIR` to keep past data that cannot change on disk across sessions: months of history that have ended, institutional trading and daily quotes for days before today in Taipei, ex-dividend, split, capital reduction and par value tables for years that have ended, TAIFEX downloads for past days, and monthly revenue for months at least two months old (past the filing deadline and late filers). Margin, securities lending and day trading reports can be restated after the day, so they are kept only once they are 14 days old. Today's data, errors and empty answers are never cached. `TW_STOCK_MCP_CACHE_MAX_MB` caps its size (default 512); the least recently used files go first. Delete the directory to clear it.
+**Disk cache.** Set `TW_STOCK_MCP_CACHE_DIR` to keep past data that cannot change on disk across sessions: months of history that have ended, institutional trading and daily quotes for days before today in Taipei, ex-dividend, split, capital reduction and par value tables for years that have ended, TAIFEX downloads for past days, monthly revenue for months at least two months old (past the filing deadline and late filers), and quarterly statements for quarters that ended more than six months ago. Margin, securities lending and day trading reports can be restated after the day, so they are kept only once they are 14 days old. Today's data, errors and empty answers are never cached. `TW_STOCK_MCP_CACHE_MAX_MB` caps its size (default 512); the least recently used files go first. Delete the directory to clear it.
 
 ## Data sources
 
@@ -110,7 +111,8 @@ claude mcp add --transport http tw-stock http://127.0.0.1:8886/mcp
 - End-of-day prices, history, index history, multi-year statistics, institutional, margin, day trading and securities lending, foreign ownership, ex-dividend history, splits, capital reductions and par value changes: `www.twse.com.tw`, `www.tpex.org.tw`
 - ETF estimated NAV and ETN indicative value: the TWSE MIS ETF and ETN disclosure feeds (TWSE and TPEx)
 - Fundamentals (including balance sheets, dividend resolutions and company profiles), material announcements, insider holdings and transfers, and events: TWSE / TPEx OpenAPI (`openapi.twse.com.tw`, `www.tpex.org.tw/openapi`)
-- Monthly revenue history: MOPS monthly revenue summaries (`mopsov.twse.com.tw`)
+- Monthly revenue and quarterly statement history: MOPS summary reports (`mopsov.twse.com.tw`)
+- ETF profiles: the TWSE OpenAPI fund dataset and the TPEx ETF list (`www.tpex.org.tw`)
 - Futures and options positioning: TAIFEX daily downloads (`www.taifex.com.tw`)
 - Security directory and shareholder distribution: TDCC open data (`openapi.tdcc.com.tw`)
 

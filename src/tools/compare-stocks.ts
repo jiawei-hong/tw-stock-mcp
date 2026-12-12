@@ -1,11 +1,12 @@
 import { adjustmentsBetween, cumulativeFactor, shareAdjustmentsBetween } from '../core/adjust.js'
 import { type ExDividend, loadExDividendYears } from '../core/dividends.js'
+import { trailingDistributions } from '../core/etf-funds.js'
 import { type Fundamentals, loadFundamentals } from '../core/fundamentals.js'
 import { type Market, MARKETS, normaliseCode } from '../core/market.js'
 import { type ForeignOwnershipReport, loadForeignOwnership } from '../core/ownership.js'
 import { HORIZONS, type Horizon, loadPriceSnapshots, type PriceSnapshots } from '../core/price-returns.js'
 import { type Resolution, resolveSecurity } from '../core/resolve.js'
-import { getSecurities, type Security } from '../core/securities.js'
+import { classifySecurity, getSecurities, type Security } from '../core/securities.js'
 import { describeShareChanges, loadShareChanges, type ShareChange } from '../core/share-changes.js'
 import { type Tool } from '../mcp/server.js'
 import { securityOutputSchema } from './search-security.js'
@@ -108,6 +109,7 @@ export const compareStocksTool: Tool<Input> = {
     'Use this instead of calling get_stock_overview or get_fundamentals once per stock: it reads full-market snapshots, so its cost does not grow with the number of stocks, and `summary` already gives the highest, lowest and median of every metric, so no arithmetic is needed.',
     'return_* are price returns between end-of-day closes; total_return_* also count cash and stock dividends and rights, reinvested on the ex-day (the exchanges\' ex-dividend reference prices). Both are restated for splits, par value changes and capital reductions (`notes` names the stocks). Each starts at the last trading day on or before the same date 1, 3 or 12 months before the latest close; `as_of` gives the dates every source covers, per market.',
     'Margins are year to date through margins_period, as Taiwan income statements are cumulative. Prices are TWD.',
+    'For ETFs, dividend_yield_percent is the trailing 12-month cash distributions / latest close (get_fundamentals lists the payments); the other fundamentals are null.',
     'Accepts codes ("2330", "6488.TWO") or exact names ("台積電"). Inputs that cannot be resolved are listed in `unresolved` with suggestions. A missing value is null with the reason in `notes`; a source that failed is named in `warnings` and the rest is still returned.',
     'End-of-day data only: use get_quote for intraday prices, get_stock_overview for one stock in depth.',
   ].join(' '),
@@ -350,6 +352,14 @@ export const compareStocksTool: Tool<Input> = {
       const valuation = company?.valuation ?? null
       const revenue = company?.monthly_revenue ?? null
       const income = company?.income_statement ?? null
+      // The exchanges publish no ETF yield, so it is computed from the tables loaded above.
+      const etfYield = () => {
+        const events = exDividends[entry.market]
+        const changes = shareChanges[entry.market]
+        // Without the 1-year start the tables may not reach back twelve months.
+        if (classifySecurity(entry.code) !== 'etf' || close === null || !events || !changes || !prices?.latest || !prices.starts['1y']) return null
+        return trailingDistributions(events.get(entry.code) ?? [], changes.get(entry.code) ?? [], prices.latest.date, close).trailing_yield_percent
+      }
       return {
         code: entry.code,
         name: entry.name ?? latest?.name ?? company?.name ?? null,
@@ -363,7 +373,7 @@ export const compareStocksTool: Tool<Input> = {
         total_return_1y_percent: totalReturn('1y'),
         pe_ratio: valuation?.pe_ratio && valuation.pe_ratio > 0 ? valuation.pe_ratio : null,
         pb_ratio: valuation?.pb_ratio ?? null,
-        dividend_yield_percent: valuation?.dividend_yield_percent ?? null,
+        dividend_yield_percent: valuation?.dividend_yield_percent ?? etfYield(),
         revenue_yoy_percent: revenue?.yoy_percent ?? null,
         revenue_month: revenue?.month ?? null,
         gross_margin_percent: income?.gross_margin_percent ?? null,
@@ -436,9 +446,14 @@ export const compareStocksTool: Tool<Input> = {
       }
 
       const company = fundamentals.get(row.code)
-      if (!company) {
+      if (!company && classifySecurity(row.code) === 'etf') {
+        const yieldNote = row.dividend_yield_percent === null
+          ? 'Its yield could not be computed.'
+          : 'Its dividend_yield_percent is computed here (cash distributions with an ex-date in the last 12 months / latest close), unlike the stocks\' exchange figure.'
+        notes.push(`${row.code}: an ETF, so no P/E, P/B, revenue or margins. ${yieldNote}`)
+      } else if (!company) {
         if (fundamentalsLoaded.has(row.market)) {
-          notes.push(`${row.code}: no P/E, P/B, yield, revenue or margins: the exchange publishes no fundamentals for it (ETFs, ETNs and some new listings have none).`)
+          notes.push(`${row.code}: no P/E, P/B, yield, revenue or margins: the exchange publishes no fundamentals for it (ETNs and some new listings have none).`)
         }
       } else {
         if (company.valuation && row.pe_ratio === null) {

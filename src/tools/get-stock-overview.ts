@@ -1,6 +1,7 @@
 import { adjustPrices } from '../core/adjust.js'
 import { summarise } from '../core/analysis.js'
 import { loadAnnouncements } from '../core/announcements.js'
+import { loadEtfSummaries } from '../core/etf-funds.js'
 import { loadEvents } from '../core/events.js'
 import { loadFundamentals } from '../core/fundamentals.js'
 import { loadBarsWithReference, rangeWindow } from '../core/history.js'
@@ -11,9 +12,11 @@ import { loadForeignOwnership } from '../core/ownership.js'
 import { loadProfiles } from '../core/profile.js'
 import { fetchQuotes } from '../core/quotes.js'
 import { resolveSecurity } from '../core/resolve.js'
+import { classifySecurity } from '../core/securities.js'
 import { laterChangeNote, loadShareChanges, shareChangeFailureNote, shareChangeNote } from '../core/share-changes.js'
 import { findTradingDay } from '../core/trading-day.js'
 import { type Tool, ToolError } from '../mcp/server.js'
+import { etfSchema } from './etf-schema.js'
 import { describeUnresolved } from './shared.js'
 
 type Input = { symbol: string; market?: Market }
@@ -36,6 +39,7 @@ export const getStockOverviewTool: Tool<Input> = {
     'Everything about one Taiwan stock in a single call: a short company profile (industry, listing date, paid-in capital), the latest quote, a rolling 1-month price summary, fundamentals (valuation, monthly revenue, latest income statement), the latest day of institutional trading (三大法人), the latest margin balances (融資 / 融券) with their day change, foreign ownership against its legal ceiling, events from 14 days ago to 45 days ahead (ex-dividend, disposition and attention notices, halts, near-disposition, altered trading, margin and day-trade suspensions, shareholder meetings, insiders\' declared share transfers; attention notices only exist for the latest trading day, see `events_coverage`), and the subjects of the company\'s material announcements (重大訊息) from the latest day the exchange published.',
     'Each part states its own date: margin data is published around 21:00 Taipei, so during the trading day it is usually one trading day behind the quote.',
     'Use this first when asked about a specific stock; call the individual tools only for more detail (e.g. get_history for a longer window).',
+    'For an ETF, `etf` has its fund type, tracked index, listing date, last 12 months of distributions and trailing yield; profile and fundamentals are null.',
     'Sections that fail to load are null and explained in `warnings`; the rest are still returned.',
   ].join(' '),
   inputSchema: {
@@ -72,6 +76,7 @@ export const getStockOverviewTool: Tool<Input> = {
           'Same shape as get_history summary for a rolling month ending today (not month-to-date; use get_history with start for that). change is from reference_close; average_daily_volume is in shares, total_turnover in TWD. Prices are restated for splits, par value changes and capital reductions (warnings says so), not for dividends.',
       },
       fundamentals: { type: ['object', 'null'], description: 'Same shape as a get_fundamentals company' },
+      etf: etfSchema,
       institutional: {
         type: ['object', 'null'],
         description: 'Net shares by group for `date`, same shape as a get_institutional_trading row plus date',
@@ -149,11 +154,14 @@ export const getStockOverviewTool: Tool<Input> = {
     if (quoteResult && !quote) warnings.push('Quote unavailable: the exchange returned no realtime data for this code.')
 
     const today = taipeiToday()
+    const isEtf = classifySecurity(code) === 'etf'
     let eventsCoverage: Awaited<ReturnType<typeof loadEvents>>['coverage'] = []
     // Profile, margin and foreign ownership run one after another, beside the other parts,
     // so they add a single request at a time to the exchanges.
     const context = async () => {
       const profile = await section('Company profile', async () => {
+        // An ETF is not a company; `etf` says what it is.
+        if (isEtf) return null
         if (!market) throw new Error('market unknown')
         const found = (await loadProfiles(market, signal)).get(code)
         if (!found) {
@@ -198,7 +206,7 @@ export const getStockOverviewTool: Tool<Input> = {
       })
       return { profile, margin, foreignOwnership }
     }
-    const [history, fundamentals, institutional, events, announcements, extra] = await Promise.all([
+    const [history, fundamentals, institutional, events, announcements, extra, etf] = await Promise.all([
       section('Price summary', async () => {
         if (!market) throw new Error('market unknown')
         const window = rangeWindow('1m')
@@ -256,6 +264,13 @@ export const getStockOverviewTool: Tool<Input> = {
           .map(({ date, time, subject }) => ({ date, time, subject }))
       }),
       context(),
+      section('ETF', async () => {
+        if (!isEtf) return null
+        if (!market) throw new Error('market unknown')
+        const result = await loadEtfSummaries([code], market, signal)
+        warnings.push(...result.warnings.map((warning) => `ETF: ${warning}`))
+        return result.results.get(code) ?? null
+      }),
     ])
 
     return {
@@ -266,6 +281,7 @@ export const getStockOverviewTool: Tool<Input> = {
       quote,
       price_summary_1m: history,
       fundamentals,
+      etf,
       institutional,
       margin: extra.margin,
       foreign_ownership: extra.foreignOwnership,

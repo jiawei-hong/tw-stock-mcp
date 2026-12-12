@@ -292,7 +292,7 @@ describe('compare_stocks', () => {
       '2317: return_1y_percent is null: no close on 2025-11-25 (not listed yet, suspended, or no trades that day).',
       '2317: revenue_yoy_percent is for 2026-09, earlier than 2026-10 for the others.',
       '2317: margins are for 2026 Q2, earlier than 2026 Q3 for the others.',
-      '0050: no P/E, P/B, yield, revenue or margins: the exchange publishes no fundamentals for it (ETFs, ETNs and some new listings have none).',
+      '0050: an ETF, so no P/E, P/B, revenue or margins. Its dividend_yield_percent is computed here (cash distributions with an ex-date in the last 12 months / latest close), unlike the stocks\' exchange figure.',
       '2801: pe_ratio is null: none published, usually because earnings over the last four quarters are not positive.',
       '2801: gross_margin_percent and operating_margin_percent are null: its 2026 Q3 income statement has no such line (usual for banks, brokers and insurers).',
     ])

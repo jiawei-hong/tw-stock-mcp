@@ -250,13 +250,13 @@ describe('get_fundamentals', () => {
       },
       'www.tpex.org.tw': (url) => (url.pathname.endsWith('peratio_analysis') ? [tpexValuation] : []),
     })
-    const result = await getFundamentalsTool.run({ symbols: ['台積電', '6488', '0050'] }, context)
+    const result = await getFundamentalsTool.run({ symbols: ['台積電', '6488', '030156'] }, context)
 
     expect((result.companies as { code: string; market: string }[]).map((company) => [company.code, company.market])).toEqual([
       ['2330', 'tse'], ['6488', 'otc'],
     ])
     expect(result.unresolved).toEqual([
-      { input: '0050', reason: 'No fundamentals published for this security (ETFs, ETNs, warrants and new listings have none).' },
+      { input: '030156', reason: 'No fundamentals published for this security (ETNs, warrants and new listings have none).' },
     ])
     const twseIncomeCalls = calls.filter((url) => url.pathname.includes('t187ap06_L_'))
     expect(twseIncomeCalls.map((url) => url.pathname.split('_').pop())).toEqual(['ci'])

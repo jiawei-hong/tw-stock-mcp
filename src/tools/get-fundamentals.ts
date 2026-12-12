@@ -1,15 +1,27 @@
 import { type Dividends, loadDividends } from '../core/dividends.js'
+import { type EtfSummary, loadEtfSummaries } from '../core/etf-funds.js'
 import { type Fundamentals, loadFundamentals } from '../core/fundamentals.js'
 import type { Market } from '../core/market.js'
 import { type CompanyProfile, loadProfiles } from '../core/profile.js'
 import { resolveSecurity } from '../core/resolve.js'
+import { classifySecurity } from '../core/securities.js'
+import { loadStatementHistory, type QuarterFigures } from '../core/statement-history.js'
 import { type Tool } from '../mcp/server.js'
+import { etfSchema } from './etf-schema.js'
 import { describeUnresolved } from './shared.js'
+import { statementHistorySchema } from './statement-history-schema.js'
 
-const SECTIONS = ['balance_sheet', 'dividends', 'profile'] as const
+const SECTIONS = ['balance_sheet', 'dividends', 'profile', 'history'] as const
 type Section = (typeof SECTIONS)[number]
-type Input = { symbols: string[]; market?: Market; include?: Section[] }
-type Company = Fundamentals & { dividends?: Dividends | null; profile?: CompanyProfile | null }
+const DEFAULT_QUARTERS = 8
+const MAX_QUARTERS = 12
+type Input = { symbols: string[]; market?: Market; include?: Section[]; quarters?: number }
+type Company = Fundamentals & {
+  dividends?: Dividends | null
+  profile?: CompanyProfile | null
+  etf?: EtfSummary
+  history?: QuarterFigures[] | null
+}
 
 const nullableNumber = { type: ['number', 'null'] } as const
 const nullableDate = { type: ['string', 'null'], description: 'YYYY-MM-DD' } as const
@@ -22,9 +34,11 @@ export const getFundamentalsTool: Tool<Input> = {
     'All amounts are TWD (converted from the exchanges\' thousands). The income statement is year-to-date (cumulative from January through the reported quarter), as filed in Taiwan.',
     'P/E uses the latest four quarters of EPS, which can lag the income statement (see earnings_period); dividend yield uses the latest annual dividend (see dividend_year and dividend_per_share). Yields above 20% are flagged in warnings because they usually reflect a one-off distribution.',
     'Optional sections via `include`: "balance_sheet" (latest quarter\'s assets, liabilities, equity, debt ratio, current ratio, ROE and ROA, both year-to-date and annualised), "dividends" (recent dividend resolutions with cash and stock per share, and ex-dividend days since January of last year) and "profile" (company profile: industry, listing and founding dates, paid-in capital in TWD, chairman, general manager, website, full and English names; no business description is published). They are left out unless asked for.',
+    `Add "history" to \`include\` for a quarterly trend (EPS, margins, ROE, debt ratio, operating / investing / financing cash flow) over the last \`quarters\` quarters (default ${DEFAULT_QUARTERS}, at most ${MAX_QUARTERS}), each quarter on its own rather than year to date. It reads about three full-market pages per quarter and exchange, so the first call takes about 40 seconds per exchange; later ones are faster.`,
+    'Insurers, and holding companies that own one, file under IFRS 17 from 2026, so their quarters before and after are not comparable.',
     'Only the latest month of revenue is included; for monthly revenue history use get_revenue_history.',
-    'ETFs and some securities have no fundamentals; such inputs are listed in `unresolved`.',
-    'Sources: TWSE / TPEx OpenAPI, refreshed daily (valuation, profile) to monthly/quarterly (revenue, financials); ex-dividend days from the TWSE / TPEx websites.',
+    'ETFs have no statements: their company has an `etf` section instead, with fund type, tracked index (TWSE funds), listing date, the cash distributions of the last 12 months and the trailing yield computed from them (the exchanges publish no ETF yield). ETNs and some other securities have neither; such inputs are listed in `unresolved`.',
+    'Sources: TWSE / TPEx OpenAPI, refreshed daily (valuation, profile) to monthly/quarterly (revenue, financials); ex-dividend days and ETF lists from the TWSE / TPEx websites.',
   ].join(' '),
   inputSchema: {
     type: 'object',
@@ -42,7 +56,14 @@ export const getFundamentalsTool: Tool<Input> = {
         maxItems: SECTIONS.length,
         items: { type: 'string', enum: SECTIONS },
         description:
-          'Extra sections to add, e.g. ["balance_sheet", "dividends", "profile"]. Omit for the default response. Each one downloads more full-market data, so ask only for what you need.',
+          'Extra sections to add, e.g. ["balance_sheet", "dividends", "profile"] or ["history"]. Omit for the default response. Each one downloads more full-market data ("history" by far the most), so ask only for what you need.',
+      },
+      quarters: {
+        type: 'integer',
+        minimum: 1,
+        maximum: MAX_QUARTERS,
+        default: DEFAULT_QUARTERS,
+        description: 'With include "history": how many quarters back from the latest filed one.',
       },
     },
     required: ['symbols'],
@@ -146,7 +167,7 @@ export const getFundamentalsTool: Tool<Input> = {
                 distributions: {
                   type: ['array', 'null'],
                   description:
-                    'Dividends resolved by the board or shareholders in roughly the last year, newest earnings period first. TWSE only: null for TPEx companies (TPEx publishes no current dataset; use ex_dividends) and when the dataset failed (see warnings). Empty when nothing was resolved.',
+                    'Dividends resolved by the board or shareholders in roughly the last year, newest earnings period first. TWSE only: null for ETFs (see etf.distributions), for TPEx companies (TPEx publishes no current dataset; use ex_dividends) and when the dataset failed (see warnings). Empty when nothing was resolved.',
                   items: {
                     type: 'object',
                     properties: {
@@ -210,6 +231,8 @@ export const getFundamentalsTool: Tool<Input> = {
                 },
               },
             },
+            etf: etfSchema,
+            history: statementHistorySchema,
             profile: {
               type: ['object', 'null'],
               description:
@@ -248,10 +271,10 @@ export const getFundamentalsTool: Tool<Input> = {
   },
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
-  async run({ symbols, market, include = [] }, { signal }) {
+  async run({ symbols, market, include = [], quarters = DEFAULT_QUARTERS }, { signal, progress }) {
     const sections = new Set(include)
     const unresolved: { input: string; reason: string }[] = []
-    const wanted: { input: string; code: string; markets: Market[] }[] = []
+    const wanted: { input: string; code: string; name: string | null; markets: Market[] }[] = []
 
     for (const raw of symbols) {
       const input = raw.trim()
@@ -263,13 +286,38 @@ export const getFundamentalsTool: Tool<Input> = {
       if (wanted.some((entry) => entry.code === resolution.code)) continue
       // Directory unavailable: try both exchanges' datasets.
       const markets: Market[] = resolution.market ? [resolution.market] : ['tse', 'otc']
-      wanted.push({ input, code: resolution.code, markets })
+      wanted.push({ input, code: resolution.code, name: resolution.name, markets })
     }
 
     const warnings: string[] = []
     const found = new Map<string, Company>()
+    // ETFs file no statements: they get a profile and their distributions instead.
     for (const target of ['tse', 'otc'] as const) {
-      const codes = wanted.filter((entry) => entry.markets.includes(target) && !found.has(entry.code)).map((entry) => entry.code)
+      const funds = wanted.filter((entry) => entry.markets.includes(target) && !found.has(entry.code) && classifySecurity(entry.code) === 'etf')
+      if (!funds.length) continue
+      const codes = funds.map((entry) => entry.code)
+      const [etfs, dividends] = await Promise.all([
+        loadEtfSummaries(codes, target, signal),
+        sections.has('dividends') ? loadDividends(codes, target, signal) : null,
+      ])
+      warnings.push(...etfs.warnings, ...(dividends?.warnings ?? []))
+      for (const { code, name } of funds) {
+        const etf = etfs.results.get(code)
+        if (!etf) continue
+        const company: Company = {
+          code, name: name ?? etf.fund_name, market: target, industry: null,
+          valuation: null, monthly_revenue: null, income_statement: null, etf,
+        }
+        const paid = dividends?.results.get(code)
+        if (dividends) company.dividends = paid ? { ...paid, distributions: null } : null
+        found.set(code, company)
+      }
+    }
+
+    for (const target of ['tse', 'otc'] as const) {
+      const codes = wanted
+        .filter((entry) => entry.markets.includes(target) && !found.has(entry.code) && classifySecurity(entry.code) !== 'etf')
+        .map((entry) => entry.code)
       if (!codes.length) continue
       const [result, dividends, profiles] = await Promise.all([
         loadFundamentals(codes, target, signal, { balanceSheet: sections.has('balance_sheet') }),
@@ -294,11 +342,31 @@ export const getFundamentalsTool: Tool<Input> = {
       }
     }
 
+    // Quarterly history, one market after the other: both read the same host.
+    if (sections.has('history')) {
+      const targets = (['tse', 'otc'] as const).filter((target) => [...found.values()].some((company) => company.market === target && !company.etf))
+      for (const [index, target] of targets.entries()) {
+        const companies = [...found.values()].filter((company) => company.market === target && !company.etf)
+        const history = await loadStatementHistory(companies.map((company) => company.code), target, quarters, {
+          signal,
+          onStep: (done, total) => progress?.(index * total + done, targets.length * total, `Loaded ${done} of about ${total} quarterly statement pages`),
+        })
+        warnings.push(...history.warnings)
+        for (const company of companies) company.history = history.results.get(company.code) ?? []
+      }
+      for (const company of found.values()) if (company.etf) company.history = null
+    }
+
     const companies: Company[] = []
     for (const entry of wanted) {
       const value = found.get(entry.code)
       if (value) companies.push(value)
-      else unresolved.push({ input: entry.input, reason: 'No fundamentals published for this security (ETFs, ETNs, warrants and new listings have none).' })
+      else {
+        const reason = classifySecurity(entry.code) === 'etf'
+          ? 'This ETF is in no exchange ETF list and has no latest close: not listed yet, delisted, or a source failed (see warnings).'
+          : 'No fundamentals published for this security (ETNs, warrants and new listings have none).'
+        unresolved.push({ input: entry.input, reason })
+      }
     }
     return { companies, unresolved, warnings }
   },
