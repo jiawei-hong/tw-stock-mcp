@@ -56,3 +56,9 @@ jobs:
             if (!tools.length) throw new Error("tools/list returned no tools: " + JSON.stringify(list))
             console.log("OK:", tools.map((tool) => tool.name).join(", "))
           '
+
+      - name: Build and start the Claude Desktop bundle
+        run: |
+          node scripts/build-mcpb.mjs
+          unzip -q bundle/tw-stock-mcp.mcpb -d "$RUNNER_TEMP/mcpb"
+          node "$RUNNER_TEMP/mcpb/build/index.js" --version

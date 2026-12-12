@@ -144,10 +144,12 @@ type Row = {
 } & Record<TechnicalMetric, number | null> &
   Record<StatementMetric, number | null>
 
+// Each metric is described once, on its min_ bound: every client pays for this
+// schema, and the names say which end a bound is.
 const boundProperties = Object.fromEntries(
   (Object.entries(METRICS) as [Metric, string][]).flatMap(([metric, label]) => [
-    [`min_${metric}`, { type: 'number', description: `Minimum ${label}` }],
-    [`max_${metric}`, { type: 'number', description: `Maximum ${label}` }],
+    [`min_${metric}`, { type: 'number', description: label }],
+    [`max_${metric}`, { type: 'number' }],
   ])
 ) as Record<string, JsonSchema>
 

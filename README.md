@@ -30,6 +30,8 @@ codex mcp add tw-stock -- npx -y npm:tw-stock-mcp@0.5.0
 code --add-mcp '{"name":"tw-stock","command":"npx","args":["-y","npm:tw-stock-mcp@0.5.0"]}'
 ```
 
+**Claude Desktop, one click** — download [`tw-stock-mcp.mcpb`](https://github.com/jiawei-hong/tw-stock-mcp/releases/latest/download/tw-stock-mcp.mcpb) from the latest release and open it.
+
 **Claude Desktop, Cursor and other clients** — add to the client's MCP config (`claude_desktop_config.json`, `~/.cursor/mcp.json`, …):
 
 ```json
@@ -103,6 +105,10 @@ npx -y npm:tw-stock-mcp@0.5.0 --http
 claude mcp add --transport http tw-stock http://127.0.0.1:8886/mcp
 ```
 
+**Protocol versions.** Over both stdio and HTTP the server answers the handshake revisions (`initialize`, 2024-11-05 to 2025-11-25) and the stateless 2026-07-28 revision (`server/discover`, everything a request needs in `_meta`). The client chooses; there is nothing to configure.
+
+**Smaller tool list.** Set `TW_STOCK_MCP_OUTPUT_SCHEMAS=off` to leave output schemas out of `tools/list`, which shrinks it from about 170k to 53k characters. Results are unchanged. This is for clients that send the whole list to the model.
+
 **Disk cache.** Set `TW_STOCK_MCP_CACHE_DIR` to keep past data that cannot change on disk across sessions: months of history that have ended, institutional trading and daily quotes for days before today in Taipei, ex-dividend, split, capital reduction and par value tables for years that have ended, TAIFEX downloads for past days, monthly revenue for months at least two months old (past the filing deadline and late filers), and quarterly statements for quarters that ended more than six months ago. Margin, securities lending and day trading reports can be restated after the day, so they are kept only once they are 14 days old. Today's data, errors and empty answers are never cached. `TW_STOCK_MCP_CACHE_MAX_MB` caps its size (default 512); the least recently used files go first. Delete the directory to clear it.
 
 ## Data sources
@@ -129,6 +135,7 @@ pnpm install
 pnpm test
 pnpm build
 node build/index.js --help
+pnpm bundle   # bundle/tw-stock-mcp.mcpb, the Claude Desktop install (needs zip)
 ```
 
 Try a local build in Claude Code:
@@ -145,15 +152,15 @@ claude mcp add tw-stock-dev -- node "$PWD/build/index.js"
 
 - No runtime dependencies. Dev tools are pinned to exact versions with a committed `pnpm-lock.yaml`.
 - `pnpm-workspace.yaml` blocks dependency install scripts, refuses versions younger than 7 days, fails on trust downgrades (`trustPolicy: no-downgrade`) and blocks git/tarball transitive dependencies.
-- GitHub Actions are pinned to commit SHAs, and workflows get read-only permissions by default.
+- GitHub Actions are pinned to commit SHAs, the MCP Registry publisher to a version and sha256, and workflows get read-only permissions by default.
 - Releases are published from CI with npm trusted publishing and provenance, so no npm token is stored anywhere.
 - The published package contains only `build/` (see `files` in `package.json`).
 
 ### Releasing
 
-1. Bump `version` in `package.json` and commit.
+1. Bump `version` in `package.json` and `server.json` (a test checks they agree) and commit.
 2. Tag and push: `git tag v0.1.1 && git push origin v0.1.1`.
-3. The `Release` workflow checks the tag matches `package.json`, tests, and publishes to npm with provenance.
+3. The `Release` workflow checks the tag matches `package.json`, tests, and publishes to npm with provenance. It then attaches `tw-stock-mcp.mcpb` to the GitHub release and lists the version in the [MCP Registry](https://registry.modelcontextprotocol.io).
 
 The workflow uses npm trusted publishing, configured on npmjs.com under the package's Settings → Trusted Publisher (GitHub Actions, workflow `release.yml`, with `npm publish` allowed). The very first version has to be published manually (`pnpm publish --access public`), because the trusted publisher is configured on an existing package.
 

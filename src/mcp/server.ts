@@ -5,12 +5,25 @@ export type { JsonRpcNotification, Notify } from './progress.js'
 
 /**
  * Hand-rolled MCP server core (JSON-RPC 2.0), independent of the transport.
- * Implements the subset a read-only tools server needs: initialize, ping,
- * tools/list, tools/call, request cancellation, progress notifications and,
- * when configured, prompts (list, get) and read-only resources (list, read).
+ * Implements the subset a read-only tools server needs, for both kinds of
+ * protocol revision:
+ *
+ * - Handshake (2025-11-25 and earlier): initialize negotiates the version later
+ *   requests are served with.
+ * - Stateless (2026-07-28): every request names its version and the client's
+ *   capabilities in `_meta` and is served on its own; server/discover replaces
+ *   the handshake.
+ *
+ * Both get tools, request cancellation, progress notifications and, when
+ * configured, prompts (list, get) and read-only resources (list, read).
+ * A request carrying the `_meta` version is stateless; anything else follows
+ * the handshake.
  */
 
-/** Newest first. The first entry is offered when the client asks for an unknown version. */
+/**
+ * Revisions negotiated by initialize, newest first. The first entry is offered
+ * when the client asks for an unknown version.
+ */
 export const SUPPORTED_PROTOCOL_VERSIONS = [
   '2025-11-25',
   '2025-06-18',
@@ -18,8 +31,22 @@ export const SUPPORTED_PROTOCOL_VERSIONS = [
   '2024-11-05',
 ] as const
 
-/** Protocol versions that understand `outputSchema` / `structuredContent`. */
+/** Revisions served without a handshake. */
+export const STATELESS_PROTOCOL_VERSIONS: readonly string[] = ['2026-07-28']
+
+/** Handshake versions that understand `outputSchema` / `structuredContent`; every stateless one does. */
 const STRUCTURED_OUTPUT_VERSIONS = new Set(['2025-11-25', '2025-06-18'])
+
+export const PROTOCOL_VERSION_META = 'io.modelcontextprotocol/protocolVersion'
+const CLIENT_CAPABILITIES_META = 'io.modelcontextprotocol/clientCapabilities'
+const SERVER_INFO_META = 'io.modelcontextprotocol/serverInfo'
+const SUBSCRIPTION_ID_META = 'io.modelcontextprotocol/subscriptionId'
+
+/**
+ * How long stateless clients may reuse a list or resource. Lists change only
+ * with a new release, and nothing served differs between callers.
+ */
+const CACHE_HINTS = { ttlMs: 3_600_000, cacheScope: 'public' } as const
 
 export const JSON_RPC_ERRORS = {
   PARSE_ERROR: -32700,
@@ -27,8 +54,12 @@ export const JSON_RPC_ERRORS = {
   METHOD_NOT_FOUND: -32601,
   INVALID_PARAMS: -32602,
   INTERNAL_ERROR: -32603,
-  /** MCP: resources/read for a URI the server does not have. */
+  /** MCP, handshake versions only: resources/read for a URI the server does not have. */
   RESOURCE_NOT_FOUND: -32002,
+  /** MCP 2026-07-28: HTTP headers that disagree with the body. */
+  HEADER_MISMATCH: -32020,
+  /** MCP 2026-07-28: a stateless request for a version the server does not serve. */
+  UNSUPPORTED_PROTOCOL_VERSION: -32022,
 } as const
 
 type Id = string | number
@@ -133,6 +164,8 @@ export type ServerOptions = {
   prompts?: readonly Prompt[]
   /** The resources capability (without subscribe or listChanged) is advertised only when this is non-empty. */
   resources?: readonly Resource[]
+  /** False leaves `outputSchema` out of tools/list, which makes it much smaller. */
+  outputSchemas?: boolean
   log?: (message: string) => void
 }
 
@@ -161,11 +194,43 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/**
+ * Stateless requests name their version in `_meta`, which handshake clients do
+ * not send, so even an initialize that has it is stateless (and gets "method not
+ * found"). server/discover exists only in stateless revisions.
+ */
+export function isStatelessRequest(method: string, params: unknown): boolean {
+  if (method === 'server/discover') return true
+  return isRecord(params) && isRecord(params._meta) && PROTOCOL_VERSION_META in params._meta
+}
+
+/** Why a stateless request cannot be served, or undefined. HTTP answers these with 400. */
+export function statelessRequestError(
+  params: unknown
+): { code: number; message: string; data?: unknown } | undefined {
+  const meta = isRecord(params) && isRecord(params._meta) ? params._meta : {}
+  const version = meta[PROTOCOL_VERSION_META]
+  if (typeof version !== 'string' || !isRecord(meta[CLIENT_CAPABILITIES_META])) {
+    return {
+      code: JSON_RPC_ERRORS.INVALID_PARAMS,
+      message: `params._meta needs "${PROTOCOL_VERSION_META}" (a string) and "${CLIENT_CAPABILITIES_META}" (an object)`,
+    }
+  }
+  if (STATELESS_PROTOCOL_VERSIONS.includes(version)) return undefined
+  return {
+    code: JSON_RPC_ERRORS.UNSUPPORTED_PROTOCOL_VERSION,
+    message: 'Unsupported protocol version',
+    data: { supported: STATELESS_PROTOCOL_VERSIONS, requested: version },
+  }
+}
+
 export class McpServer {
   private readonly tools: Map<string, Tool<Record<string, unknown>>>
   private readonly prompts: Map<string, Prompt>
   private readonly resources: Map<string, Resource>
   private readonly inFlight = new Map<Id, AbortController>()
+  /** Requests in flight that the client cancelled. */
+  private readonly cancelled = new Set<Id>()
   private protocolVersion: string = SUPPORTED_PROTOCOL_VERSIONS[0]
 
   constructor(private readonly options: ServerOptions) {
@@ -225,16 +290,26 @@ export class McpServer {
     }
 
     const id = message.id
+    const stateless = isStatelessRequest(message.method, params)
+    if (stateless) {
+      const problem = statelessRequestError(params)
+      if (problem) return failure(id, problem.code, problem.message, problem.data)
+    }
+
+    let response: JsonRpcResponse
     try {
-      const result = await this.dispatch(id, message.method, params, options)
-      return { jsonrpc: '2.0', id, result }
+      const result = await this.dispatch(id, message.method, params, options, stateless)
+      response = { jsonrpc: '2.0', id, result: stateless ? this.complete(result) : result }
     } catch (error) {
       if (error instanceof RpcError) {
-        return failure(id, error.code, error.message, error.data)
+        response = failure(id, error.code, error.message, error.data)
+      } else {
+        this.options.log?.(`internal error in ${message.method}: ${errorMessage(error)}`)
+        response = failure(id, JSON_RPC_ERRORS.INTERNAL_ERROR, errorMessage(error))
       }
-      this.options.log?.(`internal error in ${message.method}: ${errorMessage(error)}`)
-      return failure(id, JSON_RPC_ERRORS.INTERNAL_ERROR, errorMessage(error))
     }
+    // Stateless revisions forbid answering a request the client has cancelled.
+    return this.cancelled.delete(id) && stateless ? undefined : response
   }
 
   /** Aborts every request in flight, e.g. when the transport session ends. */
@@ -247,7 +322,10 @@ export class McpServer {
     params: Record<string, unknown>
   ): void {
     if (method === 'notifications/cancelled' && isId(params.requestId)) {
-      this.inFlight.get(params.requestId)?.abort(
+      const controller = this.inFlight.get(params.requestId)
+      if (!controller) return
+      this.cancelled.add(params.requestId)
+      controller.abort(
         new Error(
           typeof params.reason === 'string' ? params.reason : 'Request cancelled'
         )
@@ -260,34 +338,70 @@ export class McpServer {
     id: Id,
     method: string,
     params: Record<string, unknown>,
-    options: HandleOptions
-  ): Promise<unknown> {
+    options: HandleOptions,
+    stateless: boolean
+  ): Promise<Record<string, unknown>> {
+    const cache = stateless ? CACHE_HINTS : {}
+    const structured = stateless || STRUCTURED_OUTPUT_VERSIONS.has(this.protocolVersion)
     switch (method) {
       case 'initialize':
+        if (stateless) break
         return this.initialize(params)
       case 'ping':
+        if (stateless) break
         return {}
+      case 'server/discover':
+        return {
+          supportedVersions: STATELESS_PROTOCOL_VERSIONS,
+          ...this.about(),
+          ...cache,
+        }
+      case 'subscriptions/listen':
+        if (!stateless) break
+        return this.listen(id, params, options)
       case 'tools/list':
-        return { tools: [...this.tools.values()].map((tool) => this.describe(tool)) }
+        return { tools: [...this.tools.values()].map((tool) => this.describe(tool, structured)), ...cache }
       case 'tools/call':
-        return this.callTool(id, params, options)
+        return this.callTool(id, params, options, structured)
       case 'prompts/list':
         if (!this.prompts.size) break
-        return { prompts: [...this.prompts.values()].map(describePrompt) }
+        return { prompts: [...this.prompts.values()].map(describePrompt), ...cache }
       case 'prompts/get':
         if (!this.prompts.size) break
         return this.getPrompt(params)
       case 'resources/list':
         if (!this.resources.size) break
-        return { resources: [...this.resources.values()].map(describeResource) }
+        return { resources: [...this.resources.values()].map(describeResource), ...cache }
       case 'resources/templates/list':
         if (!this.resources.size) break
-        return { resourceTemplates: [] }
+        return { resourceTemplates: [], ...cache }
       case 'resources/read':
         if (!this.resources.size) break
-        return this.readResource(id, params)
+        return { ...(await this.readResource(id, params, stateless)), ...cache }
     }
     throw new RpcError(JSON_RPC_ERRORS.METHOD_NOT_FOUND, `Method not found: ${method}`)
+  }
+
+  private serverInfo() {
+    return {
+      name: this.options.name,
+      ...(this.options.title ? { title: this.options.title } : {}),
+      version: this.options.version,
+    }
+  }
+
+  /** What initialize and server/discover both report. */
+  private about() {
+    return {
+      capabilities: {
+        tools: { listChanged: false },
+        ...(this.prompts.size ? { prompts: { listChanged: false } } : {}),
+        ...(this.resources.size ? { resources: {} } : {}),
+      },
+      ...(this.options.instructions
+        ? { instructions: this.options.instructions }
+        : {}),
+    }
   }
 
   private initialize(params: Record<string, unknown>) {
@@ -300,33 +414,47 @@ export class McpServer {
 
     return {
       protocolVersion: this.protocolVersion,
-      capabilities: {
-        tools: { listChanged: false },
-        ...(this.prompts.size ? { prompts: { listChanged: false } } : {}),
-        ...(this.resources.size ? { resources: {} } : {}),
-      },
-      serverInfo: {
-        name: this.options.name,
-        ...(this.options.title ? { title: this.options.title } : {}),
-        version: this.options.version,
-      },
-      ...(this.options.instructions
-        ? { instructions: this.options.instructions }
-        : {}),
+      serverInfo: this.serverInfo(),
+      ...this.about(),
     }
   }
 
-  private get structuredOutput(): boolean {
-    return STRUCTURED_OUTPUT_VERSIONS.has(this.protocolVersion)
+  /** The fields every stateless result carries. */
+  private complete(result: Record<string, unknown>) {
+    return {
+      resultType: 'complete',
+      ...result,
+      _meta: {
+        ...(result._meta as Record<string, unknown> | undefined),
+        [SERVER_INFO_META]: this.serverInfo(),
+      },
+    }
   }
 
-  private describe(tool: Tool<Record<string, unknown>>) {
+  /**
+   * This server's lists never change, so a subscription has nothing to deliver:
+   * acknowledge it with no notification types and end it.
+   */
+  private listen(id: Id, params: Record<string, unknown>, options: HandleOptions) {
+    if (!isRecord(params.notifications)) {
+      throw new RpcError(JSON_RPC_ERRORS.INVALID_PARAMS, 'subscriptions/listen needs a notifications filter')
+    }
+    const _meta = { [SUBSCRIPTION_ID_META]: id }
+    options.notify?.({
+      jsonrpc: '2.0',
+      method: 'notifications/subscriptions/acknowledged',
+      params: { _meta, notifications: {} },
+    })
+    return { _meta }
+  }
+
+  private describe(tool: Tool<Record<string, unknown>>, structured: boolean) {
     return {
       name: tool.name,
       title: tool.title,
       description: tool.description,
       inputSchema: tool.inputSchema,
-      ...(tool.outputSchema && this.structuredOutput
+      ...(tool.outputSchema && structured && this.options.outputSchemas !== false
         ? { outputSchema: tool.outputSchema }
         : {}),
       ...(tool.annotations
@@ -338,7 +466,8 @@ export class McpServer {
   private async callTool(
     id: Id,
     params: Record<string, unknown>,
-    options: HandleOptions
+    options: HandleOptions,
+    structured: boolean
   ) {
     const name = params.name
     const tool = typeof name === 'string' ? this.tools.get(name) : undefined
@@ -366,7 +495,7 @@ export class McpServer {
       })
       return {
         content: [{ type: 'text', text: JSON.stringify(data) }],
-        ...(this.structuredOutput ? { structuredContent: data } : {}),
+        ...(structured ? { structuredContent: data } : {}),
       }
     } catch (error) {
       if (!(error instanceof ToolError)) {
@@ -385,14 +514,15 @@ export class McpServer {
     return { content: [{ type: 'text', text: message }], isError: true }
   }
 
-  private async readResource(id: Id, params: Record<string, unknown>) {
+  private async readResource(id: Id, params: Record<string, unknown>, stateless: boolean) {
     const uri = params.uri
     if (typeof uri !== 'string') {
       throw new RpcError(JSON_RPC_ERRORS.INVALID_PARAMS, 'resources/read needs a uri')
     }
     const resource = this.resources.get(uri)
     if (!resource) {
-      throw new RpcError(JSON_RPC_ERRORS.RESOURCE_NOT_FOUND, 'Resource not found', { uri })
+      const code = stateless ? JSON_RPC_ERRORS.INVALID_PARAMS : JSON_RPC_ERRORS.RESOURCE_NOT_FOUND
+      throw new RpcError(code, 'Resource not found', { uri })
     }
     const controller = new AbortController()
     this.inFlight.set(id, controller)

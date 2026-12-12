@@ -3,20 +3,33 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { type AddressInfo, isIP } from 'node:net'
 
 import type { JsonRpcNotification } from './progress.js'
-import { JSON_RPC_ERRORS, type McpServer, SUPPORTED_PROTOCOL_VERSIONS } from './server.js'
+import {
+  isStatelessRequest,
+  JSON_RPC_ERRORS,
+  type JsonRpcResponse,
+  type McpServer,
+  PROTOCOL_VERSION_META,
+  STATELESS_PROTOCOL_VERSIONS,
+  statelessRequestError,
+  SUPPORTED_PROTOCOL_VERSIONS,
+} from './server.js'
 
 /**
- * MCP Streamable HTTP transport (spec 2025-11-25, basic/transports) on node:http.
+ * MCP Streamable HTTP transport on node:http, for the handshake revisions
+ * (spec 2025-11-25, basic/transports) and the stateless ones (2026-07-28).
  *
- * - One endpoint, `/mcp`. POST takes one JSON-RPC message (or a batch, which
- *   2025-03-26 clients may send). A request is answered with application/json,
- *   or with text/event-stream once it has a notification (progress) to send
- *   before its response and the client accepts SSE.
+ * - One endpoint, `/mcp`. A request is answered with application/json, or with
+ *   text/event-stream once it has a notification (progress) to send before its
+ *   response and the client accepts SSE.
  * - GET returns 405: the server starts no streams of its own, and streams are
  *   not resumable, so events carry no IDs.
- * - initialize opens a session (MCP-Session-Id) with its own McpServer, so the
- *   negotiated version and in-flight requests stay per client. DELETE ends a
- *   session; idle sessions expire.
+ * - Handshake revisions: POST takes one JSON-RPC message (or a batch, which
+ *   2025-03-26 clients may send). initialize opens a session (MCP-Session-Id)
+ *   with its own McpServer, so the negotiated version and in-flight requests
+ *   stay per client. DELETE ends a session; idle sessions expire.
+ * - Stateless revisions: POST takes one message, served by its own McpServer
+ *   with no session. MCP-Protocol-Version, Mcp-Method and Mcp-Name must agree
+ *   with the body. Closing the response cancels the request.
  * - Origin must be a localhost origin or one in `allowedOrigins` (DNS rebinding).
  * - With a token, every request needs `Authorization: Bearer <token>`. A
  *   non-loopback host refuses to start without one.
@@ -145,6 +158,131 @@ function requestIds(message: unknown): (string | number)[] {
   )
 }
 
+/** The body field each method repeats in the Mcp-Name header. */
+const NAMED_BY = new Map([
+  ['tools/call', 'name'],
+  ['prompts/get', 'name'],
+  ['resources/read', 'uri'],
+])
+
+/** A value that is not safe in a header arrives as =?base64?…?=. */
+function decodeHeader(value: string): string {
+  const encoded = /^=\?base64\?([A-Za-z0-9+/]*={0,2})\?=$/.exec(value)
+  return encoded ? Buffer.from(encoded[1], 'base64').toString('utf8') : value
+}
+
+/** What is wrong with the headers that repeat parts of a stateless request, if anything. */
+function headerMismatch(req: IncomingMessage, method: string, params: Record<string, unknown>): string | undefined {
+  const meta = isRecord(params._meta) ? params._meta : {}
+  const mirrored: [string, unknown][] = [
+    ['MCP-Protocol-Version', meta[PROTOCOL_VERSION_META]],
+    ['Mcp-Method', method],
+  ]
+  const named = NAMED_BY.get(method)
+  if (named) mirrored.push(['Mcp-Name', params[named]])
+
+  for (const [name, inBody] of mirrored) {
+    const sent = header(req, name.toLowerCase())
+    if (sent === undefined) return `the ${name} header is required`
+    const value = name === 'Mcp-Name' ? decodeHeader(sent) : sent
+    // A field missing from the body is reported by the server as invalid params.
+    if (typeof inBody === 'string' && value !== inBody) {
+      return `the ${name} header is "${value}" but the body says "${inBody}"`
+    }
+  }
+  return undefined
+}
+
+/**
+ * Stateless revisions say so on each request. The header alone also counts, so
+ * that a missing `_meta` is reported, except on initialize: without `_meta` it
+ * is a handshake.
+ */
+function isStateless(req: IncomingMessage, message: unknown): message is Record<string, unknown> {
+  if (!isRecord(message) || typeof message.method !== 'string') return false
+  if (isStatelessRequest(message.method, message.params)) return true
+  if (message.method === 'initialize') return false
+  return STATELESS_PROTOCOL_VERSIONS.includes(header(req, 'mcp-protocol-version') ?? '')
+}
+
+type Exchange = {
+  response: Awaited<ReturnType<McpServer['handle']>>
+  /** The response has already been switched to SSE. */
+  streaming: boolean
+}
+
+function startStream(res: ServerResponse): void {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    // Keeps reverse proxies from holding events back.
+    'X-Accel-Buffering': 'no',
+  })
+}
+
+/**
+ * Handles a message, switching the response to SSE if there is a notification
+ * to send first. `cancel` runs when the client disconnects early: streams are
+ * not resumable, so the answer could never be delivered.
+ */
+async function run(
+  res: ServerResponse,
+  server: McpServer,
+  message: unknown,
+  acceptsSse: boolean,
+  cancel: () => void
+): Promise<Exchange> {
+  let streaming = false
+  const notify = acceptsSse
+    ? (notification: JsonRpcNotification) => {
+        if (res.writableEnded || res.destroyed) return
+        if (!streaming) {
+          streaming = true
+          startStream(res)
+        }
+        writeEvent(res, notification)
+      }
+    : undefined
+  const onClose = () => {
+    if (!res.writableFinished) cancel()
+  }
+
+  res.on('close', onClose)
+  try {
+    const response = await server.handle(message, { notify })
+    return { response, streaming }
+  } finally {
+    res.off('close', onClose)
+  }
+}
+
+/** Writes what `run` produced: the status applies only when the answer is plain JSON. */
+function reply(
+  res: ServerResponse,
+  { response, streaming }: Exchange,
+  acceptsJson: boolean,
+  status: number,
+  headers: Record<string, string> = {}
+): void {
+  if (res.destroyed) return
+  if (response === undefined) {
+    if (streaming) res.end()
+    else res.writeHead(202).end()
+    return
+  }
+  if (streaming || !acceptsJson) {
+    if (!streaming) startStream(res)
+    writeEvent(res, response)
+    res.end()
+    return
+  }
+  sendJson(res, status, response, headers)
+}
+
+function errorCode(response: Exchange['response']): number | undefined {
+  return response && !Array.isArray(response) && 'error' in response ? response.error.code : undefined
+}
+
 export async function serveHttp(options: HttpOptions): Promise<HttpHandle> {
   const host = options.host ?? DEFAULT_HTTP_HOST
   const token = options.token || undefined
@@ -220,6 +358,8 @@ export async function serveHttp(options: HttpOptions): Promise<HttpHandle> {
       return sendError(res, 400, 'Parse error', JSON_RPC_ERRORS.PARSE_ERROR)
     }
 
+    if (isStateless(req, message)) return handleStateless(req, res, message, acceptsJson, acceptsSse)
+
     const initialize = isRecord(message) && message.method === 'initialize'
     let sessionId = header(req, 'mcp-session-id')
     let session: Session | undefined
@@ -240,25 +380,10 @@ export async function serveHttp(options: HttpOptions): Promise<HttpHandle> {
       }
     }
 
-    let streaming = false
-    const startStream = () => {
-      streaming = true
-      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform' })
-    }
-    const notify = acceptsSse
-      ? (notification: JsonRpcNotification) => {
-          if (res.writableEnded || res.destroyed) return
-          if (!streaming) startStream()
-          writeEvent(res, notification)
-        }
-      : undefined
-
-    // Streams are not resumable, so a response for a client that has gone can
-    // never be delivered: cancel its requests instead of finishing the work.
+    // Cancel only this exchange's requests: the session may have others running.
     const server = session.server
     const ids = requestIds(message)
-    const onClose = () => {
-      if (res.writableFinished) return
+    const cancel = () => {
       for (const requestId of ids) {
         void server.handle({
           jsonrpc: '2.0',
@@ -270,34 +395,48 @@ export async function serveHttp(options: HttpOptions): Promise<HttpHandle> {
 
     session.active += 1
     session.lastSeen = Date.now()
-    res.on('close', onClose)
-    let response: Awaited<ReturnType<McpServer['handle']>>
+    let exchange: Exchange
     try {
-      response = await server.handle(message, { notify })
+      exchange = await run(res, server, message, acceptsSse, cancel)
     } finally {
-      res.off('close', onClose)
       session.active -= 1
       session.lastSeen = Date.now()
     }
 
-    const opened = initialize && isRecord(response) && 'result' in response
+    const opened = initialize && isRecord(exchange.response) && 'result' in exchange.response
     if (opened) sessions.set(sessionId!, session)
-    if (res.destroyed) return
-    if (response === undefined) {
-      if (streaming) res.end()
-      else res.writeHead(202).end()
-      return
-    }
-    if (streaming || !acceptsJson) {
-      if (!streaming) startStream()
-      writeEvent(res, response)
-      res.end()
-      return
-    }
     // A message that is not valid JSON-RPC is a bad request at the HTTP level too.
+    const status = errorCode(exchange.response) === JSON_RPC_ERRORS.INVALID_REQUEST ? 400 : 200
+    reply(res, exchange, acceptsJson, status, opened ? { 'MCP-Session-Id': sessionId! } : {})
+  }
+
+  async function handleStateless(
+    req: IncomingMessage,
+    res: ServerResponse,
+    message: Record<string, unknown>,
+    acceptsJson: boolean,
+    acceptsSse: boolean
+  ): Promise<void> {
+    // Nothing to answer: cancelling is closing the response stream.
+    if (message.id === undefined) return void res.writeHead(202).end()
+
+    const id = typeof message.id === 'string' || typeof message.id === 'number' ? message.id : null
+    const reject = (error: { code: number; message: string; data?: unknown }) =>
+      sendJson(res, 400, { jsonrpc: '2.0', id, error } satisfies JsonRpcResponse)
+
+    const method = message.method as string
+    const params = isRecord(message.params) ? message.params : {}
+    const mismatch = headerMismatch(req, method, params)
+    if (mismatch) return reject({ code: JSON_RPC_ERRORS.HEADER_MISMATCH, message: `Header mismatch: ${mismatch}` })
+    const problem = statelessRequestError(params)
+    if (problem) return reject(problem)
+
+    const server = options.createServer()
+    const exchange = await run(res, server, message, acceptsSse, () => server.cancelAll('Client disconnected'))
+    const code = errorCode(exchange.response)
     const status =
-      isRecord(response) && 'error' in response && response.error.code === JSON_RPC_ERRORS.INVALID_REQUEST ? 400 : 200
-    sendJson(res, status, response, opened ? { 'MCP-Session-Id': sessionId! } : {})
+      code === JSON_RPC_ERRORS.METHOD_NOT_FOUND ? 404 : code === JSON_RPC_ERRORS.INVALID_REQUEST ? 400 : 200
+    reply(res, exchange, acceptsJson, status)
   }
 
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -317,7 +456,7 @@ export async function serveHttp(options: HttpOptions): Promise<HttpHandle> {
       res.writeHead(204, {
         'Access-Control-Allow-Methods': 'POST, DELETE',
         'Access-Control-Allow-Headers':
-          'Authorization, Content-Type, Accept, MCP-Session-Id, MCP-Protocol-Version, Last-Event-ID',
+          'Authorization, Content-Type, Accept, MCP-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Last-Event-ID',
         'Access-Control-Max-Age': '600',
       })
       res.end()

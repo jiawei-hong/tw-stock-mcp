@@ -48,6 +48,8 @@ Environment:
   TW_STOCK_MCP_CACHE_DIR   Keep past data that cannot change in this directory,
                            across sessions. Off when unset.
   TW_STOCK_MCP_CACHE_MAX_MB  Size cap for that directory (default 512).
+  TW_STOCK_MCP_OUTPUT_SCHEMAS  Set to "off" to leave output schemas out of
+                           tools/list, which are most of its size.
 
 Add it to Claude Code:
   claude mcp add tw-stock -- npx -y npm:tw-stock-mcp@${version}
@@ -55,6 +57,10 @@ Add it to Claude Code:
 `
 
 const log = (message: string) => process.stderr.write(`[tw-stock-mcp] ${message}\n`)
+
+const outputSchemas = !['off', '0', 'false'].includes(
+  (process.env.TW_STOCK_MCP_OUTPUT_SCHEMAS ?? '').trim().toLowerCase()
+)
 
 const createServer = () =>
   new McpServer({
@@ -65,6 +71,7 @@ const createServer = () =>
     tools,
     prompts: promptsFor(tools),
     resources,
+    outputSchemas,
     log,
   })
 
