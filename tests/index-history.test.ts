@@ -60,6 +60,16 @@ describe('parseIndexHistory', () => {
     expect(bar).toMatchObject({ date: '2026-11-02', open: 368.22, close: 369.24, change: -1.02, volume: null })
   })
 
+  it('reads the total return index, which has closes only, and has nothing before 2003', () => {
+    // Real MFI94U rows (2026-11, 2003-01).
+    expect(parseIndexHistory({ stat: 'OK', data: [['115/11/02', '103,873.24']] }, '2026-11', 'TAIEX_TR')).toEqual([
+      { date: '2026-11-02', open: null, high: null, low: null, close: 103_873.24, change: null, volume: null, turnover: null, trades: null },
+    ])
+    expect(parseIndexHistory({ stat: 'OK', data: [[' 92/01/02', '4,524.92']] }, '2003-01', 'TAIEX_TR')[0]).toMatchObject({ date: '2003-01-02', close: 4524.92 })
+    expect(parseIndexHistory({ stat: '查詢日期小於92年1月，請重新查詢!' }, '2002-12', 'TAIEX_TR')).toEqual([])
+    expect(indexHistoryUrl('TAIEX_TR', '2026-11')).toBe('https://www.twse.com.tw/rwd/zh/TAIEX/MFI94U?date=20261101&response=json')
+  })
+
   it('treats "no data" as empty and rejects other months or errors', () => {
     expect(parseIndexHistory({ stat: '很抱歉，沒有符合條件的資料!' }, '2026-11', 'TAIEX')).toEqual([])
     expect(parseIndexHistory({ stat: 'ok', tables: [{ data: [] }] }, '2026-12', 'TPEX')).toEqual([])
@@ -121,6 +131,23 @@ describe('get_index_history', () => {
     expect(bars[0].indicators.rsi).not.toBeNull()
     expect(bars[0].moving_averages.ma20).not.toBeNull()
     expect(bars[1].change).toBe(closeOn('2026-11-13') - closeOn('2026-11-06'))
+  })
+
+  it('derives the total return index changes from closes and says the bars have no OHLC', async () => {
+    const { calls } = stubFetch({
+      'www.twse.com.tw': (url) => {
+        const date = url.searchParams.get('date') ?? ''
+        const month = `${date.slice(0, 4)}-${date.slice(4, 6)}`
+        return { stat: 'OK', data: tradingDays(month).map((day) => [roc(day), points(closeOn(day) * 2)]) }
+      },
+    })
+    const result = await getIndexHistoryTool.run({ index: 'TAIEX_TR', start: '2026-11-02' }, context)
+
+    expect(calls.map((url) => url.pathname)).toEqual(['/rwd/zh/TAIEX/MFI94U', '/rwd/zh/TAIEX/MFI94U'])
+    expect(result).toMatchObject({ index: 'TAIEX_TR', name: '發行量加權股價報酬指數', market: 'tse' })
+    expect((result.bars as Record<string, unknown>[])[0]).toEqual({ date: '2026-11-02', end_date: '2026-11-02', open: null, high: null, low: null, close: 82_041, change: 1440 })
+    expect(result.summary).toMatchObject({ high: { price: closeOn(TODAY) * 2, date: TODAY } })
+    expect(result.notes).toEqual([expect.stringContaining('closes only')])
   })
 
   it('uses the TPEx index page and its published change', async () => {

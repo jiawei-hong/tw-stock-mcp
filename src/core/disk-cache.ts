@@ -32,6 +32,10 @@ import { taipeiToday } from './market.js'
  *   answered with the latest day (asked for 2026-11-12, got `date` 20261125).
  *   core/daily-quotes now uses dailyQuotes, which honours the date.
  *
+ * One kind of entry does change: an `expiring` policy keeps data that changes
+ * now and then (the TDCC security directory) and answers with it only while it
+ * is younger than the policy's maxAgeMs.
+ *
  * Layout: <dir>/v<FORMAT_VERSION>/<2 hex>/<sha256 of URL and body>.json, each a
  * JSON envelope { version, url, body, date, saved_at, data }. A format change bumps
  * FORMAT_VERSION, so older v<N> directories are ignored (and can be deleted).
@@ -64,10 +68,20 @@ const STALE_TEMP_MS = 60 * 60_000
  * reports (MOPS pages, TAIFEX CSV): it must say whether `data` is a complete
  * answer for `date`.
  */
-export type CachePolicy = { mode: 'immutable'; date: string; complete?: (data: unknown) => boolean }
+export type CachePolicy =
+  | { mode: 'immutable'; date: string; complete?: (data: unknown) => boolean }
+  /** Data that changes now and then: answered from disk only while younger than maxAgeMs. */
+  | { mode: 'expiring'; maxAgeMs: number; complete: (data: unknown) => boolean }
 
 const isComplete = (data: unknown, policy: CachePolicy) =>
-  policy.complete ? policy.complete(data) : isCompleteAnswer(data, policy)
+  policy.complete ? policy.complete(data) : policy.mode === 'immutable' && isCompleteAnswer(data, policy)
+
+/** False for an expiring entry past its age, or saved more than a minute in the future (a clock change). */
+function isFresh(savedAt: unknown, policy: CachePolicy, now = Date.now()): boolean {
+  if (policy.mode === 'immutable') return true
+  const saved = typeof savedAt === 'string' ? Date.parse(savedAt) : Number.NaN
+  return Number.isFinite(saved) && saved <= now + 60_000 && now - saved < policy.maxAgeMs
+}
 
 /** A policy when `date` (YYYY-MM-DD) is before today in Asia/Taipei; undefined for today. */
 export function cacheIfPastDay(date: string, now = new Date()): CachePolicy | undefined {
@@ -104,7 +118,7 @@ const hasRows = (value: unknown) => Array.isArray(value) && value.length > 0
  * True when `data` is a complete TWSE/TPEx answer for the policy's day or month:
  * `stat` OK, a top-level `date` (YYYYMMDD) in the requested period, and rows.
  */
-export function isCompleteAnswer(data: unknown, policy: CachePolicy): boolean {
+export function isCompleteAnswer(data: unknown, policy: { date: string }): boolean {
   if (!isRecord(data)) return false
   if (typeof data.stat !== 'string' || data.stat.toLowerCase() !== 'ok') return false
   if (typeof data.date !== 'string' || !/^\d{8}$/.test(data.date)) return false
@@ -150,7 +164,7 @@ export class DiskCache {
     return join(this.root, hash.slice(0, 2), `${hash}.json`)
   }
 
-  /** The cached answer, or undefined on a miss. A corrupt or mismatched file is deleted. */
+  /** The cached answer, or undefined on a miss. A corrupt, mismatched or expired file is deleted. */
   async read(url: string, policy: CachePolicy, body = ''): Promise<unknown> {
     const file = this.fileFor(url, body)
     let text: string
@@ -167,6 +181,7 @@ export class DiskCache {
         entry.version === FORMAT_VERSION &&
         entry.url === url &&
         entry.body === body &&
+        isFresh(entry.saved_at, policy) &&
         isComplete(entry.data, policy)
       ) {
         // Mark it recently used, for eviction. Best effort.
@@ -189,7 +204,7 @@ export class DiskCache {
       version: FORMAT_VERSION,
       url,
       body,
-      date: policy.date,
+      date: policy.mode === 'immutable' ? policy.date : null,
       saved_at: new Date().toISOString(),
       data,
     })

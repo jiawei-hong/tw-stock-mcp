@@ -55,7 +55,7 @@ If the first start never finishes, npm probably cannot reach `registry.npmjs.org
 
 | Tool | What it does |
 | --- | --- |
-| `get_stock_overview` | Everything in one call: quote, 1-month price summary, fundamentals, company profile (industry, listing date, capital), latest institutional and margin trading, foreign ownership against its ceiling, upcoming events, and the latest material announcements (重大訊息). For an ETF: fund type, tracked index, listing date, the last 12 months of distributions and the trailing yield. |
+| `get_stock_overview` | Everything in one call: quote, 1-month price summary, fundamentals, company profile (industry, listing date, capital), latest institutional and margin trading, foreign ownership against its ceiling, upcoming events and the past year's penalties, disclosure violations and changes of control, and the latest material announcements (重大訊息). For an ETF: fund type, tracked index, listing date, the last 12 months of distributions and the trailing yield. |
 | `compare_stocks` | 2–10 stocks side by side: close, 1M/3M/1Y price return and total return (dividends reinvested), P/E, P/B, yield (for ETFs, computed from their distributions), revenue YoY, margins and foreign ownership, with the highest, lowest and median per metric. Costs the same however many stocks you compare. |
 | `search_security` | Find securities by code or name fragment. Excludes warrants and convertible bonds unless asked. |
 | `get_quote` | Near-realtime quotes for up to 50 stocks/ETFs: price, change, OHLC, limits, volume, 5-level bid/ask, status. ETFs add estimated NAV, premium/discount and previous NAV; ETNs add the issuer's estimated indicative value (指標價值) and premium. |
@@ -67,15 +67,15 @@ If the first start never finishes, npm probably cannot reach `registry.npmjs.org
 | `get_institutional_trading` | 三大法人 net buy/sell per stock, or the market summary with top net buyers and sellers. With `streak: true`, each group's current buy/sell streak (「外資連買 N 天」, up to 20 trading days). |
 | `get_margin_trading` | 融資融券 per stock: margin and short buys, sells, balances, limits, 券資比 and 融資使用率; or the market totals (融資金額) with the largest balance changes. Optional (`include: ["sbl"]`): 借券賣出 sold, returned, balance and limit next to 融券, with the total short balance. |
 | `get_day_trading` | 當沖 per stock: day-traded shares, buy/sell amounts and share of volume; or each exchange's totals with the most day-traded stocks. |
-| `get_market_events` | Ex-dividend dates, disposition stocks (處置), attention notices (注意), stocks one notice from disposition, altered trading (變更交易, 分盤交易), margin and day-trade suspensions, trading halts, shareholder meetings, listing applications, insiders' declared share transfers (申報轉讓), market holidays. |
+| `get_market_events` | Ex-dividend dates, disposition stocks (處置), attention notices (注意), stocks one notice from disposition, altered trading (變更交易, 分盤交易), margin and day-trade suspensions, trading halts, shareholder meetings, listing applications, insiders' declared share transfers (申報轉讓), market holidays, and governance records: penalties for breaking securities rules (受處罰), exchange penalties for late or faulty disclosures (違反資訊申報及重大訊息規定) and changes of control (經營權異動), looked back a year. |
 
 **Whole market**
 
 | Tool | What it does |
 | --- | --- |
 | `get_market_index` | Realtime TAIEX, TPEx index and FRMSA, with an optional intraday series. |
-| `get_index_history` | Daily TAIEX or TPEx index bars for up to a year, with the same summary, moving averages and indicators as `get_history`. |
-| `get_market_overview` | End-of-day brief: key and sector indices, breadth, turnover, institutional net flows. |
+| `get_index_history` | Daily TAIEX, TPEx index or TAIEX total return index (`TAIEX_TR`, 報酬指數, dividends reinvested, closes from 2003) bars for up to a year, with the same summary, moving averages and indicators as `get_history`. |
+| `get_market_overview` | End-of-day brief: key and sector indices with the TAIEX and Taiwan 50 total return indices, breadth, turnover, institutional net flows, and USD/TWD (TAIFEX reference rate, last ~30 days). |
 | `get_market_movers` | Top gainers, losers, volume or turnover across both exchanges. |
 | `get_sector_performance` | Each industry (類股) over 1–10 trading days: market-cap weighted and median change, breadth, share of turnover, 三大法人 net buying in TWD and the leading stocks, for sector rotation. |
 | `get_futures_positioning` | TAIFEX positioning: 三大法人 open interest in TAIEX futures (net TX-equivalent lots, with the day's change) and TXO calls and puts, the put/call ratio, the TX near-month price and basis, and the largest traders' open interest, for up to 60 days. |
@@ -95,6 +95,8 @@ Conventions:
 
 - Prompts `stock_brief`, `market_close_brief` and `compare_stocks` are ready-made workflows; clients show them as slash commands.
 - Resources `tw-stock://calendar/holidays` (market holidays) and `tw-stock://securities` (security directory, also `/tse` and `/otc`) are read-only JSON to attach as context.
+- Resource template `tw-stock://stock/{code}` attaches one stock: the same JSON as `get_stock_overview`.
+- Completion: stock codes and names autocomplete in the prompts' `symbol` and `symbols` arguments and in the template's `{code}` (`23` suggests 2330, 2317, ...; `台積` suggests 台積電).
 
 ## Options
 
@@ -109,7 +111,7 @@ claude mcp add --transport http tw-stock http://127.0.0.1:8886/mcp
 
 **Smaller tool list.** Set `TW_STOCK_MCP_OUTPUT_SCHEMAS=off` to leave output schemas out of `tools/list`, which shrinks it from about 170k to 53k characters. Results are unchanged. This is for clients that send the whole list to the model.
 
-**Disk cache.** Set `TW_STOCK_MCP_CACHE_DIR` to keep past data that cannot change on disk across sessions: months of history that have ended, institutional trading and daily quotes for days before today in Taipei, ex-dividend, split, capital reduction and par value tables for years that have ended, TAIFEX downloads for past days, monthly revenue for months at least two months old (past the filing deadline and late filers), and quarterly statements for quarters that ended more than six months ago. Margin, securities lending and day trading reports can be restated after the day, so they are kept only once they are 14 days old. Today's data, errors and empty answers are never cached. `TW_STOCK_MCP_CACHE_MAX_MB` caps its size (default 512); the least recently used files go first. Delete the directory to clear it.
+**Disk cache.** Set `TW_STOCK_MCP_CACHE_DIR` to keep past data that cannot change on disk across sessions: months of history that have ended, institutional trading and daily quotes for days before today in Taipei, ex-dividend, split, capital reduction and par value tables for years that have ended, TAIFEX downloads for past days, monthly revenue for months at least two months old (past the filing deadline and late filers), and quarterly statements for quarters that ended more than six months ago. Margin, securities lending and day trading reports can be restated after the day, so they are kept only once they are 14 days old. Today's data, errors and empty answers are never cached. The security directory (TDCC's answer is about 50 MB) is kept as its listed rows for up to a day, so a new session resolves names without downloading it; a code or name it lacks makes the server download it again. `TW_STOCK_MCP_CACHE_MAX_MB` caps its size (default 512); the least recently used files go first. Delete the directory to clear it.
 
 ## Data sources
 
@@ -119,7 +121,7 @@ claude mcp add --transport http tw-stock http://127.0.0.1:8886/mcp
 - Fundamentals (including balance sheets, dividend resolutions and company profiles), material announcements, insider holdings and transfers, and events: TWSE / TPEx OpenAPI (`openapi.twse.com.tw`, `www.tpex.org.tw/openapi`)
 - Monthly revenue and quarterly statement history: MOPS summary reports (`mopsov.twse.com.tw`)
 - ETF profiles: the TWSE OpenAPI fund dataset and the TPEx ETF list (`www.tpex.org.tw`)
-- Futures and options positioning: TAIFEX daily downloads (`www.taifex.com.tw`)
+- Futures and options positioning: TAIFEX daily downloads (`www.taifex.com.tw`); USD/TWD: TAIFEX OpenAPI (`openapi.taifex.com.tw`)
 - Security directory and shareholder distribution: TDCC open data (`openapi.tdcc.com.tw`)
 
 Responses are cached in memory (5 minutes to 6 hours depending on how often the source changes). Requests to each exchange host are queued (at most 2 at a time, 200 ms apart), and multi-month history is fetched one page at a time to avoid bursts against the exchanges.

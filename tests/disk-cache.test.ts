@@ -18,7 +18,9 @@ import { historyUrl, loadBars, loadPage, resetHistoryCache } from '../src/core/h
 import { HostLimiter, requestJson } from '../src/core/http.js'
 import { institutionalUrl, loadInstitutional, loadSummary, resetInstitutionalCache, summaryUrl } from '../src/core/institutional.js'
 import { loadMargin, marginUrl, resetMarginCache } from '../src/core/margin.js'
-import { stubFetch } from './fixtures.js'
+import { resolveSecurity } from '../src/core/resolve.js'
+import { getSecurities, resetSecurityCache, searchSecurities, SECURITY_DIRECTORY_DISK_MAX_AGE_MS, TDCC_SECURITIES_URL } from '../src/core/securities.js'
+import { stubFetch, tdccRecords } from './fixtures.js'
 
 // Envelopes as the exchanges send them (checked live 2026-11-25); rows trimmed.
 const compact = (date: string) => date.replaceAll('-', '')
@@ -191,6 +193,27 @@ describe('DiskCache', () => {
       await expect(cache.read(url, policy)).resolves.toBeUndefined()
       await expect(stat(file)).rejects.toThrow()
     }
+  })
+
+  it('answers from an expiring entry only while it is young enough, then drops it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-13T04:00:00Z'))
+    const expiring = { mode: 'expiring', maxAgeMs: 3_600_000, complete: (data: unknown) => Array.isArray(data) && data.length > 0 } as const
+    const cache = new DiskCache({ dir })
+    await expect(cache.write(url, expiring, [])).resolves.toBe(false)
+    await expect(cache.write(url, expiring, [1, 2])).resolves.toBe(true)
+    expect(JSON.parse(await readFile(cache.fileFor(url), 'utf8'))).toMatchObject({ date: null, saved_at: '2026-12-13T04:00:00.000Z', data: [1, 2] })
+
+    vi.setSystemTime(new Date('2026-12-13T04:59:00Z'))
+    await expect(cache.read(url, expiring)).resolves.toEqual([1, 2])
+    vi.setSystemTime(new Date('2026-12-13T05:00:00Z'))
+    await expect(cache.read(url, expiring)).resolves.toBeUndefined()
+    await expect(stat(cache.fileFor(url))).rejects.toThrow()
+
+    // Saved "in the future", as after the clock was set back: not trusted.
+    await cache.write(url, expiring, [1, 2])
+    vi.setSystemTime(new Date('2026-12-13T04:00:00Z'))
+    await expect(cache.read(url, expiring)).resolves.toBeUndefined()
   })
 
   it('reports a disk it cannot write to and carries on', async () => {
@@ -429,5 +452,74 @@ describe('call sites', () => {
     resetHistoryCache()
     expect((await page()).cached).toBe(true)
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('security directory on disk', () => {
+  const listed = (records: typeof tdccRecords) => () => records
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-13T04:00:00Z'))
+    process.env[CACHE_DIR_ENV] = dir
+    resetDiskCache()
+    resetSecurityCache()
+  })
+  afterEach(() => resetSecurityCache())
+
+  it('keeps only the listed rows and serves them to a new process for a day', async () => {
+    const first = stubFetch({ 'openapi.tdcc.com.tw': listed(tdccRecords) })
+    const securities = await getSecurities()
+    expect(first.fetchMock).toHaveBeenCalledTimes(1)
+    const [file] = await filesIn(dir)
+    const entry = JSON.parse(await readFile(join(dir, file), 'utf8'))
+    expect(entry.url).toBe(`${TDCC_SECURITIES_URL}#listed`)
+    // Delisted and emerging-board rows are left out.
+    expect(entry.data.map((row: Record<string, string>) => row.證券代號)).toEqual(['2330', '2317', '6488', '0050', '030156'])
+
+    // A new process (an empty memory cache) reads the disk copy and gets the same directory.
+    resetSecurityCache()
+    const second = stubFetch({})
+    await expect(getSecurities()).resolves.toEqual(securities)
+    expect(second.fetchMock).not.toHaveBeenCalled()
+
+    // A day later the copy is too old.
+    vi.setSystemTime(new Date(Date.now() + SECURITY_DIRECTORY_DISK_MAX_AGE_MS))
+    resetSecurityCache()
+    const third = stubFetch({ 'openapi.tdcc.com.tw': listed(tdccRecords) })
+    await getSecurities()
+    expect(third.fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('downloads the directory again when a lookup misses on a disk copy, once for lookups at the same time', async () => {
+    stubFetch({ 'openapi.tdcc.com.tw': listed(tdccRecords) })
+    await getSecurities()
+    resetSecurityCache()
+
+    const newListing = { 證券代號: '7777', 證券名稱: '新掛牌', 市場別: '上市', 證券狀態: '正常' }
+    const { fetchMock } = stubFetch({ 'openapi.tdcc.com.tw': listed([...tdccRecords, newListing]) })
+    const [byCode, byName] = await Promise.all([resolveSecurity('7777'), resolveSecurity('新掛牌')])
+    expect(byCode).toEqual({ ok: true, code: '7777', market: 'tse', name: '新掛牌' })
+    expect(byName).toMatchObject({ ok: true, code: '7777' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // That copy came from TDCC, so another miss is just a miss.
+    await expect(resolveSecurity('8888')).resolves.toMatchObject({ ok: false, reason: 'not_listed' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('searches the current directory when a disk copy finds nothing, and keeps the copy if TDCC is down', async () => {
+    stubFetch({ 'openapi.tdcc.com.tw': listed(tdccRecords) })
+    await getSecurities()
+    resetSecurityCache()
+    stubFetch({ 'openapi.tdcc.com.tw': listed([...tdccRecords, { 證券代號: '7777', 證券名稱: '新掛牌', 市場別: '上市', 證券狀態: '正常' }]) })
+    await expect(searchSecurities('新掛')).resolves.toEqual([{ code: '7777', name: '新掛牌', market: 'tse', type: 'stock' }])
+
+    resetSecurityCache()
+    vi.setSystemTime(new Date(Date.now() + 60_000))
+    stubFetch({ 'openapi.tdcc.com.tw': () => new Response('down', { status: 404 }) })
+    // From the disk copy written by the reload; a miss cannot reach TDCC and stays a miss.
+    await expect(resolveSecurity('2330')).resolves.toMatchObject({ ok: true, code: '2330' })
+    await expect(resolveSecurity('8888')).resolves.toMatchObject({ ok: false, reason: 'not_listed' })
   })
 })

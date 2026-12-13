@@ -54,7 +54,10 @@ export type Breadth = {
 
 export type TwseDaily = {
   quotes: DailyQuote[]
+  /** Price indices (價格指數). */
   indices: IndexClose[]
+  /** Total return indices (報酬指數): the same indices with cash dividends reinvested. */
+  returnIndices: IndexClose[]
   turnover: { category: string; turnover: number; volume: number; trades: number }[]
   /** "股票" column: common stocks only. */
   breadth: Breadth | null
@@ -125,13 +128,17 @@ export function parseTwseDaily(data: unknown): TwseDaily | null {
   })
   if (!quotes.length) return null
 
+  const indexCloses = (table: Table | undefined) =>
+    rowsOf(table).flatMap((row): IndexClose[] => {
+      const close = strictNumber(row[1])
+      if (close === null) return []
+      const change = signedChange(row[2], row[3])
+      return [{ name: String(row[0]).trim(), close, change, change_percent: change === null ? null : strictNumber(row[4]) }]
+    })
   // The first table is "價格指數(臺灣證券交易所)"; its title is prefixed with the date.
-  const indices = rowsOf(findTable(tables, '價格指數(臺灣證券交易所)')).flatMap((row): IndexClose[] => {
-    const close = strictNumber(row[1])
-    if (close === null) return []
-    const change = signedChange(row[2], row[3])
-    return [{ name: String(row[0]).trim(), close, change, change_percent: change === null ? null : strictNumber(row[4]) }]
-  })
+  const indices = indexCloses(findTable(tables, '價格指數(臺灣證券交易所)'))
+  // "報酬指數(臺灣證券交易所)" has the same columns (checked 2026-12-11).
+  const returnIndices = indexCloses(findTable(tables, '報酬指數(臺灣證券交易所)'))
 
   const turnover = rowsOf(findTable(tables, '大盤統計資訊')).map((row) => ({
     category: String(row[0]).trim(),
@@ -150,7 +157,7 @@ export function parseTwseDaily(data: unknown): TwseDaily | null {
       }
     : null
 
-  return { quotes, indices, turnover, breadth }
+  return { quotes, indices, returnIndices, turnover, breadth }
 }
 
 /**

@@ -3,6 +3,7 @@ import {
   DEFAULT_SECURITY_TYPES,
   getSecurities,
   rankSecurities,
+  reloadIfFromDisk,
   type Security,
 } from './securities.js'
 
@@ -53,9 +54,17 @@ export async function resolveSecurity(input: string, market?: Market): Promise<R
   }
 
   const inMarket = (security: Security) => !market || security.market === market
-  const matches = securities.filter(
-    (security) => inMarket(security) && (code ? security.code === code : security.name === text)
-  )
+  const find = (list: readonly Security[]) =>
+    list.filter((security) => inMarket(security) && (code ? security.code === code : security.name === text))
+  let matches = find(securities)
+  if (!matches.length) {
+    // A disk-cached directory can predate a new listing.
+    const current = await reloadIfFromDisk()
+    if (current) {
+      securities = current
+      matches = find(securities)
+    }
+  }
   if (matches.length === 1) {
     const [match] = matches
     return { ok: true, code: match.code, market: match.market, name: match.name }

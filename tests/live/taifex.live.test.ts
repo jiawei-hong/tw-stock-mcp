@@ -9,8 +9,9 @@ import {
   parseTaifexCsv,
   TAIFEX_BASE,
 } from '../../src/core/futures.js'
+import { parseUsdTwd, TAIFEX_FX_URL } from '../../src/core/fx.js'
 import { taipeiToday } from '../../src/core/market.js'
-import { getText } from './support.js'
+import { getJson, getText } from './support.js'
 
 // www.taifex.com.tw CSV downloads: src/core/futures.ts. The last two weeks
 // always hold several trading days, whatever the time of day.
@@ -86,5 +87,19 @@ describe('www.taifex.com.tw downloads', () => {
       expect(all.top10_long).toBeGreaterThanOrEqual(all.top5_long!)
       expect(all.market_open_interest).toBeGreaterThanOrEqual(all.top10_long!)
     }
+  })
+})
+
+describe('openapi.taifex.com.tw', () => {
+  test('DailyForeignExchangeRates: about a month of USD/TWD, up to the last few days', async () => {
+    const rows = (await getJson(TAIFEX_FX_URL)) as Record<string, unknown>[]
+    expect(Array.isArray(rows)).toBe(true)
+    expect(Object.keys(rows[0] ?? {})).toEqual(expect.arrayContaining(['Date', 'USD/NTD']))
+    const rates = parseUsdTwd(rows)
+    expect(rates.length).toBe(rows.length)
+    expect(rates.length).toBeGreaterThan(10)
+    // TWD per USD has stayed between 25 and 40 for decades.
+    expect(rates.filter((entry) => entry.rate < 25 || entry.rate > 40)).toEqual([])
+    expect(rates.at(-1)!.date >= shift(taipeiToday(), -7), 'latest rate within a week').toBe(true)
   })
 })

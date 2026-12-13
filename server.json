@@ -20,7 +20,7 @@
       "environmentVariables": [
         {
           "name": "TW_STOCK_MCP_CACHE_DIR",
-          "description": "Keep past data that cannot change in this directory, across sessions.",
+          "description": "Keep past data that cannot change, and the security directory for a day, in this directory across sessions.",
           "format": "filepath"
         },
         {

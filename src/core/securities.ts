@@ -1,3 +1,4 @@
+import { type CachePolicy, getDiskCache } from './disk-cache.js'
 import { requestJson } from './http.js'
 import type { Market } from './market.js'
 
@@ -6,6 +7,19 @@ import type { Market } from './market.js'
 export const TDCC_SECURITIES_URL = 'https://openapi.tdcc.com.tw/v1/opendata/1-1'
 const TDCC_TIMEOUT_MS = 30_000
 export const SECURITY_DIRECTORY_CACHE_TTL_MS = 5 * 60_000
+/**
+ * How old a disk-cached directory may be. The TDCC answer is about 50 MB (145,000
+ * rows, 2-9 s to download on 2026-12-13), so a fresh process with the disk cache
+ * on reads the listed rows from disk instead (about 3 MB).
+ */
+export const SECURITY_DIRECTORY_DISK_MAX_AGE_MS = 24 * 3_600_000
+/** Kept apart from the TDCC URL: the entry holds only the listed rows, not the whole answer. */
+const DIRECTORY_CACHE_KEY = `${TDCC_SECURITIES_URL}#listed`
+const DIRECTORY_POLICY: CachePolicy = {
+  mode: 'expiring',
+  maxAgeMs: SECURITY_DIRECTORY_DISK_MAX_AGE_MS,
+  complete: (data) => Array.isArray(data) && data.length > 0,
+}
 
 export const SECURITY_TYPES = [
   'stock',
@@ -52,7 +66,9 @@ export function classifySecurity(code: string): SecurityType {
 
 type TdccRecord = Record<string, unknown>
 
-let directoryRequest: Promise<Security[]> | undefined
+type Directory = { securities: Security[]; fromDisk: boolean }
+
+let directoryRequest: Promise<Directory> | undefined
 let directoryExpiresAt = 0
 
 function getString(record: TdccRecord, key: string): string {
@@ -87,26 +103,81 @@ export function parseSecurityRecords(data: unknown): Security[] {
   return securities
 }
 
-/** Fetches the directory once and shares it for five minutes. */
-export function getSecurities(): Promise<Security[]> {
-  const expired = directoryExpiresAt > 0 && Date.now() >= directoryExpiresAt
-  if (!directoryRequest || expired) {
-    directoryExpiresAt = 0
-    // Not tied to any one caller's AbortSignal: the request is shared.
-    directoryRequest = requestJson<unknown>(TDCC_SECURITIES_URL, {
-      timeoutMs: TDCC_TIMEOUT_MS,
-    })
-      .then((data) => {
-        const securities = parseSecurityRecords(data)
-        directoryExpiresAt = Date.now() + SECURITY_DIRECTORY_CACHE_TTL_MS
-        return securities
-      })
-      .catch((error: unknown) => {
-        directoryRequest = undefined
-        throw error
-      })
+/** The listed securities as TDCC-shaped rows, so a disk copy goes through parseSecurityRecords too. */
+function listedRows(securities: readonly Security[]): TdccRecord[] {
+  return securities.map((security) => ({
+    證券代號: security.code,
+    證券名稱: security.name,
+    市場別: security.market === 'tse' ? '上市' : '上櫃',
+    證券狀態: '正常',
+  }))
+}
+
+async function fetchDirectory(): Promise<Directory> {
+  // Not tied to any one caller's AbortSignal: the request is shared.
+  const securities = parseSecurityRecords(await requestJson<unknown>(TDCC_SECURITIES_URL, { timeoutMs: TDCC_TIMEOUT_MS }))
+  // Best effort: the directory is good without a disk copy.
+  await getDiskCache()?.write(DIRECTORY_CACHE_KEY, DIRECTORY_POLICY, listedRows(securities)).catch(() => false)
+  return { securities, fromDisk: false }
+}
+
+/** The disk copy when the disk cache is on and has a recent one, else TDCC. */
+async function loadDirectory(): Promise<Directory> {
+  const cached = await getDiskCache()?.read(DIRECTORY_CACHE_KEY, DIRECTORY_POLICY)
+  if (cached !== undefined) {
+    try {
+      return { securities: parseSecurityRecords(cached), fromDisk: true }
+    } catch {
+      // Not a directory after all: download it.
+    }
   }
-  return directoryRequest
+  return fetchDirectory()
+}
+
+/** Makes `load` the shared directory request, kept for five minutes once it succeeds. */
+function share(load: () => Promise<Directory>): Promise<Directory> {
+  directoryExpiresAt = 0
+  const request: Promise<Directory> = load().then(
+    (directory) => {
+      if (directoryRequest === request) directoryExpiresAt = Date.now() + SECURITY_DIRECTORY_CACHE_TTL_MS
+      return directory
+    },
+    (error: unknown) => {
+      if (directoryRequest === request) directoryRequest = undefined
+      throw error
+    }
+  )
+  directoryRequest = request
+  return request
+}
+
+function sharedDirectory(): Promise<Directory> {
+  const expired = directoryExpiresAt > 0 && Date.now() >= directoryExpiresAt
+  return !directoryRequest || expired ? share(loadDirectory) : directoryRequest
+}
+
+/** Loads the directory once and shares it for five minutes. */
+export async function getSecurities(): Promise<Security[]> {
+  return (await sharedDirectory()).securities
+}
+
+/**
+ * For a lookup that found nothing: when the shared directory came from the disk
+ * cache (up to a day old), replaces it with TDCC's current one and returns that,
+ * so a security listed since is found. Null when the shared one is already from
+ * TDCC, or TDCC cannot be reached.
+ */
+export async function reloadIfFromDisk(): Promise<Security[] | null> {
+  const shared = sharedDirectory()
+  if (!(await shared).fromDisk) return null
+  // Several lookups that miss at once share one download.
+  const reload = directoryRequest === shared ? share(fetchDirectory) : sharedDirectory()
+  try {
+    const directory = await reload
+    return directory.fromDisk ? null : directory.securities
+  } catch {
+    return null
+  }
 }
 
 export type SearchFilter = {
@@ -160,7 +231,31 @@ export async function searchSecurities(
   query: string,
   filter: SearchFilter = {}
 ): Promise<Security[]> {
-  return rankSecurities(await getSecurities(), query, filter)
+  const found = rankSecurities(await getSecurities(), query, filter)
+  if (found.length) return found
+  const current = await reloadIfFromDisk()
+  return current ? rankSecurities(current, query, filter) : found
+}
+
+/**
+ * Completion for a code or name typed so far, best first, from the default
+ * security types: codes that start with it ("23" -> 2330, 2317, ...), or else
+ * names that contain it ("台積" -> 台積電). Nothing for blank text or when the
+ * directory cannot be loaded. It never reloads the directory: it runs on each
+ * keystroke, and a miss is usually a typo.
+ */
+export async function completeSecurity(text: string): Promise<string[]> {
+  const needle = text.trim()
+  if (!needle) return []
+  let ranked: Security[]
+  try {
+    ranked = rankSecurities(await getSecurities(), needle)
+  } catch {
+    return []
+  }
+  const prefix = needle.toLocaleUpperCase()
+  const codes = /^[0-9A-Z]/i.test(needle) ? ranked.filter((security) => security.code.startsWith(prefix)).map((security) => security.code) : []
+  return codes.length ? codes : ranked.map((security) => security.name)
 }
 
 export function resetSecurityCache(): void {

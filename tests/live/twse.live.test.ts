@@ -80,6 +80,13 @@ describe('www.twse.com.tw', () => {
     expect(names.filter((name) => name.endsWith('類指數')).length, 'sector indices').toBeGreaterThan(20)
     expect(violations(rows(indices), (row) => strictNumber(row[1]) !== null), 'indices without a numeric close').toEqual([])
 
+    // get_market_overview KEY_RETURN_INDICES: the total return table has the same columns.
+    const returns = titled(report, '報酬指數(臺灣證券交易所)')
+    expect(returns, 'table 報酬指數(臺灣證券交易所)').toBeDefined()
+    expect(fields(returns).slice(1, 5)).toEqual(['收盤指數', '漲跌(+/-)', '漲跌點數', '漲跌百分比(%)'])
+    expect(rows(returns).map((row) => String(row[0]).trim())).toEqual(expect.arrayContaining(['發行量加權股價報酬指數', '臺灣50報酬指數']))
+    expect(violations(rows(returns), (row) => strictNumber(row[1]) !== null), 'return indices without a numeric close').toEqual([])
+
     const turnover = titled(report, '大盤統計資訊')
     expect(turnover, 'table 大盤統計資訊').toBeDefined()
     expect(fields(turnover).slice(0, 4)).toEqual(['成交統計', '成交金額(元)', '成交股數(股)', '成交筆數'])
@@ -99,6 +106,7 @@ describe('www.twse.com.tw', () => {
     const parsed = parseTwseDaily(report)
     expect(parsed?.quotes.length, 'parsed quotes').toBeGreaterThan(500)
     expect(parsed?.breadth, 'parsed breadth').not.toBeNull()
+    expect(parsed?.returnIndices.find((index) => index.name === '發行量加權股價報酬指數')?.change, 'TAIEX total return change').not.toBeNull()
     expectAnsweredFor(report, session.date)
   })
 

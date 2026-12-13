@@ -37,6 +37,20 @@ describe('index history pages (live)', () => {
     }
   })
 
+  it('TWSE MFI94U: one month of TAIEX total return closes, none before 2003', { timeout: TIMEOUT_MS }, async () => {
+    const body = await getJson(`https://www.twse.com.tw/rwd/zh/TAIEX/MFI94U?date=${year}${month}01&response=json`)
+    expect(body.stat).toBe('OK')
+    expect(body.fields).toEqual(['日　期', '發行量加權股價報酬指數'])
+    const rows = body.data as unknown[][]
+    expect(rows.length).toBeGreaterThan(0)
+    for (const row of rows) {
+      expect(String(row[0]).trim()).toMatch(new RegExp(`^${Number(year) - 1911}/${month}/\\d{2}$`))
+      expectNumeric(row[1])
+    }
+    const before = await getJson('https://www.twse.com.tw/rwd/zh/TAIEX/MFI94U?date=20021201&response=json')
+    expect(before.stat).toContain('查詢日期小於')
+  })
+
   it('TPEx indexInfo/inx: one month of TPEx index OHLC and change', { timeout: TIMEOUT_MS }, async () => {
     const body = await getJson(`https://www.tpex.org.tw/www/zh-tw/indexInfo/inx?date=${year}/${month}/01&response=json`)
     expect(body.stat).toBe('ok')

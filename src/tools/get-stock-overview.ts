@@ -2,7 +2,7 @@ import { adjustPrices } from '../core/adjust.js'
 import { summarise } from '../core/analysis.js'
 import { loadAnnouncements } from '../core/announcements.js'
 import { loadEtfSummaries } from '../core/etf-funds.js'
-import { loadEvents } from '../core/events.js'
+import { GOVERNANCE_KINDS, GOVERNANCE_LOOKBACK_DAYS, loadEvents } from '../core/events.js'
 import { loadFundamentals } from '../core/fundamentals.js'
 import { loadBarsWithReference, rangeWindow } from '../core/history.js'
 import { loadInstitutional } from '../core/institutional.js'
@@ -36,7 +36,7 @@ export const getStockOverviewTool: Tool<Input> = {
   name: 'get_stock_overview',
   title: 'Get a one-call stock overview',
   description: [
-    'Everything about one Taiwan stock in a single call: a short company profile (industry, listing date, paid-in capital), the latest quote, a rolling 1-month price summary, fundamentals (valuation, monthly revenue, latest income statement), the latest day of institutional trading (三大法人), the latest margin balances (融資 / 融券) with their day change, foreign ownership against its legal ceiling, events from 14 days ago to 45 days ahead (ex-dividend, disposition and attention notices, halts, near-disposition, altered trading, margin and day-trade suspensions, shareholder meetings, insiders\' declared share transfers; attention notices only exist for the latest trading day, see `events_coverage`), and the subjects of the company\'s material announcements (重大訊息) from the latest day the exchange published.',
+    'Everything about one Taiwan stock in a single call: a short company profile (industry, listing date, paid-in capital), the latest quote, a rolling 1-month price summary, fundamentals (valuation, monthly revenue, latest income statement), the latest day of institutional trading (三大法人), the latest margin balances (融資 / 融券) with their day change, foreign ownership against its legal ceiling, events from 14 days ago to 45 days ahead (ex-dividend, disposition and attention notices, halts, near-disposition, altered trading, margin and day-trade suspensions, shareholder meetings, insiders\' declared share transfers; attention notices only exist for the latest trading day, see `events_coverage`) plus governance records from the past ' + GOVERNANCE_LOOKBACK_DAYS + ' days (penalties, disclosure violations, changes of control), and the subjects of the company\'s material announcements (重大訊息) from the latest day the exchange published.',
     'Each part states its own date: margin data is published around 21:00 Taipei, so during the trading day it is usually one trading day behind the quote.',
     'Use this first when asked about a specific stock; call the individual tools only for more detail (e.g. get_history for a longer window).',
     'For an ETF, `etf` has its fund type, tracked index, listing date, last 12 months of distributions and trailing yield; profile and fundamentals are null.',
@@ -243,16 +243,17 @@ export const getStockOverviewTool: Tool<Input> = {
       }),
       section('Events', async () => {
         const result = await loadEvents(
-          ['dividend', 'disposition', 'attention', 'halt', 'disposition_watch', 'altered_trading', 'margin_suspension', 'day_trade_suspension', 'shareholder_meeting', 'insider_transfer'],
+          ['dividend', 'disposition', 'attention', 'halt', 'disposition_watch', 'altered_trading', 'margin_suspension', 'day_trade_suspension', 'shareholder_meeting', 'insider_transfer', ...GOVERNANCE_KINDS],
           market ? [market] : ['tse', 'otc'],
           signal
         )
         warnings.push(...result.warnings.map((warning) => `Events: ${warning}`))
         const from = shift(today, -14)
+        const governanceFrom = shift(today, -GOVERNANCE_LOOKBACK_DAYS)
         const to = shift(today, 45)
         eventsCoverage = result.coverage
         return result.events
-          .filter((event) => event.code === code && event.date <= to && (event.end_date ?? event.date) >= from)
+          .filter((event) => event.code === code && event.date <= to && (event.end_date ?? event.date) >= (GOVERNANCE_KINDS.includes(event.kind) ? governanceFrom : from))
           .sort((left, right) => left.date.localeCompare(right.date))
       }),
       section('Announcements', async () => {

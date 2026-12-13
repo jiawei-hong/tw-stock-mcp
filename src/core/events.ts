@@ -4,7 +4,8 @@ import { type Market, marketDate, strictNumber, taipeiToday } from './market.js'
 /**
  * Corporate and market events from the TWSE / TPEx OpenAPI.
  * Ported from tw-stock-cli src/commands/events/handler.ts; field names verified
- * against live data (2026-11-15; the kinds after `halt` 2026-12-10).
+ * against live data (2026-11-15; the kinds after `halt` 2026-12-10; penalty,
+ * disclosure_violation and control_change 2026-12-13).
  */
 
 export type EventKind =
@@ -20,11 +21,19 @@ export type EventKind =
   | 'shareholder_meeting'
   | 'listing'
   | 'insider_transfer'
+  | 'penalty'
+  | 'disclosure_violation'
+  | 'control_change'
 export const EVENT_KINDS: readonly EventKind[] = [
   'holiday', 'dividend', 'disposition', 'attention', 'halt',
   'disposition_watch', 'altered_trading', 'margin_suspension', 'day_trade_suspension', 'shareholder_meeting', 'listing',
-  'insider_transfer',
+  'insider_transfer', 'penalty', 'disclosure_violation', 'control_change',
 ]
+
+/** Governance records: they lie in the past, so they are matched over a longer lookback. */
+export const GOVERNANCE_KINDS: readonly EventKind[] = ['penalty', 'disclosure_violation', 'control_change']
+/** Without a start, governance kinds are matched this many days back instead of the usual default. */
+export const GOVERNANCE_LOOKBACK_DAYS = 365
 
 export type MarketEvent = {
   kind: EventKind
@@ -472,16 +481,103 @@ export function parseUntransferred(rows: Row[], market: Market): MarketEvent[] {
   })
 }
 
+/**
+ * Hard-wrapped text as one paragraph: TWSE breaks lines mid-word ("有價\r\n證券").
+ * A line that starts a numbered point ("2.") keeps its break.
+ */
+function unwrap(value: string): string {
+  return value
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .reduce((text, line) => (text ? `${text}${/^(?:\d+|[一二三四五六七八九十]+)[.、．]/.test(line) ? '\n' : ''}${line}` : line), '')
+}
+
+/** "4條1項6款\n4條1項51款\n" -> "4條1項6款, 4條1項51款". */
+function articles(value: string): string | null {
+  return value.split(/\s*\n\s*/).filter(Boolean).join(', ') || null
+}
+
+/** TWSE keys these datasets 股票代號 or 公司代號 and 公司名稱; TPEx uses its English keys. */
+function governanceRow(row: Row, dateKey: string): { code: string; name: string; date: string | null } {
+  return {
+    code: (cell(row, '股票代號') || cell(row, '公司代號') || cell(row, 'SecuritiesCompanyCode')).toUpperCase(),
+    name: cell(row, '公司名稱') || cell(row, 'CompanyName'),
+    date: marketDate(cell(row, dateKey)),
+  }
+}
+
+/**
+ * 違反證券法令受處罰 (t187ap22_L / mopsfin_t187ap22_O): fines and other sanctions for
+ * breaking securities laws and rules, often imposed on the responsible officer,
+ * dated by the decision letter (發函日期).
+ */
+export function parsePenalties(rows: Row[], market: Market): MarketEvent[] {
+  return rows.flatMap((row): MarketEvent[] => {
+    const { code, name, date } = governanceRow(row, '發函日期')
+    if (!code || !date) return []
+    return [{
+      kind: 'penalty', date, end_date: null, code, name, market,
+      details: {
+        reason: unwrap(cell(row, '違規事由')) || null,
+        rules: unwrap(cell(row, '違反法規')) || null,
+        sanction: unwrap(cell(row, '裁處情形')) || null,
+      },
+    }]
+  })
+}
+
+/**
+ * 違反資訊申報、重大訊息及說明記者會規定 (t187ap23_L / mopsfin_t187ap23_O): penalties the
+ * exchange imposed for late or faulty filings and material information (TPEx
+ * also lists internal-control lapses), dated by the decision letter. Both publish
+ * the fine in 萬 (TWD 10,000): TWSE says so in its key, and TPEx's amounts match
+ * the 萬元 figures in its text (checked 2026-12-13).
+ */
+export function parseDisclosureViolations(rows: Row[], market: Market): MarketEvent[] {
+  return rows.flatMap((row): MarketEvent[] => {
+    const { code, name, date } = governanceRow(row, '發函日期')
+    if (!code || !date) return []
+    const fineKey = Object.keys(row).find((key) => key.startsWith('裁罰金額'))
+    const fine = fineKey ? strictNumber(cell(row, fineKey)) : null
+    return [{
+      kind: 'disclosure_violation', date, end_date: null, code, name, market,
+      details: {
+        reason: unwrap(cell(row, '違規事由')) || null,
+        filing_rules: articles(cell(row, '違反資訊申報作業辦法條款')),
+        material_information_rules: articles(cell(row, '違反重大訊息之查證暨公開處理程序條款')),
+        fine: fine === null ? null : Math.round(fine * 10_000),
+      },
+    }]
+  })
+}
+
+/** 經營權異動 (t187ap24_L / mopsfin_t187ap24_O): changes of control the exchange has identified, dated when control changed. */
+export function parseControlChanges(rows: Row[], market: Market): MarketEvent[] {
+  return rows.flatMap((row): MarketEvent[] => {
+    const { code, name, date } = governanceRow(row, '經營權異動日期')
+    if (!code || !date) return []
+    return [{
+      kind: 'control_change', date, end_date: null, code, name, market,
+      details: { description: unwrap(cell(row, '經營權異動說明')) || null },
+    }]
+  })
+}
+
 type Source = {
   kind: EventKind
   market: Market | null
   url: string
-  /** What the exchange keeps in this dataset (observed 2026-11-15; later kinds 2026-12-10). */
+  /** What the exchange keeps in this dataset (observed 2026-11-15; later kinds 2026-12-10 and 2026-12-13). */
   scope: string
   /** Rows from the response; default: an OpenAPI array of objects. */
   extract?: (data: unknown) => Row[]
   parse: (rows: Row[]) => MarketEvent[]
 }
+
+// On 2026-12-13 both exchanges' penalty lists started in January 2026, and their control changes went back to 2024-11 (TWSE) and 2025-03 (TPEx).
+const PENALTY_SCOPE = 'Decisions of the current calendar year, dated by the decision letter.'
+const CONTROL_CHANGE_SCOPE = 'Changes of control the exchange still lists (about the last two years), dated when control changed.'
 
 const SOURCES: Source[] = [
   { kind: 'holiday', market: null, url: 'https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule', scope: 'The calendar year TWSE currently publishes; the rest of the current year may be missing.', parse: parseHolidays },
@@ -510,6 +606,12 @@ const SOURCES: Source[] = [
   { kind: 'insider_transfer', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap12_O', scope: 'Transfers declared on the latest filing day only.', parse: (rows) => parseInsiderTransfers(rows, 'otc') },
   { kind: 'insider_transfer', market: 'tse', url: 'https://openapi.twse.com.tw/v1/opendata/t187ap13_L', scope: 'Declared transfers reported as not carried out, latest filing day only.', parse: (rows) => parseUntransferred(rows, 'tse') },
   { kind: 'insider_transfer', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap13_O', scope: 'Declared transfers reported as not carried out, latest filing day only.', parse: (rows) => parseUntransferred(rows, 'otc') },
+  { kind: 'penalty', market: 'tse', url: 'https://openapi.twse.com.tw/v1/opendata/t187ap22_L', scope: PENALTY_SCOPE, parse: (rows) => parsePenalties(rows, 'tse') },
+  { kind: 'penalty', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap22_O', scope: PENALTY_SCOPE, parse: (rows) => parsePenalties(rows, 'otc') },
+  { kind: 'disclosure_violation', market: 'tse', url: 'https://openapi.twse.com.tw/v1/opendata/t187ap23_L', scope: PENALTY_SCOPE, parse: (rows) => parseDisclosureViolations(rows, 'tse') },
+  { kind: 'disclosure_violation', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap23_O', scope: PENALTY_SCOPE, parse: (rows) => parseDisclosureViolations(rows, 'otc') },
+  { kind: 'control_change', market: 'tse', url: 'https://openapi.twse.com.tw/v1/opendata/t187ap24_L', scope: CONTROL_CHANGE_SCOPE, parse: (rows) => parseControlChanges(rows, 'tse') },
+  { kind: 'control_change', market: 'otc', url: 'https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap24_O', scope: CONTROL_CHANGE_SCOPE, parse: (rows) => parseControlChanges(rows, 'otc') },
 ]
 
 const TTL_MS = 30 * 60_000

@@ -1,4 +1,5 @@
 import { resetDailyQuotesCache } from '../src/core/daily-quotes.js'
+import { rsi } from '../src/core/indicators.js'
 import { type TechnicalBar, technicals } from '../src/core/technicals.js'
 import { screenStocksTool } from '../src/tools/screen-stocks.js'
 import { shareTable, splitTable, stubFetch } from './fixtures.js'
@@ -32,12 +33,23 @@ describe('technicals', () => {
     expect(technicals([...bars([10, 10, 10, 10, 10]), { close: 10, high: 10, low: 10, volume: null }])).not.toHaveProperty('volume_ratio')
   })
 
-  it('averages the last 14 changes for RSI, 50 when nothing moved', () => {
+  it('seeds Wilder\'s RSI with the first 14 changes, 50 when nothing moved', () => {
     // Up 2, down 1, alternating: average gain 1, average loss 0.5.
     const closes = [100]
     for (let index = 1; index < 15; index += 1) closes.push(closes[index - 1] - (index % 2 ? 2 : -1))
     expect(technicals(bars(closes)).rsi14).toBe(round(100 - 100 / (1 + 1 / 0.5)))
     expect(technicals(bars(Array(15).fill(50))).rsi14).toBe(50)
+    expect(technicals(bars(Array(14).fill(50)))).not.toHaveProperty('rsi14')
+  })
+
+  it('agrees with get_history\'s RSI, which remembers more than the last 14 days', () => {
+    // A long fall, then 14 days alternating up 2 and down 1: Cutler\'s RSI of the last 14 days alone would be 66.67.
+    const oldestFirst = Array.from({ length: 80 }, (_, index) => 300 - index)
+    for (let index = 0; index < 14; index += 1) oldestFirst.push(oldestFirst.at(-1)! + (index % 2 ? -1 : 2))
+    const history = rsi(oldestFirst).at(-1)!
+    const screened = technicals(bars([...oldestFirst].reverse())).rsi14!
+    expect(screened).toBeLessThan(60)
+    expect(Math.abs(screened - history)).toBeLessThan(1)
   })
 })
 

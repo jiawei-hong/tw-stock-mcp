@@ -1,9 +1,12 @@
 import {
   parseAlteredTrading,
+  parseControlChanges,
   parseDayTradeSuspensions,
+  parseDisclosureViolations,
   parseDispositionWatch,
   parseListings,
   parseMarginSuspensions,
+  parsePenalties,
   parseShareholderMeetings,
   tableRows,
 } from '../../src/core/events.js'
@@ -111,5 +114,27 @@ describe('listing', () => {
     ])).toEqual([])
     expect(coded(rows, 'SecuritiesCompanyCode').filter((row) => !marketDate(row.Date)).slice(0, 3), 'rows without an application date').toEqual([])
     expect(parseListings(rows, 'otc', today).length).toBe(coded(rows, 'SecuritiesCompanyCode').length)
+  })
+})
+
+describe('governance records', () => {
+  const TWSE_KEYS = { code: '股票代號', name: '公司名稱' }
+  const TPEX_KEYS = { code: 'SecuritiesCompanyCode', name: 'CompanyName' }
+  test.each([
+    [`${TWSE}/opendata/t187ap22_L`, 'tse', TWSE_KEYS, ['發函日期', '違規事由', '違反法規', '裁處情形'], parsePenalties],
+    [`${TPEX}/mopsfin_t187ap22_O`, 'otc', TPEX_KEYS, ['發函日期', '違規事由', '違反法規', '裁處情形'], parsePenalties],
+    [`${TWSE}/opendata/t187ap23_L`, 'tse', TWSE_KEYS, ['發函日期', '違規事由', '違反資訊申報作業辦法條款', '違反重大訊息之查證暨公開處理程序條款', '裁罰金額(萬)'], parseDisclosureViolations],
+    [`${TPEX}/mopsfin_t187ap23_O`, 'otc', TPEX_KEYS, ['發函日期', '違規事由', '違反資訊申報作業辦法條款', '違反重大訊息之查證暨公開處理程序條款', '裁罰金額'], parseDisclosureViolations],
+    [`${TWSE}/opendata/t187ap24_L`, 'tse', { code: '公司代號', name: '公司名稱' }, ['經營權異動日期', '經營權異動說明'], parseControlChanges],
+    [`${TPEX}/mopsfin_t187ap24_O`, 'otc', TPEX_KEYS, ['經營權異動日期', '經營權異動說明'], parseControlChanges],
+  ] as const)('%s', async (url, market, company, keys, parse) => {
+    const rows = await array(url)
+    expect(missingKeys(rows, [company.code, company.name, ...keys])).toEqual([])
+    expect(coded(rows, company.code).filter((row) => !marketDate(row[keys[0]])).slice(0, 3), 'rows without a date').toEqual([])
+    const events = parse(rows, market)
+    expect(events.length).toBe(coded(rows, company.code).length)
+    // Fines are published in 萬 and stay small; a jump would mean the unit changed.
+    const fines = events.flatMap((event) => (typeof event.details.fine === 'number' ? [event.details.fine] : []))
+    expect(fines.filter((fine) => fine < 10_000 || fine > 10_000_000)).toEqual([])
   })
 })

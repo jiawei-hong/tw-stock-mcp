@@ -1,4 +1,5 @@
 import { type IndexClose, loadTwseDaily } from '../core/daily-quotes.js'
+import { loadUsdTwd, usdTwdOn } from '../core/fx.js'
 import { loadSummary } from '../core/institutional.js'
 import { findTradingDay, noTradingDataMessage } from '../core/trading-day.js'
 import { type Tool, ToolError } from '../mcp/server.js'
@@ -6,6 +7,8 @@ import { type Tool, ToolError } from '../mcp/server.js'
 type Input = { date?: string; sectors?: 'all' | 'top_bottom' }
 
 const KEY_INDICES = ['發行量加權股價指數', '臺灣50指數', '臺灣中型100指數', '未含金融電子指數', '臺灣高股息指數']
+/** Total return versions (cash dividends reinvested) of TAIEX and Taiwan 50, the benchmarks for dividend-adjusted returns. */
+const KEY_RETURN_INDICES = ['發行量加權股價報酬指數', '臺灣50報酬指數']
 const TURNOVER_ROWS: Record<string, string> = {
   '總計(1~15)': 'total',
   '1.一般股票': 'stocks',
@@ -27,7 +30,8 @@ export const getMarketOverviewTool: Tool<Input> = {
   name: 'get_market_overview',
   title: 'Get end-of-day TWSE market overview',
   description: [
-    'One-call end-of-day brief of the Taiwan Stock Exchange (TWSE) for a trading day: TAIEX (加權指數) and key indices, sector indices (類指數) ranked by change, market breadth (advancers/decliners, limit up/down), turnover, and institutional investors\' net buy/sell in TWD.',
+    'One-call end-of-day brief of the Taiwan Stock Exchange (TWSE) for a trading day: TAIEX (加權指數) and key indices, sector indices (類指數) ranked by change, market breadth (advancers/decliners, limit up/down), turnover, institutional investors\' net buy/sell in TWD, and the USD/TWD rate.',
+    'key_indices ends with the total return indices of TAIEX and Taiwan 50 (報酬指數, cash dividends reinvested); compare dividend-adjusted stock returns with these, not with the price indices, which drop on ex-dividend days.',
     'Use get_market_index for intraday index values (including the TPEx index) and get_market_movers for the stocks behind the moves.',
     'Without `date`, uses the most recent trading day with published data.',
   ].join(' '),
@@ -52,9 +56,19 @@ export const getMarketOverviewTool: Tool<Input> = {
       breadth: { type: ['object', 'null'], description: 'Common stocks only' },
       turnover: { type: 'object', description: 'TWD by category: total = stocks + etf + warrants + other (TDRs, innovation board, ETNs, ...)' },
       institutional: { type: ['object', 'null'], description: 'TWSE net buy/sell in TWD; null if not published yet' },
+      usd_twd: {
+        type: ['object', 'null'],
+        description: 'TAIFEX daily reference rate in TWD per USD (a fall means a stronger TWD), with its change from the previous published day. TAIFEX keeps only about the last 30 days; null (see notes) for older days or before it publishes.',
+        properties: {
+          date: { type: 'string' },
+          rate: { type: 'number' },
+          change: { type: ['number', 'null'] },
+          change_percent: { type: ['number', 'null'] },
+        },
+      },
       notes: { type: 'array', items: { type: 'string' } },
     },
-    required: ['date', 'key_indices', 'sectors', 'breadth', 'turnover', 'institutional', 'notes'],
+    required: ['date', 'key_indices', 'sectors', 'breadth', 'turnover', 'institutional', 'usd_twd', 'notes'],
   },
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
@@ -70,8 +84,8 @@ export const getMarketOverviewTool: Tool<Input> = {
     const notes: string[] = []
     if (found.fellBack) notes.push(`Latest available trading day: ${date}.`)
 
-    const byName = new Map(data.indices.map((index) => [index.name, index]))
-    const keyIndices = KEY_INDICES.map((name) => byName.get(name)).filter((index): index is IndexClose => !!index)
+    const byName = new Map([...data.indices, ...data.returnIndices].map((index) => [index.name, index]))
+    const keyIndices = [...KEY_INDICES, ...KEY_RETURN_INDICES].map((name) => byName.get(name)).filter((index): index is IndexClose => !!index)
     const ranked = data.indices
       .filter((index) => index.name.endsWith('類指數') && index.change_percent !== null)
       .sort((left, right) => (right.change_percent ?? 0) - (left.change_percent ?? 0))
@@ -95,6 +109,24 @@ export const getMarketOverviewTool: Tool<Input> = {
       }
     }
 
+    const fx = loadUsdTwd(signal).then(
+      (rates) => {
+        const day = usdTwdOn(rates, date)
+        if (!day) {
+          const latest = rates.at(-1)?.date
+          notes.push(
+            latest && date > latest
+              ? `USD/TWD for ${date} is not published by TAIFEX yet (latest ${latest}).`
+              : `USD/TWD: TAIFEX keeps only about the last 30 days${rates.length ? ` (${rates[0].date} to ${rates.at(-1)!.date})` : ''}, and has no rate for ${date}.`
+          )
+        }
+        return day
+      },
+      (error: unknown) => {
+        notes.push(`USD/TWD unavailable: ${error instanceof Error ? error.message : String(error)}`)
+        return null
+      }
+    )
     const institutional = await loadSummary(date, signal).catch((error: unknown) => {
       notes.push(`Institutional summary unavailable: ${error instanceof Error ? error.message : String(error)}`)
       return null
@@ -116,6 +148,7 @@ export const getMarketOverviewTool: Tool<Input> = {
         dealer_net: institutional.dealer_proprietary.net + institutional.dealer_hedge.net,
         total_net: institutional.total.net,
       },
+      usd_twd: await fx,
       notes,
     }
   },

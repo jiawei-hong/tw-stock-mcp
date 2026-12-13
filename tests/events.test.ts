@@ -3,7 +3,9 @@ import { resetDailyQuotesCache } from '../src/core/daily-quotes.js'
 import {
   parseAlteredTrading,
   parseAttention,
+  parseControlChanges,
   parseDayTradeSuspensions,
+  parseDisclosureViolations,
   parseDispositions,
   parseDispositionWatch,
   parseDividends,
@@ -12,6 +14,7 @@ import {
   parseInsiderTransfers,
   parseListings,
   parseMarginSuspensions,
+  parsePenalties,
   parseShareholderMeetings,
   parseUntransferred,
   resetEventsCache,
@@ -364,6 +367,115 @@ describe('get_market_events with the newer kinds', () => {
   })
 })
 
+// Real rows (2026-12-12), text shortened; the line breaks are as published.
+const twsePenalty = {
+  出表日期: '1151212', 發函日期: '1150428', 股票代號: '1435', 公司名稱: '中福',
+  違規事由: '中福國際股份有限公司未依規定期限重行公告申報114年度財務報告。', 違反法規: '證券交易法第178條第1項第4款及第179條規定', 裁處情形: '處陳○新臺幣24萬元罰鍰',
+}
+const tpexPenalty = {
+  Date: '1151212', 發函日期: '1151008', SecuritiesCompanyCode: '4416', CompanyName: '三圓',
+  違規事由: '三圓公司未事先取得估價報告。\n次查上揭協議書係由台端代表簽約', 違反法規: '公開發行公司取得或處分資產處理準則第9條第1項', 裁處情形: '處罰鍰新臺幣48萬元',
+}
+const twseDisclosure = {
+  出表日期: '1151212', 發函日期: '1151130', 股票代號: '6957', 公司名稱: '裕慶-KY',
+  違規事由: '經查符合臺灣證券交易所「對有價\r\n證券上市公司重大訊息之查證暨公開處理程序」第4條第1項第26款情事', 違反資訊申報作業辦法條款: '',
+  違反重大訊息之查證暨公開處理程序條款: '4條1項6款\n4條1項51款\n', '裁罰金額(萬)': '3.0',
+}
+const tpexDisclosure = {
+  Date: '1151212', 發函日期: '1150119', SecuritiesCompanyCode: '8084', CompanyName: '巨虹', 違規事由: '處違約金新台幣10萬元。',
+  違反資訊申報作業辦法條款: '6條1項0款\n', 違反重大訊息之查證暨公開處理程序條款: '4條1項2款\n', 裁罰金額: '10.0',
+}
+const twseControlChange = {
+  出表日期: '1151212', 公司代號: '8105', 公司名稱: '凌巨', 經營權異動日期: '1150626',
+  經營權異動說明: '1.母公司法人董事於114年1月16日董事會同意轉讓全部股權予聚奕投資有限公司\r\n，故產生董監事持股異動。\r\n2.股權轉讓分二階段進行。',
+}
+const tpexControlChange = { Date: '1151212', SecuritiesCompanyCode: '3259', CompanyName: '鑫創', 經營權異動日期: '1150724', 經營權異動說明: '股東臨時會全面改選董事。' }
+
+describe('governance records', () => {
+  const context = { signal: new AbortController().signal }
+
+  beforeEach(() => {
+    resetEventsCache()
+    resetSecurityCache()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-13T04:00:00Z'))
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  it('reads penalties from both exchanges, dated by the decision letter', () => {
+    expect(parsePenalties([twsePenalty], 'tse')).toEqual([{
+      kind: 'penalty', date: '2026-04-28', end_date: null, code: '1435', name: '中福', market: 'tse',
+      details: { reason: twsePenalty.違規事由, rules: twsePenalty.違反法規, sanction: '處陳○新臺幣24萬元罰鍰' },
+    }])
+    expect(parsePenalties([tpexPenalty], 'otc')[0]).toMatchObject({
+      date: '2026-10-08', code: '4416', name: '三圓', market: 'otc',
+      details: { reason: '三圓公司未事先取得估價報告。次查上揭協議書係由台端代表簽約' },
+    })
+  })
+
+  it('reads disclosure violations with the articles broken and the fine in TWD', () => {
+    expect(parseDisclosureViolations([twseDisclosure], 'tse')[0]).toEqual({
+      kind: 'disclosure_violation', date: '2026-11-30', end_date: null, code: '6957', name: '裕慶-KY', market: 'tse',
+      details: {
+        // TWSE wraps lines mid-word; the text is joined back together.
+        reason: '經查符合臺灣證券交易所「對有價證券上市公司重大訊息之查證暨公開處理程序」第4條第1項第26款情事',
+        filing_rules: null,
+        material_information_rules: '4條1項6款, 4條1項51款',
+        fine: 30_000,
+      },
+    })
+    expect(parseDisclosureViolations([tpexDisclosure], 'otc')[0].details).toMatchObject({ filing_rules: '6條1項0款', material_information_rules: '4條1項2款', fine: 100_000 })
+  })
+
+  it('reads control changes, keeping the breaks between numbered points', () => {
+    expect(parseControlChanges([twseControlChange], 'tse')[0]).toEqual({
+      kind: 'control_change', date: '2026-06-26', end_date: null, code: '8105', name: '凌巨', market: 'tse',
+      details: { description: '1.母公司法人董事於114年1月16日董事會同意轉讓全部股權予聚奕投資有限公司，故產生董監事持股異動。\n2.股權轉讓分二階段進行。' },
+    })
+    expect(parseControlChanges([tpexControlChange], 'otc')[0]).toMatchObject({ date: '2026-07-24', code: '3259', market: 'otc' })
+  })
+
+  const routes = () => ({
+    'openapi.tdcc.com.tw': () => tdccRecords,
+    'www.twse.com.tw': () => ({ stat: '很抱歉，沒有符合條件的資料!' }),
+    'openapi.twse.com.tw': (url: URL) =>
+      ({
+        '/v1/opendata/t187ap22_L': [twsePenalty, { ...twsePenalty, 股票代號: '2330', 公司名稱: '台積電', 發函日期: '1141201' }],
+        '/v1/opendata/t187ap23_L': [twseDisclosure],
+        '/v1/opendata/t187ap24_L': [twseControlChange],
+      })[url.pathname] ?? [],
+    'www.tpex.org.tw': (url: URL) => (url.pathname.endsWith('mopsfin_t187ap24_O') ? [tpexControlChange] : []),
+  })
+
+  it('looks back a year for governance kinds without a start, but not by default without symbols', async () => {
+    stubFetch(routes())
+    const market = await getMarketEventsTool.run({}, context)
+    expect(market.governance_start).toBeNull()
+    expect((market.coverage as { kind: string }[]).some((entry) => entry.kind === 'penalty')).toBe(false)
+
+    const asked = await getMarketEventsTool.run({ kinds: ['penalty', 'disclosure_violation', 'control_change'] }, context)
+    expect(asked).toMatchObject({ start: '2026-11-29', governance_start: '2025-12-13' })
+    // The 2025-12-01 penalty is more than a year old.
+    expect((asked.events as { kind: string; code: string }[]).map((event) => [event.kind, event.code])).toEqual([
+      ['penalty', '1435'], ['control_change', '8105'], ['control_change', '3259'], ['disclosure_violation', '6957'],
+    ])
+
+    const windowed = await getMarketEventsTool.run({ kinds: ['penalty'], start: '2025-11-01', end: '2025-12-31' }, context)
+    expect(windowed.governance_start).toBe('2025-11-01')
+    expect((windowed.events as { code: string }[]).map((event) => event.code)).toEqual(['2330'])
+  })
+
+  it('includes a symbol\'s governance records from the past year by default', async () => {
+    stubFetch(routes())
+    const result = await getMarketEventsTool.run({ symbols: ['8105'] }, context)
+    expect(result.governance_start).toBe('2025-12-13')
+    expect(result.events).toEqual([expect.objectContaining({ kind: 'control_change', code: '8105', date: '2026-06-26' })])
+  })
+})
+
 describe('get_stock_overview', () => {
   const context = { signal: new AbortController().signal }
 
@@ -385,6 +497,10 @@ describe('get_stock_overview', () => {
       'www.twse.com.tw': () => new Response('busy', { status: 403 }),
       'openapi.twse.com.tw': (url) => {
         if (url.pathname.endsWith('TWT48U_ALL')) return [twseDividend]
+        // Governance records count for a year; the 2025 one is too old.
+        if (url.pathname.endsWith('t187ap24_L')) {
+          return [{ ...twseControlChange, 公司代號: '2330', 公司名稱: '台積電', 經營權異動日期: '1150301' }, { ...twseControlChange, 公司代號: '2330', 經營權異動日期: '1141101' }]
+        }
         if (url.pathname.endsWith('t187ap04_L')) {
           return [
             { 出表日期: '1151115', 發言日期: '1151114', 發言時間: '93000', 公司代號: '2330', 公司名稱: '台積電', '主旨 ': '公告董事會決議', 說明: '...' },
@@ -403,7 +519,7 @@ describe('get_stock_overview', () => {
       price_summary_1m: null,
       institutional: null,
       fundamentals: null,
-      events: [{ kind: 'dividend', date: '2026-12-04' }],
+      events: [{ kind: 'control_change', date: '2026-03-01' }, { kind: 'dividend', date: '2026-12-04' }],
       announcements: [
         { date: '2026-11-14', time: '17:30:00', subject: '澄清媒體報導' },
         { date: '2026-11-14', time: '09:30:00', subject: '公告董事會決議' },

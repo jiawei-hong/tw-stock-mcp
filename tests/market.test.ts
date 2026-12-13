@@ -1,4 +1,5 @@
 import { parseTpexDaily, parseTwseDaily, resetDailyQuotesCache, signedChange } from '../src/core/daily-quotes.js'
+import { parseUsdTwd, resetFxCache, usdTwdOn } from '../src/core/fx.js'
 import { resetInstitutionalCache } from '../src/core/institutional.js'
 import { getMarketIndexTool, sample } from '../src/tools/get-market-index.js'
 import { getMarketMoversTool } from '../src/tools/get-market-movers.js'
@@ -27,6 +28,14 @@ function twseResponse() {
           indexRow('半導體類指數', '1,000.00', RED_PLUS, '10.00', '1.01'),
           indexRow('鋼鐵類指數', '200.00', GREEN_MINUS, '3.77', '-1.85'),
           indexRow('航運類指數', '150.00', ' ', '0.00', '0.00'),
+        ],
+      },
+      {
+        title: '報酬指數(臺灣證券交易所)',
+        data: [
+          indexRow('寶島股價報酬指數', '70,000.00', RED_PLUS, '900.00', '1.30'),
+          indexRow('發行量加權股價報酬指數', '103,873.24', RED_PLUS, '1,387.15', '1.35'),
+          indexRow('臺灣50報酬指數', '96,000.00', RED_PLUS, '1,160.00', '1.22'),
         ],
       },
       {
@@ -73,6 +82,20 @@ const tpexResponse = () => ({
 
 const NO_DATA = { stat: '很抱歉，沒有符合條件的資料!' }
 
+// Real TAIFEX DailyForeignExchangeRates row (2026-12-11), trimmed.
+const usdRow = (date: string, rate: string) => ({ Date: date, 'USD/NTD': rate, 'RMB/NTD': '4.953247', 'EUR/USD': '1.082', 'USD/JPY': '161.19' })
+
+describe('USD/TWD', () => {
+  it('reads the rates oldest first and measures each day from the previous one', () => {
+    const rates = parseUsdTwd([usdRow('20261211', '33.096'), usdRow('20261210', '33.000'), { Date: '', 'USD/NTD': '' }])
+    expect(rates).toEqual([{ date: '2026-12-10', rate: 33 }, { date: '2026-12-11', rate: 33.096 }])
+    expect(usdTwdOn(rates, '2026-12-11')).toEqual({ date: '2026-12-11', rate: 33.096, change: 0.096, change_percent: 0.29 })
+    expect(usdTwdOn(rates, '2026-12-10')).toEqual({ date: '2026-12-10', rate: 33, change: null, change_percent: null })
+    expect(usdTwdOn(rates, '2026-12-09')).toBeNull()
+    expect(() => parseUsdTwd({ message: 'busy' })).toThrow('not an array')
+  })
+})
+
 describe('signedChange', () => {
   it('reads the HTML sign TWSE uses', () => {
     expect(signedChange(RED_PLUS, '10.00')).toBe(10)
@@ -98,6 +121,8 @@ describe('parseTwseDaily', () => {
 
   it('parses indices, turnover and breadth for common stocks', () => {
     expect(parsed.indices[0]).toEqual({ name: '發行量加權股價指數', close: 43675.12, change: 583.25, change_percent: 1.35 })
+    expect(parsed.indices.some((index) => index.name.includes('報酬'))).toBe(false)
+    expect(parsed.returnIndices[1]).toEqual({ name: '發行量加權股價報酬指數', close: 103873.24, change: 1387.15, change_percent: 1.35 })
     expect(parsed.indices.find((index) => index.name === '鋼鐵類指數')).toMatchObject({ change: -3.77, change_percent: -1.85 })
     expect(parsed.breadth).toEqual({
       advancing: 811, advancing_limit_up: 28, declining: 199, declining_limit_down: 3,
@@ -118,6 +143,7 @@ describe('market tools', () => {
   beforeEach(() => {
     resetDailyQuotesCache()
     resetInstitutionalCache()
+    resetFxCache()
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-11-15T04:00:00Z')) // Sunday in Taipei
   })
@@ -134,6 +160,7 @@ describe('market tools', () => {
         return url.pathname.endsWith('BFI82U') ? NO_DATA : twseResponse()
       },
       'www.tpex.org.tw': tpexResponse,
+      'openapi.taifex.com.tw': () => [usdRow('20261113', '32.435'), usdRow('20261112', '32.500')],
     })
 
   it('ranks gainers across both markets, excluding warrants and preferred shares by default', async () => {
@@ -156,7 +183,7 @@ describe('market tools', () => {
     const result = await getMarketOverviewTool.run({}, context)
     expect(result).toMatchObject({
       date: '2026-11-13',
-      key_indices: [{ name: '發行量加權股價指數' }, { name: '臺灣50指數' }],
+      key_indices: [{ name: '發行量加權股價指數' }, { name: '臺灣50指數' }, { name: '發行量加權股價報酬指數', close: 103873.24 }, { name: '臺灣50報酬指數' }],
       breadth: { advancing: 811 },
       turnover: {
         total: { turnover: 951_580_008_082 },
@@ -165,6 +192,7 @@ describe('market tools', () => {
         other: { turnover: 951_580_008_082 - 856_049_429_190 - 90_605_828_329 - 2_632_940_500 },
       },
       institutional: null,
+      usd_twd: { date: '2026-11-13', rate: 32.435, change: -0.065, change_percent: -0.2 },
     })
     expect((result.sectors as { name: string }[]).map((sector) => sector.name)).toEqual(['半導體類指數', '航運類指數', '鋼鐵類指數'])
     expect(result.notes).toContain('Institutional summary not published yet for this date (usually around 15:00-16:30 Taipei).')
@@ -187,9 +215,12 @@ describe('market tools', () => {
         return url.searchParams.get('date') === '20261113' ? twseResponse() : NO_DATA
       },
       'www.tpex.org.tw': tpexResponse,
+      'openapi.taifex.com.tw': () => [usdRow('20261112', '32.500')],
     })
     const result = await getMarketOverviewTool.run({ date: '2026-11-13' }, context)
     expect(result.institutional).toMatchObject({ total_net: -114_394_054_197 })
+    expect(result.usd_twd).toBeNull()
+    expect(result.notes).toContain('USD/TWD for 2026-11-13 is not published by TAIFEX yet (latest 2026-11-12).')
   })
 
   it('reads index values and samples the intraday series', async () => {

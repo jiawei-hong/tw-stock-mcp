@@ -1,7 +1,10 @@
 import { loadEvents } from '../core/events.js'
 import type { Market } from '../core/market.js'
-import { DEFAULT_SECURITY_TYPES, getSecurities } from '../core/securities.js'
-import type { Resource } from '../mcp/server.js'
+import { resolveSecurity } from '../core/resolve.js'
+import { completeSecurity, DEFAULT_SECURITY_TYPES, getSecurities } from '../core/securities.js'
+import { type Resource, ResourceNotFoundError, type ResourceTemplate } from '../mcp/server.js'
+import { getStockOverviewTool } from '../tools/get-stock-overview.js'
+import { describeUnresolved } from '../tools/shared.js'
 
 /**
  * Read-only reference data that clients can attach as context. Each read goes
@@ -74,3 +77,24 @@ export const resources: readonly Resource[] = [
   securityDirectory('tse'),
   securityDirectory('otc'),
 ]
+
+/** One stock as context: what get_stock_overview returns for it. */
+const stockOverview: ResourceTemplate = {
+  uriTemplate: 'tw-stock://stock/{code}',
+  name: 'stock_overview',
+  title: 'Stock overview',
+  description:
+    'One Taiwan stock or ETF by code (tw-stock://stock/2330; an exact name such as 台積電 also works): the same JSON as get_stock_overview, with the quote, 1-month price summary, fundamentals, flows, margin, foreign ownership, events and announcements.',
+  mimeType: 'application/json',
+  // The quote is live; the rest is end of day.
+  ttlMs: 60_000,
+  complete: { code: completeSecurity },
+  async read({ code }, signal) {
+    const resolution = await resolveSecurity(code)
+    if (!resolution.ok) throw new ResourceNotFoundError(describeUnresolved(code, resolution))
+    const input = resolution.market ? { symbol: resolution.code, market: resolution.market } : { symbol: resolution.code }
+    return JSON.stringify(await getStockOverviewTool.run(input, { signal }))
+  },
+}
+
+export const resourceTemplates: readonly ResourceTemplate[] = [stockOverview]

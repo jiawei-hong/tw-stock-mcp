@@ -15,7 +15,8 @@ export type { JsonRpcNotification, Notify } from './progress.js'
  *   the handshake.
  *
  * Both get tools, request cancellation, progress notifications and, when
- * configured, prompts (list, get) and read-only resources (list, read).
+ * configured, prompts (list, get), read-only resources and resource templates
+ * (list, read) and argument completion.
  * A request carrying the `_meta` version is stateless; anything else follows
  * the handshake.
  */
@@ -115,10 +116,22 @@ export class ToolError extends Error {
   }
 }
 
+/**
+ * Suggests values for an argument from what the user has typed so far, best
+ * first. `context` holds the arguments already filled in. Clients get the
+ * first MAX_COMPLETIONS.
+ */
+export type Completer = (value: string, context: Record<string, string>) => Promise<string[]>
+
+/** The most values one completion/complete answer carries (the spec's limit). */
+export const MAX_COMPLETIONS = 100
+
 export type PromptArgument = {
   name: string
   description: string
   required?: boolean
+  /** Offers completion/complete suggestions for this argument. */
+  complete?: Completer
 }
 
 export type Prompt = {
@@ -144,6 +157,62 @@ export type Resource = {
   read(signal: AbortSignal): Promise<string>
 }
 
+export type ResourceTemplate = {
+  /** RFC 6570 level 1: each {variable} stands for one path segment, e.g. tw-stock://stock/{code}. */
+  uriTemplate: string
+  name: string
+  title: string
+  description: string
+  mimeType: string
+  /** How long stateless clients may reuse a read; default one hour, like the lists. */
+  ttlMs?: number
+  /** completion/complete suggestions, per variable. */
+  complete?: Readonly<Record<string, Completer>>
+  /**
+   * Returns the contents for the variables of a matching URI, percent-decoded.
+   * Throw ResourceNotFoundError when they name nothing.
+   */
+  read(variables: Record<string, string>, signal: AbortSignal): Promise<string>
+}
+
+/** A templated URI that names nothing, such as an unknown stock; reported as resource not found. */
+export class ResourceNotFoundError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ResourceNotFoundError'
+  }
+}
+
+type TemplateMatcher = { variables: readonly string[]; match(uri: string): Record<string, string> | null }
+
+/** Matches URIs against a level-1 URI template; a variable is one non-empty path segment. */
+export function templateMatcher(uriTemplate: string): TemplateMatcher {
+  const variables: string[] = []
+  const pattern = uriTemplate
+    .split(/(\{[A-Za-z0-9_]+\})/)
+    .map((part) => {
+      const variable = /^\{([A-Za-z0-9_]+)\}$/.exec(part)
+      if (!variable) return part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      variables.push(variable[1])
+      return '([^/?#]+)'
+    })
+    .join('')
+  const expression = new RegExp(`^${pattern}$`)
+  return {
+    variables,
+    match(uri) {
+      const found = expression.exec(uri)
+      if (!found) return null
+      try {
+        return Object.fromEntries(variables.map((name, index) => [name, decodeURIComponent(found[index + 1])]))
+      } catch {
+        // Malformed percent-encoding names nothing.
+        return null
+      }
+    },
+  }
+}
+
 /** A prompt argument the client has to fix; reported as invalid params. */
 export class PromptError extends Error {
   constructor(message: string) {
@@ -162,8 +231,9 @@ export type ServerOptions = {
   tools: readonly Tool<any>[]
   /** The prompts capability is advertised only when this is non-empty. */
   prompts?: readonly Prompt[]
-  /** The resources capability (without subscribe or listChanged) is advertised only when this is non-empty. */
+  /** The resources capability (without subscribe or listChanged) is advertised only when this or resourceTemplates is non-empty. */
   resources?: readonly Resource[]
+  resourceTemplates?: readonly ResourceTemplate[]
   /** False leaves `outputSchema` out of tools/list, which makes it much smaller. */
   outputSchemas?: boolean
   log?: (message: string) => void
@@ -228,6 +298,7 @@ export class McpServer {
   private readonly tools: Map<string, Tool<Record<string, unknown>>>
   private readonly prompts: Map<string, Prompt>
   private readonly resources: Map<string, Resource>
+  private readonly templates: (TemplateMatcher & { template: ResourceTemplate })[]
   private readonly inFlight = new Map<Id, AbortController>()
   /** Requests in flight that the client cancelled. */
   private readonly cancelled = new Set<Id>()
@@ -237,6 +308,19 @@ export class McpServer {
     this.tools = new Map(options.tools.map((tool) => [tool.name, tool]))
     this.prompts = new Map((options.prompts ?? []).map((prompt) => [prompt.name, prompt]))
     this.resources = new Map((options.resources ?? []).map((resource) => [resource.uri, resource]))
+    this.templates = (options.resourceTemplates ?? []).map((template) => ({ template, ...templateMatcher(template.uriTemplate) }))
+  }
+
+  private get hasResources(): boolean {
+    return this.resources.size > 0 || this.templates.length > 0
+  }
+
+  /** The completions capability is advertised only when some argument can be completed. */
+  private get hasCompletions(): boolean {
+    return (
+      [...this.prompts.values()].some((prompt) => prompt.arguments.some((argument) => argument.complete)) ||
+      this.templates.some(({ template }) => Object.keys(template.complete ?? {}).length > 0)
+    )
   }
 
   /**
@@ -370,14 +454,19 @@ export class McpServer {
         if (!this.prompts.size) break
         return this.getPrompt(params)
       case 'resources/list':
-        if (!this.resources.size) break
+        if (!this.hasResources) break
         return { resources: [...this.resources.values()].map(describeResource), ...cache }
       case 'resources/templates/list':
-        if (!this.resources.size) break
-        return { resourceTemplates: [], ...cache }
-      case 'resources/read':
-        if (!this.resources.size) break
-        return { ...(await this.readResource(id, params, stateless)), ...cache }
+        if (!this.hasResources) break
+        return { resourceTemplates: this.templates.map(({ template }) => describeTemplate(template)), ...cache }
+      case 'resources/read': {
+        if (!this.hasResources) break
+        const { contents, ttlMs } = await this.readResource(id, params, stateless)
+        return { contents, ...cache, ...(stateless && ttlMs !== undefined ? { ttlMs } : {}) }
+      }
+      case 'completion/complete':
+        if (!this.hasCompletions) break
+        return this.completeArgument(params)
     }
     throw new RpcError(JSON_RPC_ERRORS.METHOD_NOT_FOUND, `Method not found: ${method}`)
   }
@@ -396,7 +485,8 @@ export class McpServer {
       capabilities: {
         tools: { listChanged: false },
         ...(this.prompts.size ? { prompts: { listChanged: false } } : {}),
-        ...(this.resources.size ? { resources: {} } : {}),
+        ...(this.hasResources ? { resources: {} } : {}),
+        ...(this.hasCompletions ? { completions: {} } : {}),
       },
       ...(this.options.instructions
         ? { instructions: this.options.instructions }
@@ -519,18 +609,71 @@ export class McpServer {
     if (typeof uri !== 'string') {
       throw new RpcError(JSON_RPC_ERRORS.INVALID_PARAMS, 'resources/read needs a uri')
     }
+    const notFound = (message = 'Resource not found') =>
+      new RpcError(stateless ? JSON_RPC_ERRORS.INVALID_PARAMS : JSON_RPC_ERRORS.RESOURCE_NOT_FOUND, message, { uri })
+
     const resource = this.resources.get(uri)
-    if (!resource) {
-      const code = stateless ? JSON_RPC_ERRORS.INVALID_PARAMS : JSON_RPC_ERRORS.RESOURCE_NOT_FOUND
-      throw new RpcError(code, 'Resource not found', { uri })
+    let read: ((signal: AbortSignal) => Promise<string>) | undefined
+    let source: { mimeType: string; ttlMs?: number } | undefined
+    if (resource) {
+      read = (signal) => resource.read(signal)
+      source = resource
+    } else {
+      for (const { template, match } of this.templates) {
+        const variables = match(uri)
+        if (!variables) continue
+        read = (signal) => template.read(variables, signal)
+        source = template
+        break
+      }
     }
+    if (!read || !source) throw notFound()
+
     const controller = new AbortController()
     this.inFlight.set(id, controller)
     try {
-      const text = await resource.read(controller.signal)
-      return { contents: [{ uri, mimeType: resource.mimeType, text }] }
+      const text = await read(controller.signal)
+      return { contents: [{ uri, mimeType: source.mimeType, text }], ttlMs: source.ttlMs }
+    } catch (error) {
+      throw error instanceof ResourceNotFoundError ? notFound(error.message) : error
     } finally {
       this.inFlight.delete(id)
+    }
+  }
+
+  private async completeArgument(params: Record<string, unknown>) {
+    const ref = isRecord(params.ref) ? params.ref : {}
+    const argument = isRecord(params.argument) ? params.argument : {}
+    const invalid = (message: string) => new RpcError(JSON_RPC_ERRORS.INVALID_PARAMS, message)
+    if (typeof argument.name !== 'string' || typeof argument.value !== 'string') {
+      throw invalid('completion/complete needs argument.name and argument.value, both strings')
+    }
+
+    let completer: Completer | undefined
+    if (ref.type === 'ref/prompt') {
+      const prompt = typeof ref.name === 'string' ? this.prompts.get(ref.name) : undefined
+      if (!prompt) throw invalid(`Unknown prompt: ${String(ref.name)}`)
+      const known = prompt.arguments.find((entry) => entry.name === argument.name)
+      if (!known) throw invalid(`${argument.name} is not an argument of ${prompt.name}`)
+      completer = known.complete
+    } else if (ref.type === 'ref/resource') {
+      const entry = this.templates.find(({ template }) => template.uriTemplate === ref.uri)
+      if (!entry) throw invalid(`Unknown resource template: ${String(ref.uri)}`)
+      if (!entry.variables.includes(argument.name)) throw invalid(`${argument.name} is not a variable of ${entry.template.uriTemplate}`)
+      completer = entry.template.complete?.[argument.name]
+    } else {
+      throw invalid('ref.type must be "ref/prompt" or "ref/resource"')
+    }
+
+    const given = isRecord(params.context) && isRecord(params.context.arguments) ? params.context.arguments : {}
+    const context = Object.fromEntries(Object.entries(given).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+    const values = [...new Set(completer ? await completer(argument.value, context) : [])]
+    return {
+      completion: {
+        values: values.slice(0, MAX_COMPLETIONS),
+        total: values.length,
+        hasMore: values.length > MAX_COMPLETIONS,
+      },
     }
   }
 
@@ -590,6 +733,10 @@ export class McpServer {
 
 function describeResource({ uri, name, title, description, mimeType }: Resource) {
   return { uri, name, title, description, mimeType }
+}
+
+function describeTemplate({ uriTemplate, name, title, description, mimeType }: ResourceTemplate) {
+  return { uriTemplate, name, title, description, mimeType }
 }
 
 function describePrompt(prompt: Prompt) {

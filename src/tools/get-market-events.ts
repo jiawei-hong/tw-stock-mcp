@@ -1,4 +1,4 @@
-import { EVENT_KINDS, type EventKind, loadEvents } from '../core/events.js'
+import { EVENT_KINDS, type EventKind, GOVERNANCE_KINDS, GOVERNANCE_LOOKBACK_DAYS, loadEvents } from '../core/events.js'
 import { isIsoDate, type Market, normaliseCode, taipeiToday } from '../core/market.js'
 import { listedElsewhere, resolveSecurity } from '../core/resolve.js'
 import { type Tool, ToolError } from '../mcp/server.js'
@@ -16,9 +16,10 @@ type Input = {
 /**
  * Left out by default without symbols: each can add a hundred or more rows to the
  * window (on 2026-12-10, 199 margin and day-trade suspensions, most of them ETFs
- * around distributions; hundreds of shareholder meetings in May and June).
+ * around distributions; hundreds of shareholder meetings in May and June; on
+ * 2026-12-13, 132 governance records over their one-year lookback).
  */
-const BROAD_KINDS: readonly EventKind[] = ['margin_suspension', 'day_trade_suspension', 'shareholder_meeting', 'listing']
+const BROAD_KINDS: readonly EventKind[] = ['margin_suspension', 'day_trade_suspension', 'shareholder_meeting', 'listing', ...GOVERNANCE_KINDS]
 const DEFAULT_PAST_DAYS = 14
 const DEFAULT_FUTURE_DAYS = 45
 
@@ -33,10 +34,11 @@ export const getMarketEventsTool: Tool<Input> = {
   title: 'Get market and corporate events',
   description: [
     'Upcoming and recent events on TWSE and TPEx: market holidays (休市), ex-dividend / ex-rights dates (除權息) with cash dividend per share, disposition stocks under restricted trading (處置股), attention notices for unusual trading (注意股), trading halts (暫停交易),',
-    'stocks one attention notice away from disposition (disposition_watch, 注意累計次數可能達處置標準), altered-trading and managed stocks (altered_trading: 變更交易 / 全額交割, 分盤交易, 管理股票), margin and short-sale suspensions (margin_suspension, 停資停券), suspensions of sell-first day trading (day_trade_suspension, 暫停先賣後買當沖), shareholder meetings (shareholder_meeting, 股東會), listing applications and new listings (listing, 申請上市櫃 / 新上市櫃), and insiders\' declared share transfers (insider_transfer, 內部人申報轉讓: directors, officers and holders of over 10% must declare a sale or gift before making it; the exchanges keep only the latest filing day).',
-    'Filter by `symbols`, `kinds` and a date window; events whose period overlaps the window are included, and a listing application still under way counts as current. Default window: 14 days ago to 45 days ahead; giving only `start` or `end` keeps the other default.',
-    'Default kinds: all of them when `symbols` is given; otherwise all but margin_suspension, day_trade_suspension, shareholder_meeting and listing, which can each add hundreds of rows (ask for them in `kinds`).',
-    'Each exchange dataset covers only a limited period, reported in `coverage` per kind and market: attention notices and disposition_watch are for the latest trading day only, dispositions are recent announcements, ex-dividend schedules run a few weeks ahead, altered_trading is the current list, shareholder meetings cover the current calendar year, and holidays cover only the calendar year TWSE currently publishes. No event outside a dataset\'s from/to range means no data, not that nothing happened.',
+    'stocks one attention notice away from disposition (disposition_watch, 注意累計次數可能達處置標準), altered-trading and managed stocks (altered_trading: 變更交易 / 全額交割, 分盤交易, 管理股票), margin and short-sale suspensions (margin_suspension, 停資停券), suspensions of sell-first day trading (day_trade_suspension, 暫停先賣後買當沖), shareholder meetings (shareholder_meeting, 股東會), listing applications and new listings (listing, 申請上市櫃 / 新上市櫃), insiders\' declared share transfers (insider_transfer, 內部人申報轉讓: directors, officers and holders of over 10% must declare a sale or gift before making it; the exchanges keep only the latest filing day),',
+    'and governance records: penalties for breaking securities laws and rules (penalty, 違反證券法令受處罰), exchange penalties for late or faulty disclosures (disclosure_violation, 違反資訊申報及重大訊息規定) and changes of control (control_change, 經營權異動).',
+    `Filter by \`symbols\`, \`kinds\` and a date window; events whose period overlaps the window are included, and a listing application still under way counts as current. Default window: ${DEFAULT_PAST_DAYS} days ago to ${DEFAULT_FUTURE_DAYS} days ahead; giving only \`start\` or \`end\` keeps the other default. Without \`start\`, governance kinds look back ${GOVERNANCE_LOOKBACK_DAYS} days instead (see governance_start).`,
+    `Default kinds: all of them when \`symbols\` is given; otherwise all but ${BROAD_KINDS.join(', ')}, which can each add a hundred rows or more (ask for them in \`kinds\`).`,
+    'Each exchange dataset covers only a limited period, reported in `coverage` per kind and market: attention notices and disposition_watch are for the latest trading day only, dispositions are recent announcements, ex-dividend schedules run a few weeks ahead, altered_trading is the current list, shareholder meetings, penalties and disclosure violations cover the current calendar year, control changes about two years, and holidays cover only the calendar year TWSE currently publishes. No event outside a dataset\'s from/to range means no data, not that nothing happened.',
   ].join(' '),
   inputSchema: {
     type: 'object',
@@ -67,6 +69,10 @@ export const getMarketEventsTool: Tool<Input> = {
     properties: {
       start: { type: 'string' },
       end: { type: 'string' },
+      governance_start: {
+        type: ['string', 'null'],
+        description: `Where the window starts for penalty, disclosure_violation and control_change: ${GOVERNANCE_LOOKBACK_DAYS} days back unless start was given. Null when none of them was asked for.`,
+      },
       total: { type: 'integer' },
       truncated: { type: 'boolean' },
       events: {
@@ -89,7 +95,8 @@ export const getMarketEventsTool: Tool<Input> = {
                 'margin_suspension: reason (TWSE 停資停券 does not say whether margin purchases, short sales or both stop; TPEx lists short-sale suspensions). day_trade_suspension: reason, resumes_on (TPEx). ' +
                 'shareholder_meeting: meeting (annual/extraordinary), venue, director_election, e_voting_required. ' +
                 'listing: status (under_review, approved, scheduled, listed, withdrawn), application_date, review_date, board_approval_date, regulator_date, listing_date, underwriter, offering_price (TWD), capital (TWD at application), note, pending; date is the listing date, or the latest milestone while it is under way. ' +
-                'insider_transfer: status declared (date to end_date is the period the transfer may be made in) with filed_on, holder, role (申報人身分, e.g. 董事本人), method (一般交易 = on the market, 贈與 = gift, 洽特定人 = to a named party, 信託 ...), transferee, shares, holding_before, holding_after, max_daily_on_market; or status not_transferred (a declared transfer not carried out) with filed_on, holder, role, shares (not transferred), declared_shares, holding, reason. Shares include those in trusts with retained discretion.',
+                'insider_transfer: status declared (date to end_date is the period the transfer may be made in) with filed_on, holder, role (申報人身分, e.g. 董事本人), method (一般交易 = on the market, 贈與 = gift, 洽特定人 = to a named party, 信託 ...), transferee, shares, holding_before, holding_after, max_daily_on_market; or status not_transferred (a declared transfer not carried out) with filed_on, holder, role, shares (not transferred), declared_shares, holding, reason. Shares include those in trusts with retained discretion. ' +
+                'penalty: reason (違規事由), rules (laws and rules broken), sanction (裁處情形, often a fine on the responsible officer). disclosure_violation: reason, filing_rules (articles of the 資訊申報作業辦法), material_information_rules (articles of the 重大訊息處理程序), fine (TWD). control_change: description. Governance dates are the decision letter (penalty, disclosure_violation) or the day control changed.',
             },
           },
           required: ['kind', 'date', 'name', 'details'],
@@ -114,7 +121,7 @@ export const getMarketEventsTool: Tool<Input> = {
       unresolved: { type: 'array', items: { type: 'object' } },
       warnings: { type: 'array', items: { type: 'string' } },
     },
-    required: ['start', 'end', 'total', 'truncated', 'events', 'coverage', 'unresolved', 'warnings'],
+    required: ['start', 'end', 'governance_start', 'total', 'truncated', 'events', 'coverage', 'unresolved', 'warnings'],
   },
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
@@ -122,7 +129,9 @@ export const getMarketEventsTool: Tool<Input> = {
     kinds ??= symbols ? [...EVENT_KINDS] : EVENT_KINDS.filter((kind) => !BROAD_KINDS.includes(kind))
     const today = taipeiToday()
     // Defaults stay anchored on today: only `end` given still starts 14 days ago.
-    const from = start ?? shift(end !== undefined && end < today ? end : today, -DEFAULT_PAST_DAYS)
+    const anchor = end !== undefined && end < today ? end : today
+    const from = start ?? shift(anchor, -DEFAULT_PAST_DAYS)
+    const governanceFrom = kinds.some((kind) => GOVERNANCE_KINDS.includes(kind)) ? (start ?? shift(anchor, -GOVERNANCE_LOOKBACK_DAYS)) : null
     const to = end ?? shift(start !== undefined && start > today ? start : today, DEFAULT_FUTURE_DAYS)
     for (const [label, value] of [['start', from], ['end', to]] as const) {
       if (!isIsoDate(value)) throw new ToolError(`${label} must be a real date in YYYY-MM-DD form, got "${value}"`)
@@ -161,14 +170,16 @@ export const getMarketEventsTool: Tool<Input> = {
     const ongoing = (event: (typeof loaded.events)[number]) =>
       (event.kind === 'halt' && event.details.halted_on && !event.details.resumes_on) || (event.kind === 'listing' && event.details.pending === true)
     const finish = (event: (typeof loaded.events)[number]) => event.end_date ?? (ongoing(event) ? to : event.date)
+    const since = (event: (typeof loaded.events)[number]) => (GOVERNANCE_KINDS.includes(event.kind) && governanceFrom) || from
     const events = loaded.events
-      .filter((event) => event.date <= to && finish(event) >= from)
+      .filter((event) => event.date <= to && finish(event) >= since(event))
       .filter((event) => !codes || event.code === null || codes.has(event.code))
       .sort((left, right) => left.date.localeCompare(right.date) || (left.code ?? '').localeCompare(right.code ?? ''))
 
     return {
       start: from,
       end: to,
+      governance_start: governanceFrom,
       total: events.length,
       truncated: events.length > limit,
       events: events.slice(0, limit),

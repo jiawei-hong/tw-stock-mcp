@@ -1,4 +1,5 @@
-import { type Prompt, PromptError } from '../mcp/server.js'
+import { completeSecurity } from '../core/securities.js'
+import { type Completer, type Prompt, PromptError } from '../mcp/server.js'
 
 /**
  * Ready-made workflows published through prompts/list. Clients such as Claude
@@ -34,11 +35,20 @@ function tradingDate(value: string): string {
 
 const json = (value: unknown) => JSON.stringify(value)
 
+const SEPARATORS = /[\s,，、]+/u
+
+/** Completes the last entry of a list ("2330, 23" -> "2330, 2317", ...), leaving out entries already given. */
+const completeLast: Completer = async (value) => {
+  const [, head = '', last = ''] = /^(.*[\s,，、])?([^\s,，、]*)$/su.exec(value) ?? []
+  const given = new Set(head.split(SEPARATORS).filter(Boolean))
+  return (await completeSecurity(last)).filter((option) => !given.has(option)).map((option) => head + option)
+}
+
 const stockBrief: WorkflowPrompt = {
   name: 'stock_brief',
   title: 'Stock brief',
   description: 'Brief on one Taiwan stock: snapshot, 3-month trend, institutional flows, monthly revenue and upcoming events.',
-  arguments: [{ name: 'symbol', description: 'Stock code or exact name, e.g. 2330 or 台積電.', required: true }],
+  arguments: [{ name: 'symbol', description: 'Stock code or exact name, e.g. 2330 or 台積電.', required: true, complete: completeSecurity }],
   tools: ['get_stock_overview', 'get_history', 'get_institutional_trading', 'get_revenue_history', 'get_market_events', 'search_security'],
   render(args) {
     const input = symbol(args.symbol, 'symbol')
@@ -49,7 +59,7 @@ const stockBrief: WorkflowPrompt = {
       '2. get_history with {"symbol": "<code>", "range": "3m", "indicators": ["rsi", "macd"]}: the 3-month trend, high and low, and what RSI and MACD show.',
       '3. get_institutional_trading with {"symbols": ["<code>"], "days": 5}: net buying or selling by foreign investors, investment trusts and dealers over the last five trading days.',
       '4. get_revenue_history with {"symbols": ["<code>"], "months": 12}: monthly revenue over the past year, its year-over-year trend and any growth or decline streak. Skip this for ETFs, which report no revenue.',
-      '5. get_market_events with {"symbols": ["<code>"]}: upcoming ex-dividend dates, dispositions, attention notices, trading halts, shareholder meetings and insiders\' declared share transfers.',
+      '5. get_market_events with {"symbols": ["<code>"]}: upcoming ex-dividend dates, dispositions, attention notices, trading halts, shareholder meetings and insiders\' declared share transfers, plus penalties, disclosure violations and changes of control from the past year.',
       '',
       'Then write the brief in these sections: Snapshot, Trend, Institutional flows, Revenue, Upcoming events, and Watch points (two or three things to keep an eye on).',
       'Give the trading date each figure refers to, use TWD for prices and amounts, and say when a source had no data.',
@@ -93,6 +103,7 @@ const compareStocks: WorkflowPrompt = {
       name: 'symbols',
       description: `2 to ${MAX_COMPARE} stock codes or exact names separated by commas or spaces, e.g. "2330, 2317, 2454".`,
       required: true,
+      complete: completeLast,
     },
   ],
   tools: ['compare_stocks', 'get_institutional_trading'],
@@ -100,7 +111,7 @@ const compareStocks: WorkflowPrompt = {
     const list = [
       ...new Set(
         args.symbols
-          .split(/[\s,，、]+/u)
+          .split(SEPARATORS)
           .filter(Boolean)
           .map((entry) => symbol(entry, 'each symbol'))
       ),

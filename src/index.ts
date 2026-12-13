@@ -6,7 +6,7 @@ import { DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, MCP_PATH, serveHttp } from './mcp
 import { McpServer } from './mcp/server.js'
 import { serveStdio } from './mcp/stdio.js'
 import { promptsFor } from './prompts/index.js'
-import { resources } from './resources/index.js'
+import { resources, resourceTemplates } from './resources/index.js'
 import { tools } from './tools/index.js'
 
 // stdout carries the protocol; route any stray console output to stderr.
@@ -45,8 +45,9 @@ HTTP options:
 Environment:
   TW_STOCK_MCP_TOKEN       Bearer token that HTTP clients must send as
                            "Authorization: Bearer <token>". Optional on loopback.
-  TW_STOCK_MCP_CACHE_DIR   Keep past data that cannot change in this directory,
-                           across sessions. Off when unset.
+  TW_STOCK_MCP_CACHE_DIR   Keep past data that cannot change, and the security
+                           directory for a day, in this directory across
+                           sessions. Off when unset.
   TW_STOCK_MCP_CACHE_MAX_MB  Size cap for that directory (default 512).
   TW_STOCK_MCP_OUTPUT_SCHEMAS  Set to "off" to leave output schemas out of
                            tools/list, which are most of its size.
@@ -71,6 +72,7 @@ const createServer = () =>
     tools,
     prompts: promptsFor(tools),
     resources,
+    resourceTemplates,
     outputSchemas,
     log,
   })

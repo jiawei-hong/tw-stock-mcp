@@ -1,3 +1,5 @@
+import { rsi } from './indicators.js'
+
 /**
  * Short-horizon technical measures for screening the whole market, computed from
  * the exchanges' all-market daily quotes (one request per market and trading day)
@@ -5,12 +7,19 @@
  * (share-changes.ts); they are not dividend-adjusted.
  */
 
+/**
+ * Trading days of quotes rsi14 is computed from: Wilder's averages start from the
+ * first 14 changes and keep (13/14)^40 ≈ 5% of that start after the other 40,
+ * so it lands within about a point of get_history, which warms up for 60.
+ */
+export const RSI_DEPTH = 55
+
 export const TECHNICAL_METRICS = {
   return_5d: 'Price change over the last 5 trading days, %',
   return_20d: 'Price change over the last 20 trading days, %',
   ma5_gap: 'Close above (+) or below (-) its 5-day moving average, %',
   ma20_gap: 'Close above (+) or below (-) its 20-day moving average, %',
-  rsi14: 'RSI over the last 14 daily changes, 0-100, from simple averages (Cutler\'s RSI). It reflects only those 14 days, so it can differ widely from the Wilder RSI of get_history and most charts, which carries earlier history; check candidates with get_history',
+  rsi14: `RSI(14) with Wilder smoothing, 0-100, the same definition as get_history and most charts, from the last ${RSI_DEPTH} trading days (within about a point of get_history, which warms up longer; a stock with fewer days, at least 15, gets the RSI its history supports)`,
   from_20d_high: 'Close below the highest high of the last 20 trading days, % (0 = at a 20-day high)',
   from_20d_low: 'Close above the lowest low of the last 20 trading days, % (0 = at a 20-day low)',
   volume_ratio: 'Volume / average volume of the previous 5 trading days (量比); 2 = twice the usual',
@@ -24,7 +33,7 @@ export const TECHNICAL_DEPTH: Record<TechnicalMetric, number> = {
   return_20d: 21,
   ma5_gap: 5,
   ma20_gap: 20,
-  rsi14: 15,
+  rsi14: RSI_DEPTH,
   from_20d_high: 20,
   from_20d_low: 20,
   volume_ratio: 6,
@@ -50,11 +59,10 @@ export function technicals(bars: readonly TechnicalBar[]): Partial<Record<Techni
   if (closes.length >= 21) result.return_20d = percent(close, closes[20])
   if (closes.length >= 5) result.ma5_gap = percent(close, mean(closes.slice(0, 5)))
   if (closes.length >= 20) result.ma20_gap = percent(close, mean(closes.slice(0, 20)))
+  // Wilder needs the 14 changes that seed it: 15 closes.
   if (closes.length >= 15) {
-    const changes = Array.from({ length: 14 }, (_, index) => closes[index] - closes[index + 1])
-    const gain = mean(changes.map((change) => Math.max(change, 0)))
-    const loss = mean(changes.map((change) => Math.max(-change, 0)))
-    result.rsi14 = gain === 0 && loss === 0 ? 50 : loss === 0 ? 100 : round(100 - 100 / (1 + gain / loss))
+    const value = rsi(closes.slice(0, RSI_DEPTH).reverse()).at(-1)
+    if (value !== null && value !== undefined) result.rsi14 = value
   }
   if (bars.length >= 20) {
     const recent = bars.slice(0, 20)
