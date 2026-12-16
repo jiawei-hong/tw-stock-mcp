@@ -1,7 +1,8 @@
 // Live contract for the past-date closing price snapshots compare_stocks measures returns from.
 // Hits the real exchanges once per endpoint; run with `pnpm vitest run tests/live/compare-stocks.live.test.ts`.
 
-const TIMEOUT_MS = 30_000
+import { getJson } from './support.js'
+
 /** A known trading day a year before the endpoints were verified (2026-11-25). */
 const PAST_DAY = { iso: '2025-11-24', compact: '20251124' }
 
@@ -13,9 +14,7 @@ describe('compare_stocks live endpoints', () => {
     'TPEx dailyQuotes answers for the requested past day, with the columns parseTpexDaily reads',
     async () => {
       const url = `https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes?date=${PAST_DAY.iso.replaceAll('-', '%2F')}&type=EW&response=json`
-      const response = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) })
-      expect(response.ok).toBe(true)
-      const body = (await response.json()) as { stat: unknown; date: unknown; tables: { fields: unknown[]; data: unknown[][] }[] }
+      const body = await getJson<{ stat: unknown; date: unknown; tables: { fields: unknown[]; data: unknown[][] }[] }>(url)
 
       expect(body.stat).toBe('ok')
       // The older stk_quote_result.php ignored its date; loadTpexDaily rejects any other day than the one asked for.
@@ -29,17 +28,14 @@ describe('compare_stocks live endpoints', () => {
       const row = table.data.find((entry) => entry[0] === '6488')
       expect(typeof row?.[1]).toBe('string')
       for (const position of [2, 8, 9, 10]) expect(String(row?.[position]).trim()).toMatch(numeric)
-    },
-    TIMEOUT_MS
+    }
   )
 
   it(
     'TWSE MI_INDEX answers for the requested past day, with closes in the 每日收盤行情 table',
     async () => {
       const url = `https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date=${PAST_DAY.compact}&type=ALLBUT0999&response=json`
-      const response = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) })
-      expect(response.ok).toBe(true)
-      const body = (await response.json()) as { stat: unknown; date: unknown; tables: { title?: unknown; fields?: unknown[]; data?: unknown[][] }[] }
+      const body = await getJson<{ stat: unknown; date: unknown; tables: { title?: unknown; fields?: unknown[]; data?: unknown[][] }[] }>(url)
 
       expect(body.stat).toBe('OK')
       expect(body.date).toBe(PAST_DAY.compact)
@@ -49,7 +45,6 @@ describe('compare_stocks live endpoints', () => {
       expect(table?.fields?.[8]).toBe('收盤價')
       const row = table?.data?.find((entry) => entry[0] === '2330')
       expect(String(row?.[8])).toMatch(numeric)
-    },
-    TIMEOUT_MS
+    }
   )
 })

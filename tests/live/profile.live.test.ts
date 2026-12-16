@@ -1,8 +1,7 @@
 // Live contract for the company profile datasets src/core/profile.ts reads (verified 2026-11-25).
 // Hits each real endpoint once; run with `pnpm vitest run tests/live/profile.live.test.ts`.
 import { INDUSTRIES } from '../../src/core/profile.js'
-
-const TIMEOUT_MS = 30_000
+import { getJson } from './support.js'
 
 type Row = Record<string, unknown>
 
@@ -33,9 +32,7 @@ describe('company profile live endpoints', () => {
     it(
       `${exchange} profiles carry every field the parser reads, an industry code it knows, Gregorian dates and capital in TWD`,
       async () => {
-        const response = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) })
-        expect(response.ok).toBe(true)
-        const rows = (await response.json()) as Row[]
+        const rows = await getJson<Row[]>(url)
         expect(Array.isArray(rows)).toBe(true)
         expect(rows.length).toBeGreaterThan(500)
 
@@ -55,8 +52,7 @@ describe('company profile live endpoints', () => {
         // A new 產業別 code would show up as a null industry name; add it to INDUSTRIES.
         const unknown = [...new Set(rows.map((entry) => value(entry, 'industry')))].filter((code) => !INDUSTRIES.has(code))
         expect(unknown).toEqual([])
-      },
-      TIMEOUT_MS
+      }
     )
   }
 })

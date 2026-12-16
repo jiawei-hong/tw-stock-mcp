@@ -2,19 +2,14 @@
 // src/core/day-trading.ts reads. A past trading day keeps the answers stable. Total volumes come from
 // core/daily-quotes, whose endpoints tests/live/twse.live.test.ts and tpex.live.test.ts cover.
 
-const TIMEOUT = 30_000
+import { getJson } from './support.js'
+
 const NUMBER = /^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/
 const PERCENT = /^\d+(?:\.\d+)?%?$/
 const ROW_FIELDS = ['證券代號', '證券名稱', '暫停現股賣出後現款買進當沖註記', '當日沖銷交易成交股數', '當日沖銷交易買進成交金額', '當日沖銷交易賣出成交金額']
 
 type Table = { fields?: unknown[]; data?: unknown[][] }
 type Body = { stat?: string; date?: string; tables?: Table[] }
-
-async function getJson(url: string): Promise<Body> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT) })
-  expect(response.ok).toBe(true)
-  return (await response.json()) as Body
-}
 
 const trimmed = (fields: unknown[] | undefined) => (fields ?? []).map((field) => String(field).trim())
 
@@ -38,13 +33,13 @@ function checkDayTrading(body: Body) {
 }
 
 describe('day trading endpoints', () => {
-  it('TWSE TWTB4U', { timeout: TIMEOUT }, async () => {
-    checkDayTrading(await getJson('https://www.twse.com.tw/rwd/zh/dayTrading/TWTB4U?date=20261124&selectType=All&response=json'))
+  it('TWSE TWTB4U', async () => {
+    checkDayTrading(await getJson<Body>('https://www.twse.com.tw/rwd/zh/dayTrading/TWTB4U?date=20261124&selectType=All&response=json'))
   })
 
-  it('TPEx intraday_trading_stat_result', { timeout: TIMEOUT }, async () => {
+  it('TPEx intraday_trading_stat_result', async () => {
     checkDayTrading(
-      await getJson('https://www.tpex.org.tw/web/stock/trading/intraday_stat/intraday_trading_stat_result.php?l=zh-tw&o=json&d=115%2F11%2F24&s=0%2Casc%2C0')
+      await getJson<Body>('https://www.tpex.org.tw/web/stock/trading/intraday_stat/intraday_trading_stat_result.php?l=zh-tw&o=json&d=115%2F11%2F24&s=0%2Casc%2C0')
     )
   })
 })

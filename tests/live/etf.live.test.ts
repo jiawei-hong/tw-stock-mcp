@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
+import { getJson } from './support.js'
+
 // Live contract for src/core/etf.ts: TWSE MIS all_etf.txt and all_etn.txt still have the fields the parser reads.
 
 const FEED_URL = 'https://mis.twse.com.tw/stock/data/all_etf.txt'
@@ -8,10 +10,8 @@ const numeric = (value: unknown) =>
   (typeof value === 'number' && Number.isFinite(value)) || (typeof value === 'string' && /^-?[\d,]+(\.\d+)?$/.test(value.trim()))
 
 describe('TWSE MIS ETF NAV feed', () => {
-  it('has issuer groups of rows with code, NAVs, date, time and zone', { timeout: 30_000 }, async () => {
-    const response = await fetch(FEED_URL, { signal: AbortSignal.timeout(25_000) })
-    expect(response.ok).toBe(true)
-    const data = (await response.json()) as { a1?: { msgArray?: Record<string, unknown>[] }[] }
+  it('has issuer groups of rows with code, NAVs, date, time and zone', async () => {
+    const data = await getJson<{ a1?: { msgArray?: Record<string, unknown>[] }[] }>(FEED_URL)
     expect(Array.isArray(data.a1)).toBe(true)
 
     const rows = data.a1!.flatMap((group) => (Array.isArray(group?.msgArray) ? group.msgArray : []))
@@ -33,10 +33,8 @@ describe('TWSE MIS ETF NAV feed', () => {
 })
 
 describe('TWSE MIS ETN indicative value feed', () => {
-  it('has the same row fields, for ETN codes', { timeout: 30_000 }, async () => {
-    const response = await fetch(ETN_FEED_URL, { signal: AbortSignal.timeout(25_000) })
-    expect(response.ok).toBe(true)
-    const data = (await response.json()) as { a1?: { msgArray?: Record<string, unknown>[] }[] }
+  it('has the same row fields, for ETN codes', async () => {
+    const data = await getJson<{ a1?: { msgArray?: Record<string, unknown>[] }[] }>(ETN_FEED_URL)
     const rows = (data.a1 ?? []).flatMap((group) => (Array.isArray(group?.msgArray) ? group.msgArray : []))
     expect(rows.length).toBeGreaterThan(5)
     for (const row of rows) {
