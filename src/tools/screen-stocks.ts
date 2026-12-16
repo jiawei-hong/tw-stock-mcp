@@ -1,4 +1,4 @@
-import { factorAt, type PriceAdjustment, shareAdjustmentsBetween } from '../core/adjust.js'
+import { factorAt, type PriceAdjustment } from '../core/adjust.js'
 import { type DailyQuote, loadTpexDaily, loadTwseDaily } from '../core/daily-quotes.js'
 import { loadDistributionLookup } from '../core/etf-funds.js'
 import {
@@ -15,10 +15,17 @@ import {
 import { loadInstitutional } from '../core/institutional.js'
 import { loadMargin } from '../core/margin.js'
 import type { Market } from '../core/market.js'
+import type { DayBars } from '../core/market-bars.js'
 import { INDUSTRY_NAMES, loadIndustries, resolveIndustries } from '../core/profile.js'
 import { classifySecurity, SECURITY_TYPES, type SecurityType } from '../core/securities.js'
-import { describeShareChanges, loadShareChanges, type ShareChange, shareChangeFailureNote } from '../core/share-changes.js'
+import { describeShareChanges } from '../core/share-changes.js'
 import {
+  MACD_DEPTH,
+  type Signal,
+  SIGNAL_DEPTH,
+  SIGNAL_NAMES,
+  SIGNALS,
+  signalsOf,
   TECHNICAL_DEPTH,
   TECHNICAL_METRIC_NAMES,
   TECHNICAL_METRICS,
@@ -26,9 +33,10 @@ import {
   type TechnicalMetric,
   technicals,
 } from '../core/technicals.js'
-import { findTradingDay, noTradingDataMessage, previousTradingDays } from '../core/trading-day.js'
+import { findTradingDay, noTradingDataMessage } from '../core/trading-day.js'
 import { type JsonSchema } from '../mcp/schema.js'
 import { type Tool, ToolError } from '../mcp/server.js'
+import { loadMarketDays } from './market-days.js'
 
 const METRICS = {
   price: 'Closing price, TWD',
@@ -117,6 +125,7 @@ type Input = Bounds & {
   order?: 'asc' | 'desc'
   limit?: number
   industry?: string[]
+  signals?: Signal[]
 }
 
 type Row = {
@@ -177,8 +186,9 @@ export const screenStocksTool: Tool<Input> = {
     'For example {"sort_by": "trust_net"} lists the stocks investment trusts bought most, {"sort_by": "foreign_net", "order": "asc"} those foreign investors sold most, {"min_foreign_net": 1, "min_trust_net": 1} those both bought, and {"sort_by": "margin_change"} those whose margin balance grew most.',
     'Flows are in shares, so low-priced stocks rank higher than their TWD value suggests. Without `date`, a flow metric moves the default day back to the latest one whose flows are published (institutional around 15:00-16:30, margin around 21:00 Taipei).',
     '`industry` keeps only the given exchange industries (exact Chinese names such as "半導體業", from the companies\' current profiles).',
-    'Technical metrics come from the last trading days\' closes, highs, lows and volumes, restated for splits, par value changes and capital reductions but not for dividends (an ex-dividend drop counts as a fall): return_5d / return_20d, ma5_gap / ma20_gap (% above the moving average), rsi14 (Wilder, as in get_history), from_20d_high / from_20d_low and volume_ratio (量比). rsi14 needs 55 trading days of quotes per exchange (one request each, reused once loaded), the others at most 21, so an RSI screen is slower the first time. For example {"min_ma20_gap": 0, "min_volume_ratio": 2} finds stocks above their 20-day average on double their usual volume, {"min_from_20d_high": 0} those at a 20-day high, {"max_rsi14": 30} oversold ones.',
-    'They need up to 21 trading days of full-market quotes, one request per exchange and day (5 or 6 days for return_5d, ma5_gap and volume_ratio); later calls reuse them.',
+    'Technical metrics come from the last trading days\' closes, highs, lows and volumes, restated for splits, par value changes and capital reductions but not for dividends (an ex-dividend drop counts as a fall): return_5d / return_20d, ma5_gap / ma20_gap / ma60_gap / ma240_gap (% above the moving average, 週線 to 年線), rsi14 (Wilder, as in get_history), from_20d_high / from_20d_low, from_240d_high / from_240d_low (about 52 weeks) and volume_ratio (量比). For example {"min_ma20_gap": 0, "min_volume_ratio": 2} finds stocks above their 20-day average on double their usual volume, {"min_from_20d_high": 0} those at a 20-day high, {"max_rsi14": 30} oversold ones.',
+    '`signals` keeps the stocks on which every chosen condition holds on the screened day: moving averages in bullish or bearish order (多頭排列 / 空頭排列), and KD or MACD golden and death crosses, e.g. {"signals": ["ma_bullish", "kd_golden_cross"]}. MACD crosses come from 90 trading days, so about 1 in 20 differs from a chart with a longer history.',
+    'Technical screens load full-market quotes, one request per exchange and trading day, reused once loaded: at most 21 days for the short metrics, 30 for KD crosses, 55 for rsi14, 70 for ma60_gap and the moving-average order, 90 for MACD crosses, and 250 for the 240-day metrics. Those 250 take about 3 minutes the first time. A call that has not loaded its days in 50 seconds returns an error saying how many are ready; calling again continues from there.',
   ].join(' '),
   inputSchema: {
     type: 'object',
@@ -202,6 +212,13 @@ export const screenStocksTool: Tool<Input> = {
         maxItems: INDUSTRY_NAMES.length,
         items: { type: 'string', minLength: 1, maxLength: 20 },
         description: `Keep only these exchange industries (產業別), by exact Chinese name or two-digit code, e.g. ["半導體業"] or ["航運業", "鋼鐵工業"]. Names: ${INDUSTRY_NAMES.join('、')}. Works with date and every other filter.`,
+      },
+      signals: {
+        type: 'array',
+        minItems: 1,
+        maxItems: SIGNAL_NAMES.length,
+        items: { type: 'string', enum: SIGNAL_NAMES },
+        description: `Keep only stocks on which every one of these holds on the screened day: ${SIGNAL_NAMES.map((name) => `"${name}" (${SIGNALS[name]})`).join('; ')}.`,
       },
     },
     additionalProperties: false,
@@ -241,7 +258,10 @@ export const screenStocksTool: Tool<Input> = {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   async run(input, { signal, progress }) {
+    const begun = performance.now()
     const { market, types = ['stock'], date: requested, sort_by = 'turnover', order = 'desc', limit = 20 } = input
+    const signals = SIGNAL_NAMES.filter((name) => input.signals?.includes(name))
+    const allowed = new Set(types)
     const filters: Partial<Record<Metric, { min?: number; max?: number }>> = {}
     for (const metric of Object.keys(METRICS) as Metric[]) {
       const min = input[`min_${metric}`]
@@ -390,60 +410,37 @@ export const screenStocksTool: Tool<Input> = {
     // Technical metrics: earlier days of full-market quotes, as many as the metrics used need.
     const technicalValues = new Map<string, Partial<Record<TechnicalMetric, number>>>()
     /** Share changes inside the technical window, by code. */
-    const restated = new Map<string, PriceAdjustment[]>()
+    let restated = new Map<string, PriceAdjustment[]>()
     const technicalUsed = TECHNICAL_METRIC_NAMES.filter((metric) => filters[metric] || sort_by === metric)
-    if (technicalUsed.length) {
-      const depth = Math.max(...technicalUsed.map((metric) => TECHNICAL_DEPTH[metric]))
-      const primaryQuotes = async (day: string) => (market === 'otc' ? loadTpexDaily(day, signal) : ((await loadTwseDaily(day, signal))?.quotes ?? null))
-      let loaded = 1
-      const total = depth * markets.length
-      progress?.(loaded, total, `Loaded ${loaded} of about ${total} daily quote reports`)
-      const days = await previousTradingDays({ date: found.date, data: found.data }, depth, async (day) => {
-        const data = await primaryQuotes(day)
-        loaded += 1
-        progress?.(loaded, total, `Loaded ${loaded} of about ${total} daily quote reports`)
-        return data
-      })
-      // Splits, par value changes and capital reductions inside those days, so older prices compare.
-      const earliest = days.at(-1)!.date
-      for (const entry of markets) {
-        const changes = await loadShareChanges(entry, earliest, signal).catch((error: unknown) => {
-          notes.push(`${EXCHANGE[entry]}: ${shareChangeFailureNote(errorText(error))}`)
-          return new Map<string, ShareChange[]>()
-        })
-        for (const [code, list] of changes) {
-          const adjustments = shareAdjustmentsBetween(list, earliest, found.date)
-          if (adjustments.length) restated.set(code, adjustments)
-        }
+    const signalValues = new Map<string, Set<Signal>>()
+    if (technicalUsed.length || signals.length) {
+      const depth = Math.max(...technicalUsed.map((metric) => TECHNICAL_DEPTH[metric]), ...signals.map((name) => SIGNAL_DEPTH[name]))
+      if (depth > MACD_DEPTH && allowed.has('warrant')) throw new ToolError('The 240-day metrics do not cover warrants. Leave "warrant" out of types.')
+      const loaded = await loadMarketDays({ latest: { date: found.date, quotes }, market, depth, warrants: allowed.has('warrant'), begun }, { signal, progress })
+      const { days, missing } = loaded
+      restated = loaded.adjustments
+      notes.push(...loaded.notes)
+      if (missing.length) {
+        const more = missing.length > 5 ? ` and ${missing.length - 5} more days` : ''
+        notes.push(`TPEx quotes for ${missing.slice(0, 5).map(({ day }) => day).join(', ')}${more} unavailable (${missing[0].reason}), so TPEx technical metrics skip ${missing.length > 1 ? 'those days' : 'that day'}.`)
       }
       const series = new Map<string, TechnicalBar[]>()
-      const add = (day: string, dayQuotes: readonly DailyQuote[]) => {
-        for (const quote of dayQuotes) {
-          const bars = series.get(quote.code) ?? []
-          const factor = factorAt(restated.get(quote.code) ?? [], day)
+      const add = (day: string, dayBars: DayBars) => {
+        for (const [code, bar] of dayBars) {
+          if (!allowed.has(classifySecurity(code))) continue
+          const bars = series.get(code) ?? []
+          const factor = factorAt(restated.get(code) ?? [], day)
           const scale = (value: number | null) => (value === null ? null : value * factor)
           // Volume before the change is in the old shares, so it is left out and volume_ratio with it.
-          bars.push({ close: quote.close * factor, high: scale(quote.high), low: scale(quote.low), volume: factor === 1 ? quote.volume : null })
-          series.set(quote.code, bars)
+          bars.push(factor === 1 ? bar : { close: bar.close * factor, high: scale(bar.high), low: scale(bar.low), volume: null })
+          series.set(code, bars)
         }
       }
-      // The other exchange's quotes for the same days, oldest needed last.
-      const others = market
-        ? days.map(() => [] as DailyQuote[])
-        : await Promise.all(
-            days.map(async ({ date: day }, index) => {
-              if (index === 0) return quotes.filter((quote) => quote.market === 'otc')
-              const dayQuotes = await loadTpexDaily(day, signal).catch((error: unknown) => {
-                notes.push(`TPEx quotes for ${day} unavailable (${errorText(error)}), so TPEx technical metrics skip that day.`)
-                return null
-              })
-              loaded += 1
-              progress?.(loaded, total, `Loaded ${loaded} of about ${total} daily quote reports`)
-              return dayQuotes ?? []
-            })
-          )
-      days.forEach(({ date: day, data }, index) => add(day, [...data, ...others[index]]))
-      for (const [code, bars] of series) technicalValues.set(code, technicals(bars))
+      for (const { date: day, bars } of days) for (const dayBars of bars) add(day, dayBars)
+      for (const [code, bars] of series) {
+        if (technicalUsed.length) technicalValues.set(code, technicals(bars))
+        if (signals.length) signalValues.set(code, signalsOf(bars))
+      }
       notes.push(
         `Technical metrics use ${days.length} trading days of quotes, ${days.at(-1)!.date} to ${found.date}, not adjusted for dividends (splits and other share changes are restated); a stock that did not trade on a day skips it.`
       )
@@ -456,7 +453,6 @@ export const screenStocksTool: Tool<Input> = {
       notes.push(`${EXCHANGE[failure.market]} company profiles unavailable, so those stocks lack industry and fail the industry filter: ${failure.message}`)
     }
 
-    const allowed = new Set(types)
     const rows: Row[] = quotes.flatMap((quote) => {
       const type = classifySecurity(quote.code)
       if (!allowed.has(type)) return []
@@ -492,6 +488,7 @@ export const screenStocksTool: Tool<Input> = {
     const matched = rows
       .filter(passes)
       .filter((row) => !industry || (row.industry !== null && industry.names.has(row.industry)))
+      .filter((row) => signals.every((name) => signalValues.get(row.code)?.has(name)))
       .filter((row) => row[sort_by] !== null)
       .sort((left, right) => direction * ((left[sort_by] as number) - (right[sort_by] as number)))
 
@@ -507,6 +504,6 @@ export const screenStocksTool: Tool<Input> = {
         notes.push(`${row.code}: technical metrics are restated for its ${describeShareChanges(changed)}; volume_ratio is left out when that falls in the last 5 trading days.`)
       }
     }
-    return { date: found.date, matched: matched.length, results, filters: industry ? { ...filters, industry: [...industry.names] } : filters, notes }
+    return { date: found.date, matched: matched.length, results, filters: { ...filters, ...(industry ? { industry: [...industry.names] } : {}), ...(signals.length ? { signals } : {}) }, notes }
   },
 }

@@ -12,7 +12,7 @@ function deferred<T>() {
 const settle = () => new Promise((resolve) => setImmediate(resolve))
 
 /** A limiter on a virtual clock: sleeping advances the clock instead of waiting. */
-function virtualLimiter(options: { maxConcurrent?: number; minGapMs?: number } = {}) {
+function virtualLimiter(options: { maxConcurrent?: number; minGapMs?: number; maxPerMinute?: number } = {}) {
   const state = { clock: 0, sleeps: [] as number[] }
   const limiter = new HostLimiter({
     ...options,
@@ -57,6 +57,21 @@ describe('HostLimiter', () => {
     releases.get('c')?.()
     releases.get('d')?.()
     expect(limiter.load('www.twse.com.tw')).toEqual({ active: 0, waiting: 0 })
+  })
+
+  it('caps the starts to one host in any minute', async () => {
+    const { limiter, state } = virtualLimiter({ minGapMs: 1_000, maxPerMinute: 3 })
+    const starts: number[] = []
+    for (let index = 0; index < 7; index += 1) {
+      const release = await limiter.acquire('www.twse.com.tw')
+      starts.push(state.clock)
+      release()
+    }
+    // Each start is at least a minute after the third one before it.
+    expect(starts).toEqual([0, 1_000, 2_000, 60_000, 61_000, 62_000, 120_000])
+    // Another host has its own minute.
+    await limiter.acquire('www.tpex.org.tw')
+    expect(state.clock).toBe(120_000)
   })
 
   it('keeps each host in its own queue', async () => {

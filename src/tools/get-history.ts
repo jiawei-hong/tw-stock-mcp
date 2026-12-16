@@ -1,6 +1,6 @@
-import { adjustPrices, isShareChange, type PriceAdjustment } from '../core/adjust.js'
+import type { PriceAdjustment } from '../core/adjust.js'
+import { type AdjustedBars, adjustDaily, adjustmentNotes } from '../core/adjusted-bars.js'
 import { type Bar, buildBars, type Interval, type Summary, summarise } from '../core/analysis.js'
-import { loadExDividendYears } from '../core/dividends.js'
 import {
   type DailyBar,
   dateWindow,
@@ -31,7 +31,6 @@ import {
   STATISTICS_YEARS,
 } from '../core/period-stats.js'
 import { resolveSecurity } from '../core/resolve.js'
-import { laterChangeNote, loadShareChanges, type ShareChange, shareChangeFailureNote, shareChangeNote } from '../core/share-changes.js'
 import { type Tool, ToolError } from '../mcp/server.js'
 import { describeUnresolved } from './shared.js'
 
@@ -47,7 +46,8 @@ type Input = {
   adjusted?: boolean
 }
 
-const MAX_WARMUP_MONTHS = 7
+/** Enough for the 239 earlier trading days a 240-day moving average needs. */
+const MAX_WARMUP_MONTHS = 13
 /** Longer windows default to weekly bars: a year of daily bars is ~45 KB. */
 const AUTO_WEEKLY_AFTER_DAYS = 93
 const nullableNumber = { type: ['number', 'null'] } as const
@@ -148,18 +148,29 @@ export const movingAveragesInput = {
   type: 'array',
   minItems: 1,
   maxItems: 4,
-  items: { type: 'integer', minimum: 2, maximum: 120 },
-  description: 'Simple moving averages of daily closes, e.g. [5, 20, 60]. Earlier data is loaded so values start at the first bar.',
+  items: { type: 'integer', minimum: 2, maximum: 240 },
+  description: 'Simple moving averages of daily closes, e.g. [5, 20, 60] (週線, 月線, 季線) or [240] (年線). Earlier data is loaded so values start at the first bar.',
 } as const
 
-export const indicatorsInput = {
-  type: 'array',
-  minItems: 1,
-  maxItems: INDICATORS.length,
-  items: { type: 'string', enum: INDICATORS },
-  description:
-    'Technical indicators of daily data, with standard parameters: "rsi" (RSI 14, Wilder), "macd" (MACD 12, 26, 9), "kd" (Taiwan stochastic KD 9, 3, 3), "bollinger" (Bollinger Bands 20, 2σ). Earlier data is loaded so values start at the first bar.',
-} as const
+const INDICATOR_LABELS: Record<Indicator, string> = {
+  rsi: 'RSI 14, Wilder',
+  macd: 'MACD 12, 26, 9',
+  kd: 'Taiwan stochastic KD 9, 3, 3',
+  bollinger: 'Bollinger Bands 20, 2σ',
+  atr: 'average true range 14, Wilder',
+  dmi: '+DI, -DI and ADX 14, Wilder',
+  obv: 'on-balance volume',
+}
+
+/** Input schema of `indicators`, for a tool whose data supports `names`. */
+export const indicatorsInput = (names: readonly Indicator[]) =>
+  ({
+    type: 'array',
+    minItems: 1,
+    maxItems: names.length,
+    items: { type: 'string', enum: names },
+    description: `Technical indicators of daily data, with standard parameters: ${names.map((name) => `"${name}" (${INDICATOR_LABELS[name]})`).join(', ')}. Earlier data is loaded so values start at the first bar.`,
+  }) as const
 
 /** Output schema of the daily summary; `volume` adds the volume and turnover fields. */
 export function dailySummaryProperties(volume: boolean): Record<string, unknown> {
@@ -239,6 +250,22 @@ export function dailyBarProperties(unit: string, volume: boolean): Record<string
             lower: { ...nullableNumber, description: 'middle - 2 population standard deviations' },
           },
         },
+        atr: { ...nullableNumber, description: `Average true range(14) with Wilder smoothing, in ${unit}: the usual size of a day's move.` },
+        dmi: {
+          type: 'object',
+          description:
+            'Wilder\'s DMI(14), 0-100. adx measures how strong the trend is, not its direction; plus_di above minus_di means upward moves dominate.',
+          properties: { plus_di: nullableNumber, minus_di: nullableNumber, adx: nullableNumber },
+        },
+        ...(volume
+          ? {
+              obv: {
+                ...nullableNumber,
+                description:
+                  'On-balance volume, shares: adds the day\'s volume when the close rose, subtracts it when it fell. It starts from 0 on the earliest day loaded, so only its changes mean anything. Volume is as traded, so do not compare it across a split.',
+              },
+            }
+          : {}),
       },
     },
   }
@@ -284,7 +311,7 @@ export const getHistoryTool: Tool<Input> = {
   name: 'get_history',
   title: 'Get price history',
   description: [
-    'OHLCV history for one Taiwan stock or ETF (TWSE or TPEx), with a summary, optional moving averages and optional technical indicators (RSI, MACD, KD, Bollinger Bands).',
+    'OHLCV history for one Taiwan stock or ETF (TWSE or TPEx), with a summary, optional moving averages and optional technical indicators (RSI, MACD, KD, Bollinger Bands, ATR, DMI/ADX, OBV). For the current technical state of a stock, get_technical_analysis answers in one small result.',
     `Choose a window with \`range\` (1m, 3m, 6m, 1y, 3y, 5y, 10y back from today) or \`start\`/\`end\` dates. Day and week bars cover at most ${MAX_SPAN_DAYS} days; month and year bars cover up to ${STATISTICS_YEARS} years back from today.`,
     'Bars default to daily for windows up to about 3 months, weekly up to a year and monthly beyond; pass `interval` to override.',
     `Up to ${MAX_SPAN_DAYS} days, bars aggregate daily data, and moving averages and indicators are computed on daily data (week/month/year bars carry the value at their end_date).`,
@@ -322,7 +349,7 @@ export const getHistoryTool: Tool<Input> = {
         description: `Bar size. Default: "day" up to ~3 months, "week" up to ${MAX_SPAN_DAYS} days, else "month". Day and week bars need a window of ${MAX_SPAN_DAYS} days or less.`,
       },
       moving_averages: { ...movingAveragesInput, description: `${movingAveragesInput.description} Windows of ${MAX_SPAN_DAYS} days or less only.` },
-      indicators: { ...indicatorsInput, description: `${indicatorsInput.description} Windows of ${MAX_SPAN_DAYS} days or less only.` },
+      indicators: { ...indicatorsInput(INDICATORS), description: `${indicatorsInput(INDICATORS).description} Windows of ${MAX_SPAN_DAYS} days or less only.` },
       adjusted: {
         type: 'boolean',
         default: false,
@@ -463,47 +490,16 @@ export const getHistoryTool: Tool<Input> = {
       if (bars.length) break
     }
 
-    let adjustments: PriceAdjustment[] = []
-    /** Share changes after the last bar (past the window, or resumed today), which the prices do not reflect. */
-    let later: ShareChange[] = []
-    let dividendAdjusted = false
-    const failures: { shares?: string; dividends?: string } = {}
+    let adjusted: Omit<AdjustedBars, 'bars'> = { adjustments: [], later: [], dividendAdjusted: false, failures: {} }
     const adjust = async (daily: DailyBar[]) => {
-      const [first, last] = [daily[0].date, daily.at(-1)!.date]
-      const failed = (key: keyof typeof failures) => (error: unknown) => {
-        signal.throwIfAborted()
-        failures[key] = error instanceof Error ? error.message : String(error)
-        return null
-      }
-      const [changes, events] = await Promise.all([
-        loadShareChanges(market, first, signal).then((all) => all.get(resolution.code) ?? [], failed('shares')),
-        input.adjusted
-          ? loadExDividendYears(market, first, last, signal).then((all) => all.get(resolution.code) ?? [], failed('dividends'))
-          : null,
-      ])
-      later = (changes ?? []).filter((change) => change.date > last)
-      dividendAdjusted = events !== null
-      const result = adjustPrices(daily, events ?? [], changes ?? [])
-      adjustments = result.adjustments
-      return result.bars
+      const { bars: rescaled, ...rest } = await adjustDaily(resolution.code, market, daily, input.adjusted ?? false, signal)
+      adjusted = rest
+      return rescaled
     }
     const result = await finishDaily(stockMonthly(resolution.code, market), span, bars, dailyOptions(input, interval), signal, adjust)
 
-    const shareDays = adjustments.filter(isShareChange)
-    const exDays = adjustments.filter((entry) => !isShareChange(entry))
-    if (failures.dividends !== undefined) {
-      const traded = shareDays.length ? 'Prices are' : 'Prices are as traded,'
-      result.notes.push(`${traded} not dividend-adjusted: the ex-dividend table is unavailable (${failures.dividends}).`)
-    }
-    if (failures.shares !== undefined) result.notes.push(shareChangeFailureNote(failures.shares))
     if (!result.summary) result.notes.push(noTradingNote(span.start, span.end))
-    if (dividendAdjusted && exDays.length) {
-      result.notes.push(`Dividend-adjusted for ${exDays.length} ex-day${exDays.length > 1 ? 's' : ''} (${exDays.map((entry) => entry.date).join(', ')}); prices from ${adjustments.at(-1)!.date} on are as traded.`)
-    } else if (dividendAdjusted) {
-      result.notes.push(`No ex-dividend or ex-rights days in the loaded period${shareDays.length ? '.' : ', so the prices need no adjustment.'}`)
-    }
-    if (shareDays.length) result.notes.push(shareChangeNote(shareDays))
-    if (later.length) result.notes.push(laterChangeNote(later))
+    result.notes.push(...adjustmentNotes(adjusted))
     return {
       code: resolution.code,
       name: resolution.name,
@@ -514,7 +510,7 @@ export const getHistoryTool: Tool<Input> = {
       end: span.end,
       summary: result.summary,
       bars: result.bars,
-      ...adjustmentFields(input.adjusted, dividendAdjusted, adjustments),
+      ...adjustmentFields(input.adjusted, adjusted.dividendAdjusted, adjusted.adjustments),
       notes: result.notes,
     }
   },

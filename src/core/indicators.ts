@@ -1,12 +1,23 @@
 import type { DailyBar } from './history.js'
 
-export const INDICATORS = ['rsi', 'macd', 'kd', 'bollinger'] as const
+export type PriceBar = Pick<DailyBar, 'high' | 'low' | 'close' | 'volume'>
+
+export const INDICATORS = ['rsi', 'macd', 'kd', 'bollinger', 'atr', 'dmi', 'obv'] as const
 export type Indicator = (typeof INDICATORS)[number]
 
 export type Macd = { macd: number | null; signal: number | null; histogram: number | null }
 export type Kd = { k: number | null; d: number | null }
 export type BollingerBands = { upper: number | null; middle: number | null; lower: number | null }
-export type IndicatorValues = { rsi?: number | null; macd?: Macd; kd?: Kd; bollinger?: BollingerBands }
+export type Dmi = { plus_di: number | null; minus_di: number | null; adx: number | null }
+export type IndicatorValues = {
+  rsi?: number | null
+  macd?: Macd
+  kd?: Kd
+  bollinger?: BollingerBands
+  atr?: number | null
+  dmi?: Dmi
+  obv?: number | null
+}
 
 const RSI_PERIOD = 14
 const MACD_FAST = 12
@@ -15,6 +26,8 @@ const MACD_SIGNAL = 9
 const KD_PERIOD = 9
 const BOLLINGER_PERIOD = 20
 const BOLLINGER_WIDTH = 2
+const ATR_PERIOD = 14
+const DMI_PERIOD = 14
 
 /**
  * Daily bars each indicator needs before a bar. `required`: for its value there
@@ -29,13 +42,21 @@ export const INDICATOR_WARMUP: Record<Indicator, { required: number; preferred: 
   // K and D keep (2/3)^20 < 0.1% of the initial 50.
   kd: { required: KD_PERIOD - 1, preferred: KD_PERIOD - 1 + 20 },
   bollinger: { required: BOLLINGER_PERIOD - 1, preferred: BOLLINGER_PERIOD - 1 },
+  // Wilder smoothing, as RSI.
+  atr: { required: ATR_PERIOD, preferred: ATR_PERIOD + 60 },
+  // ADX smooths twice, so its start fades as (1 + n/14)(13/14)^n: about 1% after 90 more days.
+  dmi: { required: 2 * DMI_PERIOD - 1, preferred: 2 * DMI_PERIOD - 1 + 90 },
+  // A running total: only its changes mean anything, whatever day it starts from.
+  obv: { required: 0, preferred: 0 },
 }
 
 const round = (value: number, digits = 2) => Math.round(value * 10 ** digits) / 10 ** digits
 
-/** EMA seeded with the simple average of its first `period` values; leading nulls are skipped. Unrounded. */
-function ema(values: readonly (number | null)[], period: number): (number | null)[] {
-  const weight = 2 / (period + 1)
+/**
+ * EMA seeded with the simple average of its first `period` values; leading nulls
+ * are skipped. Unrounded. A weight of 1 / period gives Wilder's smoothing.
+ */
+function ema(values: readonly (number | null)[], period: number, weight = 2 / (period + 1)): (number | null)[] {
   const result: (number | null)[] = []
   let seen = 0
   let total = 0
@@ -149,17 +170,105 @@ export function bollinger(
   })
 }
 
+/** True range: the widest of high - low and the gaps from the previous close; null on the first bar. */
+function trueRanges(highs: readonly number[], lows: readonly number[], closes: readonly number[]): (number | null)[] {
+  return closes.map((_, index) =>
+    index === 0 ? null : Math.max(highs[index], closes[index - 1]) - Math.min(lows[index], closes[index - 1])
+  )
+}
+
+/** Average true range with Wilder smoothing, seeded with the mean of the first `period` true ranges. */
+export function atr(
+  highs: readonly number[],
+  lows: readonly number[],
+  closes: readonly number[],
+  period = ATR_PERIOD
+): (number | null)[] {
+  return ema(trueRanges(highs, lows, closes), period, 1 / period).map((value) => (value === null ? null : round(value, 4)))
+}
+
+/**
+ * Wilder's directional movement: +DI and -DI (the smoothed up and down moves as a
+ * percent of the true range) and ADX, the smoothed |+DI - -DI| / (+DI + -DI) x 100.
+ */
+export function dmi(
+  highs: readonly number[],
+  lows: readonly number[],
+  closes: readonly number[],
+  period = DMI_PERIOD
+): Dmi[] {
+  const up = highs.map((high, index) => (index === 0 ? null : high - highs[index - 1]))
+  const down = lows.map((low, index) => (index === 0 ? null : lows[index - 1] - low))
+  const moves = (own: (number | null)[], other: (number | null)[]) =>
+    own.map((value, index) => (value === null ? null : value > 0 && value > other[index]! ? value : 0))
+  const smooth = (values: readonly (number | null)[]) => ema(values, period, 1 / period)
+  const range = smooth(trueRanges(highs, lows, closes))
+  const directional = (values: (number | null)[]) =>
+    smooth(values).map((value, index) => (value === null ? null : range[index] ? (100 * value) / range[index]! : 0))
+  const plus = directional(moves(up, down))
+  const minus = directional(moves(down, up))
+  const adx = smooth(
+    plus.map((value, index) => {
+      if (value === null) return null
+      const total = value + minus[index]!
+      return total === 0 ? 0 : (100 * Math.abs(value - minus[index]!)) / total
+    })
+  )
+  const rounded = (value: number | null) => (value === null ? null : round(value))
+  return closes.map((_, index) => ({ plus_di: rounded(plus[index]), minus_di: rounded(minus[index]), adx: rounded(adx[index]) }))
+}
+
+/**
+ * On-balance volume from 0 at the first bar: a day's volume is added when the
+ * close rose and subtracted when it fell. Null throughout when a volume is missing.
+ */
+export function obv(closes: readonly number[], volumes: readonly (number | null)[]): (number | null)[] {
+  if (volumes.some((volume) => volume === null)) return closes.map(() => null)
+  let total = 0
+  return closes.map((close, index) => {
+    if (index > 0) total += Math.sign(close - closes[index - 1]) * volumes[index]!
+    return total
+  })
+}
+
+/**
+ * The last bar on which `fast` crossed `slow`: "golden" from below to above,
+ * "death" from above to below. Touching without crossing is not a cross. Null
+ * when there was none.
+ */
+export function lastCross(
+  fast: readonly (number | null)[],
+  slow: readonly (number | null)[]
+): { type: 'golden' | 'death'; index: number } | null {
+  let side = 0
+  let cross: { type: 'golden' | 'death'; index: number } | null = null
+  fast.forEach((value, index) => {
+    const other = slow[index]
+    if (value === null || other === null) return
+    const now = Math.sign(value - other)
+    if (now === 0) return
+    if (side !== 0 && now !== side) cross = { type: now > 0 ? 'golden' : 'death', index }
+    side = now
+  })
+  return cross
+}
+
 /**
  * The requested indicators at every daily bar, keyed in `INDICATORS` order with
  * default parameters. A missing high or low counts as the close.
  */
-export function indicatorSeries(bars: readonly DailyBar[], names: readonly Indicator[]): IndicatorValues[] {
+export function indicatorSeries(bars: readonly PriceBar[], names: readonly Indicator[]): IndicatorValues[] {
   const closes = bars.map((bar) => bar.close)
+  const highs = bars.map((bar) => bar.high ?? bar.close)
+  const lows = bars.map((bar) => bar.low ?? bar.close)
   const compute: Record<Indicator, () => readonly unknown[]> = {
     rsi: () => rsi(closes),
     macd: () => macd(closes),
-    kd: () => kd(bars.map((bar) => bar.high ?? bar.close), bars.map((bar) => bar.low ?? bar.close), closes),
+    kd: () => kd(highs, lows, closes),
     bollinger: () => bollinger(closes),
+    atr: () => atr(highs, lows, closes),
+    dmi: () => dmi(highs, lows, closes),
+    obv: () => obv(closes, bars.map((bar) => bar.volume)),
   }
   const columns = INDICATORS.filter((name) => names.includes(name)).map((name) => [name, compute[name]()] as const)
   return bars.map(

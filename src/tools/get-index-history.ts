@@ -1,7 +1,7 @@
 import type { Bar, Interval, Summary } from '../core/analysis.js'
 import { type Range, RANGES, loadSeriesWithReference, MAX_SPAN_DAYS, spanDays } from '../core/history.js'
 import { CLOSE_ONLY_INDICES, INDEX_IDS, INDEX_INFO, type IndexId, indexMonthly } from '../core/index-history.js'
-import type { Indicator } from '../core/indicators.js'
+import { type Indicator, INDICATORS } from '../core/indicators.js'
 import { type Tool, ToolError } from '../mcp/server.js'
 import {
   dailyBarProperties,
@@ -26,6 +26,9 @@ type Input = {
   indicators?: Indicator[]
 }
 
+/** OBV needs volume, which the index pages do not publish. */
+const INDEX_INDICATORS = INDICATORS.filter((name) => name !== 'obv')
+
 /** Index pages publish no volume, so those fields are dropped rather than sent as null. */
 function withoutVolume(bar: Bar) {
   const { volume: _volume, turnover: _turnover, trades: _trades, ...rest } = bar
@@ -42,7 +45,7 @@ export const getIndexHistoryTool: Tool<Input> = {
   name: 'get_index_history',
   title: 'Get market index history',
   description: [
-    'Daily OHLC history of a Taiwan headline index: TAIEX (發行量加權股價指數, TWSE), TPEX (櫃買指數, TPEx) or TAIEX_TR (發行量加權股價報酬指數, the TAIEX total return index with cash dividends reinvested, from 2003; closes only), with the same summary, moving averages and technical indicators (RSI, MACD, KD, Bollinger Bands) as get_history.',
+    'Daily OHLC history of a Taiwan headline index: TAIEX (發行量加權股價指數, TWSE), TPEX (櫃買指數, TPEx) or TAIEX_TR (發行量加權股價報酬指數, the TAIEX total return index with cash dividends reinvested, from 2003; closes only), with the same summary, moving averages and technical indicators (RSI, MACD, KD, Bollinger Bands, ATR, DMI/ADX) as get_history.',
     'Use TAIEX_TR as the benchmark for dividend-adjusted returns (get_history with adjusted, compare_stocks total returns): TAIEX itself drops on ex-dividend days.',
     `Choose a window with \`range\` (1m, 3m, 6m, 1y back from today) or \`start\`/\`end\` dates (max ${MAX_SPAN_DAYS} days; one request per month, so split longer periods into several calls).`,
     'Bars default to daily for windows up to about 3 months and weekly beyond that; pass `interval` for week, month or year bars aggregated from daily data.',
@@ -66,7 +69,7 @@ export const getIndexHistoryTool: Tool<Input> = {
         description: 'Bar size. Default: "day" up to ~3 months, else "week". Week, month and year bars aggregate daily data.',
       },
       moving_averages: movingAveragesInput,
-      indicators: indicatorsInput,
+      indicators: indicatorsInput(INDEX_INDICATORS),
     },
     additionalProperties: false,
   },
@@ -114,7 +117,7 @@ export const getIndexHistoryTool: Tool<Input> = {
     const loaded = await loadSeriesWithReference(source, span, signal, onStep)
     const result = await finishDaily(source, span, loaded, dailyOptions(input, input.interval ?? defaultDailyInterval(days)), signal)
     if (CLOSE_ONLY_INDICES.includes(id)) {
-      result.notes.push(`${id} is published as closes only: open, high and low are null, the summary high and low are closing values, and KD uses closes.`)
+      result.notes.push(`${id} is published as closes only: open, high and low are null, the summary high and low are closing values, and KD, ATR and DMI use closes.`)
     }
     if (!result.summary) {
       result.notes.push(`No trading days between ${span.start} and ${span.end}; the window may have only holidays, or today's close is not published yet.`)

@@ -1,6 +1,8 @@
+import { readFileSync } from 'node:fs'
+
 import { buildBars } from '../src/core/analysis.js'
 import { type DailyBar, resetHistoryCache } from '../src/core/history.js'
-import { bollinger, indicatorSeries, kd, macd, rsi } from '../src/core/indicators.js'
+import { atr, bollinger, dmi, INDICATORS, indicatorSeries, kd, lastCross, macd, obv, rsi } from '../src/core/indicators.js'
 import { resetSecurityCache } from '../src/core/securities.js'
 import { type JsonSchema, validate } from '../src/mcp/schema.js'
 import { getHistoryTool } from '../src/tools/get-history.js'
@@ -128,6 +130,72 @@ describe('indicator bars', () => {
   })
 })
 
+describe('atr', () => {
+  it('seeds with the mean of the first true ranges, then smooths like Wilder', () => {
+    // True ranges from day 2: gap up 14 - 10 = 4, 15 - 13 = 2, gap down 14 - 8 = 6.
+    // Period 2: (4 + 2) / 2 = 3, then (3 + 6) / 2 = 4.5.
+    expect(atr([11, 14, 15, 10], [9, 12, 13, 8], [10, 13, 14, 9], 2)).toEqual([null, null, 3, 4.5])
+  })
+})
+
+describe('dmi', () => {
+  it('is all +DI and full strength in a steady rise, and the mirror image in a fall', () => {
+    // Each day the range moves up 1 and spans 2, so +DM / TR = 1 / 2.
+    const rise = Array.from({ length: 10 }, (_, index) => 10 + index)
+    const up = dmi(rise.map((value) => value + 1), rise.map((value) => value - 1), rise, 3)
+    expect(up[2]).toEqual({ plus_di: null, minus_di: null, adx: null })
+    expect(up[3]).toEqual({ plus_di: 50, minus_di: 0, adx: null })
+    expect(up[5]).toEqual({ plus_di: 50, minus_di: 0, adx: 100 })
+    const fall = [...rise].reverse()
+    expect(dmi(fall.map((value) => value + 1), fall.map((value) => value - 1), fall, 3).at(-1)).toEqual({ plus_di: 0, minus_di: 50, adx: 100 })
+  })
+
+  it('is zero, not an error, when the price never moves', () => {
+    expect(dmi([5, 5, 5, 5], [5, 5, 5, 5], [5, 5, 5, 5], 2).at(-1)).toEqual({ plus_di: 0, minus_di: 0, adx: 0 })
+  })
+})
+
+describe('obv', () => {
+  it('adds volume on a rise, subtracts it on a fall and ignores an unchanged close', () => {
+    expect(obv([10, 11, 11, 9], [100, 20, 30, 50])).toEqual([0, 20, 20, -30])
+    expect(obv([10, 11], [100, null])).toEqual([null, null])
+  })
+})
+
+describe('lastCross', () => {
+  it('finds the latest change of side, and does not count a touch', () => {
+    expect(lastCross([1, 3, 1, 3], [2, 2, 2, 2])).toEqual({ type: 'golden', index: 3 })
+    expect(lastCross([null, 3, 2, 3], [2, 2, 2, 2])).toBeNull()
+    // Below, level, then above: the cross is the day it gets above.
+    expect(lastCross([1, 2, 3, 4], [2, 2, 2, 2])).toEqual({ type: 'golden', index: 2 })
+  })
+})
+
+/** Bars are [date, high, low, close, volume]. */
+const golden = JSON.parse(readFileSync(new URL('./data/indicators-2330.json', import.meta.url), 'utf8')) as {
+  bars: [string, number, number, number, number][]
+  reference: ({ date: string } & Record<string, number>)[]
+}
+
+describe('indicators against TA-Lib', () => {
+  it('match on 200 real days of 2330', () => {
+    const bars = golden.bars.map(([date, high, low, close, volume]) =>
+      bar(date, close, { high, low, volume })
+    )
+    const ours = indicatorSeries(bars, INDICATORS)
+    for (const { date, ...expected } of golden.reference) {
+      const { rsi, macd, bollinger, atr, dmi, obv } = ours[bars.findIndex((entry) => entry.date === date)]
+      const values: Record<string, number | null | undefined> = { rsi, ...macd, ...bollinger, atr, ...dmi, obv }
+      delete values.macd
+      for (const [name, reference] of Object.entries(expected)) {
+        const value = name === 'macd' ? macd!.macd : values[name]
+        // Ours are rounded to 2 or 4 decimals.
+        expect(Math.abs(value! - reference), `${date} ${name}`).toBeLessThan(0.0051)
+      }
+    }
+  })
+})
+
 describe('get_history indicators', () => {
   const context = { signal: new AbortController().signal }
 
@@ -163,6 +231,17 @@ describe('get_history indicators', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.unstubAllGlobals()
+  })
+
+  it('fills the 240-day average, ATR, DMI and OBV from the first bar', async () => {
+    const { calls } = stubFetch({ 'openapi.tdcc.com.tw': () => tdccRecords, 'www.twse.com.tw': twseRoute })
+    const result = await getHistoryTool.run({ symbol: '2330', start: '2026-11-02', moving_averages: [240], indicators: ['atr', 'dmi', 'obv'] }, context)
+    const [first] = result.bars as { moving_averages: { ma240: number | null }; indicators: Record<string, unknown> }[]
+    expect(first.moving_averages.ma240).not.toBeNull()
+    expect(first.indicators).toEqual({ atr: expect.any(Number), dmi: { plus_di: expect.any(Number), minus_di: expect.any(Number), adx: expect.any(Number) }, obv: expect.any(Number) })
+    expect(validate(getHistoryTool.outputSchema as JsonSchema, result, 'result')).toEqual([])
+    // 240 trading days before November 2026 reach into late 2025.
+    expect(calls.filter((url) => url.pathname.endsWith('/STOCK_DAY')).map((url) => url.searchParams.get('date')).sort()[0]! <= '20251201').toBe(true)
   })
 
   it('loads enough earlier months for MACD to settle and returns values from the first bar', async () => {
@@ -202,8 +281,8 @@ describe('get_history indicators', () => {
   })
 
   it('accepts only known indicator names', () => {
-    expect(validate(getHistoryTool.inputSchema, { symbol: '2330', indicators: ['rsi', 'atr'] })).toEqual([
-      'arguments.indicators[1] must be one of: rsi, macd, kd, bollinger',
+    expect(validate(getHistoryTool.inputSchema, { symbol: '2330', indicators: ['rsi', 'vwap'] })).toEqual([
+      'arguments.indicators[1] must be one of: rsi, macd, kd, bollinger, atr, dmi, obv',
     ])
   })
 

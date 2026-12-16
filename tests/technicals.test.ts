@@ -1,6 +1,7 @@
 import { resetDailyQuotesCache } from '../src/core/daily-quotes.js'
 import { rsi } from '../src/core/indicators.js'
-import { type TechnicalBar, technicals } from '../src/core/technicals.js'
+import { resetMarketBarsCache } from '../src/core/market-bars.js'
+import { signalsOf, type TechnicalBar, technicals } from '../src/core/technicals.js'
 import { screenStocksTool } from '../src/tools/screen-stocks.js'
 import { shareTable, splitTable, stubFetch } from './fixtures.js'
 
@@ -51,6 +52,48 @@ describe('technicals', () => {
     expect(screened).toBeLessThan(60)
     expect(Math.abs(screened - history)).toBeLessThan(1)
   })
+
+  it('needs 60 and 240 days for the long windows', () => {
+    // Newest first: 440 falling back by 1 a day to 201.
+    const closes = Array.from({ length: 240 }, (_, index) => 440 - index)
+    expect(technicals(bars(closes))).toMatchObject({
+      ma60_gap: round((440 / 410.5 - 1) * 100),
+      ma240_gap: round((440 / 320.5 - 1) * 100),
+      from_240d_high: round((440 / 441 - 1) * 100),
+      from_240d_low: round((440 / 200 - 1) * 100),
+    })
+    const short = technicals(bars(closes.slice(0, 239)))
+    expect(short).toHaveProperty('ma60_gap')
+    for (const metric of ['ma240_gap', 'from_240d_high', 'from_240d_low']) expect(short).not.toHaveProperty(metric)
+    expect(technicals(bars(closes.slice(0, 59)))).not.toHaveProperty('ma60_gap')
+  })
+})
+
+describe('signalsOf', () => {
+  const newestFirst = (oldestFirst: number[]) => bars([...oldestFirst].reverse())
+
+  it('reads the order of the averages once there are 60 days', () => {
+    const rise = Array.from({ length: 60 }, (_, index) => 100 + index)
+    expect([...signalsOf(newestFirst(rise))]).toEqual(['ma_bullish'])
+    expect([...signalsOf(newestFirst([...rise].reverse()))]).toEqual(['ma_bearish'])
+    expect(signalsOf(newestFirst(rise.slice(1))).size).toBe(0)
+    expect(signalsOf([]).size).toBe(0)
+  })
+
+  it('reports a cross only on the day it happens', () => {
+    // Falling ever faster, then rising: K turns up through D at once, MACD through its signal a little later.
+    const closes = Array.from({ length: 90 }, (_, index) => 800 - index - index ** 2 / 40)
+    const golden: Record<string, number[]> = { kd_golden_cross: [], macd_golden_cross: [] }
+    for (let day = 1; day <= 10; day += 1) {
+      closes.push(closes.at(-1)! + 10)
+      const signals = signalsOf(newestFirst(closes))
+      for (const name of ['kd_golden_cross', 'macd_golden_cross'] as const) if (signals.has(name)) golden[name].push(day)
+      expect(signals.has('kd_death_cross') || signals.has('macd_death_cross')).toBe(false)
+    }
+    expect(golden.kd_golden_cross).toEqual([1])
+    expect(golden.macd_golden_cross).toHaveLength(1)
+    expect(golden.macd_golden_cross[0]).toBeGreaterThan(1)
+  })
 })
 
 describe('screen_stocks with technical metrics', () => {
@@ -72,6 +115,7 @@ describe('screen_stocks with technical metrics', () => {
 
   beforeEach(() => {
     resetDailyQuotesCache()
+    resetMarketBarsCache()
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-11-26T08:00:00Z')) // Thursday 16:00 Taipei
   })
@@ -108,6 +152,119 @@ describe('screen_stocks with technical metrics', () => {
     expect(calls.filter((url) => url.pathname.endsWith('/MI_INDEX')).map((url) => url.searchParams.get('date'))).toEqual(DAYS)
     expect(calls.filter((url) => url.pathname.endsWith('/dailyQuotes'))).toHaveLength(6)
     expect(progress).toHaveBeenCalled()
+  })
+
+  describe('over long windows', () => {
+    const WEEKDAYS = Array.from({ length: 400 }, (_, back) => new Date(Date.UTC(2026, 10, 26 - back)))
+      .filter((day) => day.getUTCDay() % 6 !== 0)
+      .map((day) => day.toISOString().slice(0, 10).replaceAll('-', ''))
+    const HOLIDAY = '20260925'
+    const SKIPPED = '20261020'
+    const DAYS_OPEN = WEEKDAYS.filter((day) => day !== HOLIDAY)
+    // 2330 and 6488 rise 1 a day and 2303 falls; 2330 does not trade on SKIPPED; 030156 is a warrant.
+    const markets = {
+      'www.twse.com.tw': (url: URL) => {
+        const date = url.searchParams.get('date')!
+        const age = DAYS_OPEN.indexOf(date)
+        if (age < 0) return { stat: '很抱歉，沒有符合條件的資料!' }
+        const rows = [twseQuote('2303', 100 + age, 1000), twseQuote('030156', 5, 1000)]
+        if (date !== SKIPPED) rows.push(twseQuote('2330', 1000 - age, 1000))
+        return { stat: 'OK', date, tables: [{ title: '每日收盤行情(全部)', data: rows }] }
+      },
+      'www.tpex.org.tw': (url: URL) => {
+        const date = url.searchParams.get('date')!.replaceAll('/', '')
+        return { date, stat: 'ok', tables: [{ title: '上櫃股票行情', fields: TPEX_FIELDS, data: [tpexQuote('6488', 500 - DAYS_OPEN.indexOf(date), 1000)] }] }
+      },
+    }
+    const requested = (calls: URL[], path: string) => calls.filter((url) => url.pathname.endsWith(path)).map((url) => url.searchParams.get('date')!.replaceAll('/', ''))
+
+    it('keeps the stocks on which every signal holds, also one that skipped a day', async () => {
+      const { calls } = stubFetch(markets)
+      const result = await screenStocksTool.run({ signals: ['ma_bullish'], min_ma60_gap: 1, sort_by: 'price' }, context)
+      expect((result.results as Record<string, unknown>[]).map((row) => [row.code, row.ma60_gap !== null])).toEqual([['2330', true], ['6488', true]])
+      expect(result.filters).toEqual({ ma60_gap: { min: 1 }, signals: ['ma_bullish'] })
+
+      // 60 days and 10 spare ones. Only TWSE is asked about the holiday.
+      const open = DAYS_OPEN.slice(0, 70)
+      expect(requested(calls, '/MI_INDEX').filter((day) => day !== HOLIDAY)).toEqual(open)
+      expect(requested(calls, '/dailyQuotes').sort()).toEqual([...open].sort())
+
+      const bearish = await screenStocksTool.run({ signals: ['ma_bearish'] }, context)
+      expect((bearish.results as Record<string, unknown>[]).map((row) => row.code)).toEqual(['2303'])
+      expect((await screenStocksTool.run({ signals: ['ma_bullish', 'ma_bearish'] }, context)).matched).toBe(0)
+    })
+
+    it('answers a year that takes too long with how far it got, and goes on from there', async () => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+      vi.setSystemTime(new Date('2026-11-26T08:00:00Z'))
+      const { calls } = stubFetch(markets)
+      const answer = globalThis.fetch
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      // The 101st trading day does not answer until released.
+      vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+        if (url.includes(`date=${DAYS_OPEN[100]}`)) await gate
+        return answer(url, init)
+      })
+      const input = { market: 'tse' as const, min_from_240d_high: -5, sort_by: 'ma240_gap' as const }
+      const first = screenStocksTool.run(input, context).catch((error: Error) => error.message)
+      await vi.waitFor(() => expect(requested(calls, '/MI_INDEX')).toContain(DAYS_OPEN[99]))
+      await vi.advanceTimersByTimeAsync(50_000)
+      expect(await first).toContain('the 250 trading days this needs: 100 ready so far')
+
+      release()
+      const result = await screenStocksTool.run(input, context)
+      expect((result.results as Record<string, unknown>[]).map((row) => row.code)).toEqual(['2330'])
+      // Nothing was asked for twice.
+      const days = requested(calls, '/MI_INDEX')
+      expect(new Set(days).size).toBe(days.length)
+      expect(days.filter((day) => day !== HOLIDAY)).toHaveLength(250)
+    })
+
+    it('keeps restating splits when another call waiting for the same day is cancelled', async () => {
+      // 2330 resumed at a quarter of its price on DAYS_OPEN[10], which the stub's prices do not show: earlier ones are scaled.
+      const split = DAYS_OPEN[10]
+      stubFetch(markets, (url) =>
+        shareTable(url) === 'TWTCAU'
+          ? splitTable([[`115/${split.slice(4, 6)}/${split.slice(6)}`, '2330', '台積電', '分割', '1,000.00', '250.00']])
+          : { stat: 'OK', fields: [], data: [] }
+      )
+      const answer = globalThis.fetch
+      let held = false
+      vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+        init?.signal?.throwIfAborted()
+        if (!held && requested([new URL(url)], '/dailyQuotes')[0] === DAYS_OPEN[5]) {
+          held = true
+          await new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal!.reason)))
+        }
+        return answer(url, init)
+      })
+      const controller = new AbortController()
+      const input = { sort_by: 'return_20d' as const }
+      const cancelled = screenStocksTool.run(input, { signal: controller.signal }).catch((error: Error) => error.message)
+      await vi.waitFor(() => expect(held).toBe(true))
+      const other = screenStocksTool.run(input, context)
+      // Long enough for both to load everything else and wait for that day.
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      controller.abort(new Error('cancelled by the user'))
+      expect(await cancelled).toBe('cancelled by the user')
+
+      const result = await other
+      const row = (result.results as Record<string, unknown>[]).find(({ code }) => code === '2330')!
+      // 21 closes of its own back: it did not trade on SKIPPED, which is older than that.
+      expect(row.return_20d).toBe(round((1000 / ((1000 - 20) * 0.25) - 1) * 100))
+      expect((result.notes as string[]).join(' ')).not.toContain('Could not check for splits')
+    })
+
+    it('does not load a year of warrants', async () => {
+      stubFetch(markets)
+      await expect(screenStocksTool.run({ types: ['warrant'], min_ma240_gap: 0 }, context)).rejects.toThrow('do not cover warrants')
+      // Shorter windows do, from the full quotes.
+      const result = await screenStocksTool.run({ market: 'tse', types: ['warrant'], max_ma60_gap: 0 }, context)
+      expect(result.results).toEqual([expect.objectContaining({ code: '030156', ma60_gap: 0 })])
+    })
   })
 
   it('restates prices before a split and leaves volume_ratio out, then says so', async () => {

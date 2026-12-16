@@ -1,5 +1,6 @@
 import { resetHistoryCache } from '../src/core/history.js'
 import { indexHistoryUrl, parseIndexHistory } from '../src/core/index-history.js'
+import { type JsonSchema, validate } from '../src/mcp/schema.js'
 import { getIndexHistoryTool } from '../src/tools/get-index-history.js'
 import { tools } from '../src/tools/index.js'
 import { stubFetch } from './fixtures.js'
@@ -119,6 +120,12 @@ describe('get_index_history', () => {
       reference_date: '2026-10-30', reference_close: 40_300.5, change: 960, change_percent: 2.38,
       high: { price: 41_310.5, date: TODAY }, low: { price: 40_870.5, date: '2026-11-02' },
     })
+  })
+
+  it('offers every indicator but obv, as an index has no volume here', () => {
+    const problems = (indicators: string[]) => validate(getIndexHistoryTool.inputSchema as JsonSchema, { indicators })
+    expect(problems(['rsi', 'macd', 'kd', 'bollinger', 'atr', 'dmi'])).toEqual([])
+    expect(problems(['obv'])).toEqual([expect.stringContaining('must be one of')])
   })
 
   it('warms up indicators on earlier months and aggregates longer bars', async () => {

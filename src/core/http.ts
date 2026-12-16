@@ -22,27 +22,34 @@ const MAX_RETRY_DELAY_MS = 2_000
  * - 200 ms between request starts per host, so a burst is at most 5 starts a
  *   second. Sequential loaders are barely affected: history.ts already waits
  *   250 ms after each monthly response, and a tool call makes 1-4 requests.
+ * - 100 request starts per host in any 60 s. A long load at the gap alone was
+ *   refused: www.twse.com.tw answered HTTP 307 after 161 requests in 46 s, and
+ *   was back 30 s later (2026-12-16).
  */
 const MAX_CONCURRENT_PER_HOST = 2
 const MIN_START_GAP_MS = 200
+const MAX_STARTS_PER_MINUTE = 100
 
 export type HostLimiterOptions = {
   /** Requests in flight at once to one host. */
   maxConcurrent?: number
   /** Minimum time between the starts of two requests to one host, in ms. */
   minGapMs?: number
+  /** Request starts to one host in any 60 s. */
+  maxPerMinute?: number
   /** Monotonic clock in ms. Defaults to performance.now(), which fake Date timers leave alone. */
   now?: () => number
   /** Waits `delayMs`; should reject when `signal` aborts. */
   sleep?: (delayMs: number, signal?: AbortSignal) => Promise<void>
 }
 
-type HostQueue = { active: number; nextStartAt: number; waiting: (() => void)[] }
+type HostQueue = { active: number; nextStartAt: number; waiting: (() => void)[]; /** The latest maxPerMinute starts, oldest first. */ starts: number[] }
 
-/** One FIFO queue per hostname, with a concurrency cap and a minimum gap between starts. */
+/** One FIFO queue per hostname, with a concurrency cap, a minimum gap between starts and a cap on starts a minute. */
 export class HostLimiter {
   readonly maxConcurrent: number
   readonly minGapMs: number
+  readonly maxPerMinute: number
   private readonly now: () => number
   private readonly sleep: (delayMs: number, signal?: AbortSignal) => Promise<void>
   private readonly hosts = new Map<string, HostQueue>()
@@ -50,14 +57,16 @@ export class HostLimiter {
   constructor(options: HostLimiterOptions = {}) {
     this.maxConcurrent = Math.max(1, Math.floor(options.maxConcurrent ?? MAX_CONCURRENT_PER_HOST))
     this.minGapMs = Math.max(0, options.minGapMs ?? MIN_START_GAP_MS)
+    this.maxPerMinute = Math.max(1, Math.floor(options.maxPerMinute ?? MAX_STARTS_PER_MINUTE))
     this.now = options.now ?? (() => performance.now())
     this.sleep = options.sleep ?? ((delayMs, signal) => delay(delayMs, undefined, { signal }))
   }
 
   /**
-   * Resolves once `host` has a free slot and the gap since the previous start has
-   * passed, with a function that frees the slot. If `signal` aborts first, the
-   * request leaves the queue and this rejects with `signal.reason`.
+   * Resolves once `host` has a free slot, the gap since the previous start has
+   * passed and the last 60 s have room for one more, with a function that frees
+   * the slot. If `signal` aborts first, the request leaves the queue and this
+   * rejects with `signal.reason`.
    */
   async acquire(host: string, signal?: AbortSignal): Promise<() => void> {
     signal?.throwIfAborted()
@@ -76,7 +85,9 @@ export class HostLimiter {
     }
     try {
       const now = this.now()
-      const startAt = Math.max(now, queue.nextStartAt)
+      const full = queue.starts.length >= this.maxPerMinute
+      const startAt = Math.max(now, queue.nextStartAt, full ? queue.starts.shift()! + 60_000 : now)
+      queue.starts.push(startAt)
       queue.nextStartAt = startAt + this.minGapMs
       if (startAt > now) await this.sleep(startAt - now, signal)
       signal?.throwIfAborted()
@@ -97,7 +108,7 @@ export class HostLimiter {
   private queueFor(host: string): HostQueue {
     let queue = this.hosts.get(host)
     if (!queue) {
-      queue = { active: 0, nextStartAt: Number.NEGATIVE_INFINITY, waiting: [] }
+      queue = { active: 0, nextStartAt: Number.NEGATIVE_INFINITY, waiting: [], starts: [] }
       this.hosts.set(host, queue)
     }
     return queue
@@ -175,7 +186,7 @@ export class RequestPacer {
 
 export class HttpStatusError extends Error {
   constructor(readonly status: number) {
-    super(`HTTP ${status}`)
+    super(status === 307 ? 'HTTP 307 (the exchange refuses requests for a while after too many; wait a minute, then retry)' : `HTTP ${status}`)
     this.name = 'HttpStatusError'
   }
 }
