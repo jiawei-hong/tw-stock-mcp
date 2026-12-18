@@ -9,6 +9,7 @@ import { ALIGNMENT_PERIODS, analyseDaily, analyseWeekly, relativeStrength, stren
 import { type Tool, ToolError } from '../mcp/server.js'
 import { endInput } from './get-history.js'
 import { describeUnresolved } from './shared.js'
+import { technicalProperties } from './technical-metrics-schema.js'
 
 type Input = { symbol: string; market?: Market; date?: string; adjusted?: boolean }
 
@@ -72,6 +73,7 @@ export const getTechnicalAnalysisTool: Tool<Input> = {
   description: [
     'The technical state of one Taiwan stock or ETF (TWSE or TPEx) at its latest close, already worked out, so there is no need to load bars and compute it.',
     'Daily: moving averages 5/10/20/60/120/240 (週線 to 年線) with the close\'s distance (乖離率) and direction, their alignment (多頭排列 / 空頭排列), RSI, KD and MACD with their last golden or death cross, DMI/ADX, Bollinger Bands, ATR, volume against its usual level, on-balance volume, 20/60/240-day highs and lows, and the change against the TAIEX.',
+    'Also on daily bars: Donchian breakouts and breakdowns (previous 20 and 60 sessions), BandWidth percentile, CMF, MFI, historical volatility, Kaufman efficiency ratio, maximum drawdown, Ichimoku cloud and Supertrend. Use screen_stocks for relative strength ranks across stocks.',
     'Weekly: RSI, KD and MACD computed on weekly bars (週 KD, 週 MACD).',
     'Prices are dividend-adjusted by default (還原股價), so an ex-dividend drop is not read as a fall; pass `adjusted: false` for prices as traded, the basis screen_stocks uses. Splits and other share changes are always accounted for.',
     'It describes the numbers and gives no buy or sell advice. Use get_history for the bars themselves, and screen_stocks to find stocks by technical conditions.',
@@ -120,6 +122,7 @@ export const getTechnicalAnalysisTool: Tool<Input> = {
             description: `Order of the ${ALIGNMENT_PERIODS.join('/')}-day averages: "bullish" (多頭排列) when each is above the next longer one, "bearish" (空頭排列) when below, else "mixed"`,
           },
           ...momentumProperties,
+          ...technicalProperties(true),
           dmi: {
             type: 'object',
             description: 'Wilder\'s DMI(14), 0-100: adx measures how strong the trend is, not its direction; plus_di above minus_di means upward moves dominate',

@@ -26,8 +26,9 @@ type Input = {
   indicators?: Indicator[]
 }
 
-/** OBV needs volume, which the index pages do not publish. */
-const INDEX_INDICATORS = INDICATORS.filter((name) => name !== 'obv')
+/** The index pages do not publish volume, and the total return index has no highs or lows. */
+const INDEX_INDICATORS = INDICATORS.filter((name) => name !== 'obv' && name !== 'cmf' && name !== 'mfi')
+const REQUIRE_RANGES: readonly Indicator[] = ['donchian20', 'donchian60', 'ichimoku', 'supertrend']
 
 /** Index pages publish no volume, so those fields are dropped rather than sent as null. */
 function withoutVolume(bar: Bar) {
@@ -45,7 +46,7 @@ export const getIndexHistoryTool: Tool<Input> = {
   name: 'get_index_history',
   title: 'Get market index history',
   description: [
-    'Daily OHLC history of a Taiwan headline index: TAIEX (發行量加權股價指數, TWSE), TPEX (櫃買指數, TPEx) or TAIEX_TR (發行量加權股價報酬指數, the TAIEX total return index with cash dividends reinvested, from 2003; closes only), with the same summary, moving averages and technical indicators (RSI, MACD, KD, Bollinger Bands, ATR, DMI/ADX) as get_history.',
+    'Daily OHLC history of a Taiwan headline index: TAIEX (發行量加權股價指數, TWSE), TPEX (櫃買指數, TPEx) or TAIEX_TR (發行量加權股價報酬指數, the TAIEX total return index with cash dividends reinvested, from 2003; closes only), with the summary, moving averages and price-based indicators of get_history. Donchian channels, Ichimoku and Supertrend need daily highs and lows and are omitted for TAIEX_TR.',
     'Use TAIEX_TR as the benchmark for dividend-adjusted returns (get_history with adjusted, compare_stocks total returns): TAIEX itself drops on ex-dividend days.',
     `Choose a window with \`range\` (1m, 3m, 6m, 1y back from today) or \`start\`/\`end\` dates (max ${MAX_SPAN_DAYS} days; one request per month, so split longer periods into several calls).`,
     'Bars default to daily for windows up to about 3 months and weekly beyond that; pass `interval` for week, month or year bars aggregated from daily data.',
@@ -115,9 +116,14 @@ export const getIndexHistoryTool: Tool<Input> = {
     const id = input.index ?? 'TAIEX'
     const source = indexMonthly(id)
     const loaded = await loadSeriesWithReference(source, span, signal, onStep)
-    const result = await finishDaily(source, span, loaded, dailyOptions(input, input.interval ?? defaultDailyInterval(days)), signal)
-    if (CLOSE_ONLY_INDICES.includes(id)) {
+    const options = dailyOptions(input, input.interval ?? defaultDailyInterval(days))
+    const closeOnly = CLOSE_ONLY_INDICES.includes(id)
+    const omitted = closeOnly ? options.indicators.filter((name) => REQUIRE_RANGES.includes(name)) : []
+    options.indicators = options.indicators.filter((name) => !omitted.includes(name))
+    const result = await finishDaily(source, span, loaded, options, signal)
+    if (closeOnly) {
       result.notes.push(`${id} is published as closes only: open, high and low are null, the summary high and low are closing values, and KD, ATR and DMI use closes.`)
+      if (omitted.length) result.notes.push(`${omitted.join(', ')} omitted because ${id} has no daily highs or lows.`)
     }
     if (!result.summary) {
       result.notes.push(`No trading days between ${span.start} and ${span.end}; the window may have only holidays, or today's close is not published yet.`)
@@ -126,7 +132,7 @@ export const getIndexHistoryTool: Tool<Input> = {
       index: id,
       name: INDEX_INFO[id].name,
       market: INDEX_INFO[id].market,
-      interval: input.interval ?? defaultDailyInterval(days),
+      interval: options.interval,
       start: span.start,
       end: span.end,
       summary: summaryWithoutVolume(result.summary),

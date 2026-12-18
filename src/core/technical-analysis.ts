@@ -1,6 +1,7 @@
 import { type Bar, buildBars, movingAverage } from './analysis.js'
 import type { DailyBar } from './history.js'
 import { atr, bollinger, dmi, kd, lastCross, macd, obv, type PriceBar, rsi } from './indicators.js'
+import { latestTechnicals } from './technical-metrics.js'
 
 /**
  * The technical state of one security on its last bar, worked out from daily
@@ -103,6 +104,7 @@ export function analyseDaily(bars: readonly DailyBar[], volumeFrom?: string) {
     moving_averages: averages,
     alignment: alignment(ALIGNMENT_PERIODS.map(valueOf)),
     ...momentum(bars, bars.map((bar) => bar.date)),
+    ...latestTechnicals(bars, volumeFrom),
     dmi: dmi(highs, lows, closes).at(-1)!,
     bollinger: {
       ...band,

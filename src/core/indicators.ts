@@ -1,15 +1,17 @@
 import type { DailyBar } from './history.js'
+import { TECHNICAL_INDICATORS, technicalSeries, type TechnicalValues } from './technical-metrics.js'
 
 export type PriceBar = Pick<DailyBar, 'high' | 'low' | 'close' | 'volume'>
 
-export const INDICATORS = ['rsi', 'macd', 'kd', 'bollinger', 'atr', 'dmi', 'obv'] as const
+const BASE_INDICATORS = ['rsi', 'macd', 'kd', 'bollinger', 'atr', 'dmi', 'obv'] as const
+export const INDICATORS = [...BASE_INDICATORS, ...TECHNICAL_INDICATORS] as const
 export type Indicator = (typeof INDICATORS)[number]
 
 export type Macd = { macd: number | null; signal: number | null; histogram: number | null }
 export type Kd = { k: number | null; d: number | null }
 export type BollingerBands = { upper: number | null; middle: number | null; lower: number | null }
 export type Dmi = { plus_di: number | null; minus_di: number | null; adx: number | null }
-export type IndicatorValues = {
+export type IndicatorValues = Partial<TechnicalValues> & {
   rsi?: number | null
   macd?: Macd
   kd?: Kd
@@ -48,6 +50,22 @@ export const INDICATOR_WARMUP: Record<Indicator, { required: number; preferred: 
   dmi: { required: 2 * DMI_PERIOD - 1, preferred: 2 * DMI_PERIOD - 1 + 90 },
   // A running total: only its changes mean anything, whatever day it starts from.
   obv: { required: 0, preferred: 0 },
+  // Price channels compare today's close to the previous N complete bars.
+  donchian20: { required: 20, preferred: 20 },
+  donchian60: { required: 60, preferred: 60 },
+  // Today's 20-day width against the previous 120 widths.
+  bandwidth_percentile: { required: 139, preferred: 139 },
+  cmf: { required: 19, preferred: 19 },
+  historical_volatility20: { required: 20, preferred: 20 },
+  historical_volatility60: { required: 60, preferred: 60 },
+  mfi: { required: 14, preferred: 14 },
+  efficiency_ratio: { required: 10, preferred: 10 },
+  max_drawdown20: { required: 19, preferred: 19 },
+  max_drawdown60: { required: 59, preferred: 59 },
+  max_drawdown240: { required: 239, preferred: 239 },
+  // Span B on today's cloud uses a 52-day window ending 26 trading days ago.
+  ichimoku: { required: 77, preferred: 77 },
+  supertrend: { required: 10, preferred: 89 },
 }
 
 const round = (value: number, digits = 2) => Math.round(value * 10 ** digits) / 10 ** digits
@@ -255,13 +273,18 @@ export function lastCross(
 
 /**
  * The requested indicators at every daily bar, keyed in `INDICATORS` order with
- * default parameters. A missing high or low counts as the close.
+ * default parameters. Only KD, ATR and DMI substitute closes for missing highs
+ * or lows. Pass dated bars when a share change affects the volume windows.
  */
-export function indicatorSeries(bars: readonly PriceBar[], names: readonly Indicator[]): IndicatorValues[] {
+export function indicatorSeries(
+  bars: readonly PriceBar[],
+  names: readonly Indicator[],
+  shareChangeDates: readonly string[] = []
+): IndicatorValues[] {
   const closes = bars.map((bar) => bar.close)
   const highs = bars.map((bar) => bar.high ?? bar.close)
   const lows = bars.map((bar) => bar.low ?? bar.close)
-  const compute: Record<Indicator, () => readonly unknown[]> = {
+  const compute: Record<(typeof BASE_INDICATORS)[number], () => readonly unknown[]> = {
     rsi: () => rsi(closes),
     macd: () => macd(closes),
     kd: () => kd(highs, lows, closes),
@@ -270,8 +293,12 @@ export function indicatorSeries(bars: readonly PriceBar[], names: readonly Indic
     dmi: () => dmi(highs, lows, closes),
     obv: () => obv(closes, bars.map((bar) => bar.volume)),
   }
-  const columns = INDICATORS.filter((name) => names.includes(name)).map((name) => [name, compute[name]()] as const)
-  return bars.map(
-    (_, index) => Object.fromEntries(columns.map(([name, values]) => [name, values[index]])) as IndicatorValues
-  )
+  const columns = BASE_INDICATORS.filter((name) => names.includes(name)).map((name) => [name, compute[name]()] as const)
+  const requested = TECHNICAL_INDICATORS.filter((name) => names.includes(name))
+  const extra = requested.length ? technicalSeries(bars, requested, shareChangeDates) : []
+  if (!columns.length && requested.length) return extra
+  return bars.map((_, index) => ({
+    ...Object.fromEntries(columns.map(([name, values]) => [name, values[index]])),
+    ...extra[index],
+  }))
 }

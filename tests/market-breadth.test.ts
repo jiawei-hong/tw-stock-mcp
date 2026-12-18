@@ -5,6 +5,7 @@ import { resetDividendsCache } from '../src/core/dividends.js'
 import { resetFundamentalsCache } from '../src/core/fundamentals.js'
 import { resetHistoryCache } from '../src/core/history.js'
 import { resetMarketBarsCache } from '../src/core/market-bars.js'
+import type { TechnicalBar } from '../src/core/technicals.js'
 import { type JsonSchema, validate } from '../src/mcp/schema.js'
 import { getMarketBreadthTool } from '../src/tools/get-market-breadth.js'
 import { shareTable, splitTable, stubFetch } from './fixtures.js'
@@ -22,7 +23,7 @@ describe('statesByDay and countBreadth', () => {
     const length = Object.values(closes)[0].length
     return weekdays(length).map((date, age) => ({
       date,
-      bars: [new Map(Object.entries(closes).flatMap(([code, list]) => {
+      bars: [new Map<string, TechnicalBar>(Object.entries(closes).flatMap(([code, list]) => {
         const close = list[length - 1 - age]
         return close === null ? [] : [[code, { close, high: close + 1, low: close - 1, volume: 1000 }] as const]
       }))],
@@ -37,7 +38,36 @@ describe('statesByDay and countBreadth', () => {
     expect(latest(days)).toEqual({
       stocks: 3, advancers: 1, decliners: 1, unchanged: 1,
       above_ma20_percent: 33.3, above_ma60_percent: 33.3, new_highs_60: 1, new_lows_60: 1,
+      // These closes only tie the previous high or low. Sixty bars still lack a full 60-day prior range.
+      donchian_20d: { eligible: 3, breakouts: 0, breakdowns: 0, breakout_percent: 0, breakdown_percent: 0 },
+      donchian_60d: { eligible: 0, breakouts: 0, breakdowns: 0, breakout_percent: null, breakdown_percent: null },
     })
+  })
+
+  it('compares closes with each prior range and uses only eligible stocks for each percentage', () => {
+    const days = market({
+      '1101': [...Array(60).fill(100), 102],
+      '1102': [...Array(60).fill(100), 98],
+      '1103': [110, ...Array(59).fill(100), 102], // The oldest high blocks only the 60-day breakout.
+      '1104': [...Array(40).fill(null), ...Array(20).fill(100), 102],
+      '1105': [...Array(41).fill(null), ...Array(19).fill(100), 98],
+    })
+    expect(latest(days)).toMatchObject({
+      donchian_20d: { eligible: 4, breakouts: 3, breakdowns: 1, breakout_percent: 75, breakdown_percent: 25 },
+      donchian_60d: { eligible: 3, breakouts: 1, breakdowns: 1, breakout_percent: 33.3, breakdown_percent: 33.3 },
+    })
+  })
+
+  it('excludes incomplete prior ranges without requiring the current high or low', () => {
+    const days = market({ '1101': [...Array(60).fill(100), 102] })
+    days[0].bars[0].set('1101', { close: 102, high: null, low: null, volume: 1000 })
+    days[40].bars[0].set('1101', { close: 100, high: null, low: 99, volume: 1000 })
+    expect(latest(days)).toMatchObject({
+      donchian_20d: { eligible: 1, breakouts: 1, breakout_percent: 100 },
+      donchian_60d: { eligible: 0, breakouts: 0, breakout_percent: null },
+    })
+    days[1].bars[0].set('1101', { close: 100, high: 101, low: null, volume: 1000 })
+    expect(latest(days).donchian_20d.eligible).toBe(0)
   })
 
   it('leaves stocks with a short history out of what needs a longer one', () => {
@@ -140,9 +170,11 @@ describe('get_market_breadth', () => {
     expect(series.at(-1)).toEqual({
       date: '2026-11-26', index_close: 20_000, stocks: 3, advancers: 1, decliners: 2, unchanged: 0,
       above_ma20_percent: 33.3, above_ma60_percent: 33.3, new_highs_60: 1, new_lows_60: 2, ad_line: -10, adr_10: 0.5,
+      donchian_20d: { eligible: 3, breakouts: 1, breakdowns: 2, breakout_percent: 33.3, breakdown_percent: 66.7 },
+      donchian_60d: { eligible: 3, breakouts: 1, breakdowns: 2, breakout_percent: 33.3, breakdown_percent: 66.7 },
     })
     // The first day returned has its ratio too, and starts the line.
-    expect(series[0]).toMatchObject({ ad_line: -1, adr_10: 0.5, index_close: 19_991 })
+    expect(series[0]).toMatchObject({ ad_line: -1, adr_10: 0.5, index_close: 19_991, donchian_60d: { eligible: 3, breakouts: 1, breakdowns: 2 } })
     expect(validate(getMarketBreadthTool.outputSchema as JsonSchema, result, 'result')).toEqual([])
     // 60 days for the average, 10 spare ones and the 9 days before the latest.
     expect(calls.filter((url) => url.pathname.endsWith('/MI_INDEX'))).toHaveLength(79)
@@ -154,9 +186,9 @@ describe('get_market_breadth', () => {
     const result = await getMarketBreadthTool.run({ days: 1, include_240d: true, by_industry: true }, context)
     expect(result.series).toEqual([expect.objectContaining({ above_ma240_percent: 33.3, new_highs_240: 1, new_lows_240: 2 })])
     // 2330 and 6488 share 半導體業 across the exchanges.
-    expect(result.industries).toEqual([
-      expect.objectContaining({ industry: '半導體業', stocks: 2, above_ma60_percent: 50, new_highs_240: 1 }),
-      expect.objectContaining({ industry: '航運業', stocks: 1, above_ma60_percent: 0 }),
+    expect(result.industries).toMatchObject([
+      { industry: '半導體業', stocks: 2, above_ma60_percent: 50, new_highs_240: 1, donchian_20d: { eligible: 2, breakout_percent: 50, breakdown_percent: 50 } },
+      { industry: '航運業', stocks: 1, above_ma60_percent: 0, donchian_60d: { eligible: 1, breakout_percent: 0, breakdown_percent: 100 } },
     ])
     expect(validate(getMarketBreadthTool.outputSchema as JsonSchema, result, 'result')).toEqual([])
   })
@@ -175,7 +207,7 @@ describe('get_market_breadth', () => {
     const tse = (age: number) => [twseQuote('2330', age === 0 ? 45 : 50)]
     stubFetch(routes({ tse, exRows: [['115年11月26日', '2330', '台積電', '50.00', '45.00', '5.00', '息']] }))
     const result = await getMarketBreadthTool.run({ market: 'tse', days: 1 }, context)
-    expect(result.series).toEqual([expect.objectContaining({ decliners: 0, unchanged: 1, new_lows_60: 0 })])
+    expect(result.series).toMatchObject([{ decliners: 0, unchanged: 1, new_lows_60: 0, donchian_60d: { eligible: 1, breakdowns: 0 } }])
   })
 
   it('leaves out days on which only one exchange has quotes, and names them', async () => {

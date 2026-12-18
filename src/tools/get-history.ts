@@ -1,4 +1,4 @@
-import type { PriceAdjustment } from '../core/adjust.js'
+import { isShareChange, type PriceAdjustment } from '../core/adjust.js'
 import { type AdjustedBars, adjustDaily, adjustmentNotes } from '../core/adjusted-bars.js'
 import { type Bar, buildBars, type Interval, type Summary, summarise } from '../core/analysis.js'
 import {
@@ -33,6 +33,7 @@ import {
 import { resolveSecurity } from '../core/resolve.js'
 import { type Tool, ToolError } from '../mcp/server.js'
 import { describeUnresolved } from './shared.js'
+import { technicalProperties } from './technical-metrics-schema.js'
 
 type Input = {
   symbol: string
@@ -103,9 +104,9 @@ export async function finishDaily(
   loaded: DailyBar[],
   { interval, periods, indicators }: DailyOptions,
   signal?: AbortSignal,
-  /** Rewrites the daily bars (warm-up months included) before anything is computed from them. */
-  adjust?: (bars: DailyBar[]) => Promise<DailyBar[]>
-): Promise<{ summary: Summary | null; bars: Bar[]; notes: string[] }> {
+  /** Restates daily prices including warm-up months, keeping volume as traded. */
+  adjust?: (bars: DailyBar[]) => Promise<AdjustedBars>
+): Promise<{ summary: Summary | null; bars: Bar[]; notes: string[]; priceBasis?: Omit<AdjustedBars, 'bars'> }> {
   let bars = loaded
   const notes: string[] = []
   const longest = periods[periods.length - 1]
@@ -132,11 +133,18 @@ export async function finishDaily(
 
   // Drop the rest of the last month first, so an event after the window does not rescale it.
   bars = bars.filter((bar) => bar.date <= span.end)
-  if (adjust && bars.length) bars = await adjust(bars)
+  let priceBasis: Omit<AdjustedBars, 'bars'> | undefined
+  if (adjust && bars.length) {
+    const { bars: restated, ...metadata } = await adjust(bars)
+    bars = restated
+    priceBasis = metadata
+  }
+  const shareChangeDates = priceBasis?.adjustments.filter(isShareChange).map((event) => event.date)
   if (source.derivesChange) bars = deriveChanges(bars)
   return {
     summary: summarise(bars, span.start),
-    bars: buildBars(bars, span.start, interval, periods, indicators),
+    bars: buildBars(bars, span.start, interval, periods, indicators, shareChangeDates),
+    priceBasis,
     notes,
   }
 }
@@ -160,6 +168,19 @@ const INDICATOR_LABELS: Record<Indicator, string> = {
   atr: 'average true range 14, Wilder',
   dmi: '+DI, -DI and ADX 14, Wilder',
   obv: 'on-balance volume',
+  donchian20: 'Donchian channel, previous 20 days',
+  donchian60: 'Donchian channel, previous 60 days',
+  bandwidth_percentile: 'Bollinger BandWidth 20, 2σ vs 120 prior widths',
+  cmf: 'Chaikin Money Flow 20',
+  historical_volatility20: 'annualized volatility of 20 daily log returns, %',
+  historical_volatility60: 'annualized volatility of 60 daily log returns, %',
+  mfi: 'Money Flow Index 14',
+  efficiency_ratio: 'Kaufman efficiency ratio 10',
+  max_drawdown20: 'maximum drawdown over 20 closes, %',
+  max_drawdown60: 'maximum drawdown over 60 closes, %',
+  max_drawdown240: 'maximum drawdown over 240 closes, %',
+  ichimoku: 'Ichimoku 9, 26, 52',
+  supertrend: 'Supertrend 10, 3',
 }
 
 /** Input schema of `indicators`, for a tool whose data supports `names`. */
@@ -266,6 +287,7 @@ export function dailyBarProperties(unit: string, volume: boolean): Record<string
               },
             }
           : {}),
+        ...technicalProperties(volume),
       },
     },
   }
@@ -311,7 +333,7 @@ export const getHistoryTool: Tool<Input> = {
   name: 'get_history',
   title: 'Get price history',
   description: [
-    'OHLCV history for one Taiwan stock or ETF (TWSE or TPEx), with a summary, optional moving averages and optional technical indicators (RSI, MACD, KD, Bollinger Bands, ATR, DMI/ADX, OBV). For the current technical state of a stock, get_technical_analysis answers in one small result.',
+    'OHLCV history for one Taiwan stock or ETF (TWSE or TPEx), with a summary, optional moving averages and technical indicators (RSI, MACD, KD, Bollinger Bands and width percentile, ATR, DMI/ADX, OBV, Donchian channels, CMF, MFI, historical volatility, efficiency ratio, maximum drawdown, Ichimoku, Supertrend). For the current technical state of a stock, use get_technical_analysis.',
     `Choose a window with \`range\` (1m, 3m, 6m, 1y, 3y, 5y, 10y back from today) or \`start\`/\`end\` dates. Day and week bars cover at most ${MAX_SPAN_DAYS} days; month and year bars cover up to ${STATISTICS_YEARS} years back from today.`,
     'Bars default to daily for windows up to about 3 months, weekly up to a year and monthly beyond; pass `interval` to override.',
     `Up to ${MAX_SPAN_DAYS} days, bars aggregate daily data, and moving averages and indicators are computed on daily data (week/month/year bars carry the value at their end_date).`,
@@ -490,16 +512,11 @@ export const getHistoryTool: Tool<Input> = {
       if (bars.length) break
     }
 
-    let adjusted: Omit<AdjustedBars, 'bars'> = { adjustments: [], later: [], dividendAdjusted: false, failures: {} }
-    const adjust = async (daily: DailyBar[]) => {
-      const { bars: rescaled, ...rest } = await adjustDaily(resolution.code, market, daily, input.adjusted ?? false, signal)
-      adjusted = rest
-      return rescaled
-    }
+    const adjust = (daily: DailyBar[]) => adjustDaily(resolution.code, market, daily, input.adjusted ?? false, signal)
     const result = await finishDaily(stockMonthly(resolution.code, market), span, bars, dailyOptions(input, interval), signal, adjust)
 
     if (!result.summary) result.notes.push(noTradingNote(span.start, span.end))
-    result.notes.push(...adjustmentNotes(adjusted))
+    if (result.priceBasis) result.notes.push(...adjustmentNotes(result.priceBasis))
     return {
       code: resolution.code,
       name: resolution.name,
@@ -510,7 +527,7 @@ export const getHistoryTool: Tool<Input> = {
       end: span.end,
       summary: result.summary,
       bars: result.bars,
-      ...adjustmentFields(input.adjusted, adjusted.dividendAdjusted, adjusted.adjustments),
+      ...adjustmentFields(input.adjusted, result.priceBasis?.dividendAdjusted ?? false, result.priceBasis?.adjustments ?? []),
       notes: result.notes,
     }
   },

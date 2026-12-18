@@ -20,7 +20,8 @@ import { INDUSTRY_NAMES, loadIndustries, resolveIndustries } from '../core/profi
 import { classifySecurity, SECURITY_TYPES, type SecurityType } from '../core/securities.js'
 import { describeShareChanges } from '../core/share-changes.js'
 import {
-  MACD_DEPTH,
+  RANK_PERIODS,
+  relativeStrengthRanks,
   type Signal,
   SIGNAL_DEPTH,
   SIGNAL_NAMES,
@@ -91,6 +92,8 @@ const FLOWS = {
 type Flow = keyof typeof FLOWS
 type FlowValues = Partial<Record<Metric, number>>
 const EXCHANGE: Record<Market, string> = { tse: 'TWSE', otc: 'TPEx' }
+/** Warrants require full quote reports, too large to keep in memory for long windows. */
+const MAX_WARRANT_DAYS = 90
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
 /**
@@ -187,8 +190,9 @@ export const screenStocksTool: Tool<Input> = {
     'Flows are in shares, so low-priced stocks rank higher than their TWD value suggests. Without `date`, a flow metric moves the default day back to the latest one whose flows are published (institutional around 15:00-16:30, margin around 21:00 Taipei).',
     '`industry` keeps only the given exchange industries (exact Chinese names such as "半導體業", from the companies\' current profiles).',
     'Technical metrics come from the last trading days\' closes, highs, lows and volumes, restated for splits, par value changes and capital reductions but not for dividends (an ex-dividend drop counts as a fall): return_5d / return_20d, ma5_gap / ma20_gap / ma60_gap / ma240_gap (% above the moving average, 週線 to 年線), rsi14 (Wilder, as in get_history), from_20d_high / from_20d_low, from_240d_high / from_240d_low (about 52 weeks) and volume_ratio (量比). For example {"min_ma20_gap": 0, "min_volume_ratio": 2} finds stocks above their 20-day average on double their usual volume, {"min_from_20d_high": 0} those at a 20-day high, {"max_rsi14": 30} oversold ones.',
-    '`signals` keeps the stocks on which every chosen condition holds on the screened day: moving averages in bullish or bearish order (多頭排列 / 空頭排列), and KD or MACD golden and death crosses, e.g. {"signals": ["ma_bullish", "kd_golden_cross"]}. MACD crosses come from 90 trading days, so about 1 in 20 differs from a chart with a longer history.',
-    'Technical screens load full-market quotes, one request per exchange and trading day, reused once loaded: at most 21 days for the short metrics, 30 for KD crosses, 55 for rsi14, 70 for ma60_gap and the moving-average order, 90 for MACD crosses, and 250 for the 240-day metrics. Those 250 take about 3 minutes the first time. A call that has not loaded its days in 50 seconds returns an error saying how many are ready; calling again continues from there.',
+    'Also filter or sort by Bollinger BandWidth percentile, CMF, MFI, efficiency ratio, historical volatility, maximum drawdown and relative strength rank. Ranks compare common stocks on both exchanges before applying any filters, including market.',
+    '`signals` requires every chosen condition on the screened day, including moving-average order (多頭排列 / 空頭排列), KD and MACD crosses, Ichimoku cloud position, Supertrend and Donchian breakouts. For example {"signals":["breakout_20d"],"min_volume_ratio":2,"min_cmf20":0} finds closes above the previous 20 highs on double volume with nonnegative CMF. MACD crosses come from 90 trading days, so about 1 in 20 differs from a chart with a longer history.',
+    'Technical screens load full-market quotes, one request per exchange and trading day, reused once loaded. Most need up to 90 days. BandWidth percentile needs 150 and the 240-day metrics need 250 (about 3 minutes the first time). These longer windows exclude warrants. A call that has not loaded its days in 50 seconds returns an error saying how many are ready. Calling again continues from there.',
   ].join(' '),
   inputSchema: {
     type: 'object',
@@ -243,7 +247,7 @@ export const screenStocksTool: Tool<Input> = {
             statement_period: { type: ['string', 'null'], description: 'Quarter of the statements used, e.g. "2026 Q3"' },
             ...flowProperties,
             ...Object.fromEntries(
-              TECHNICAL_METRIC_NAMES.map((metric) => [metric, { ...nullableNumber, description: `${TECHNICAL_METRICS[metric]}. null unless a technical metric is filtered or sorted on, or with too few trading days` }])
+              TECHNICAL_METRIC_NAMES.map((metric) => [metric, { ...nullableNumber, description: `${TECHNICAL_METRICS[metric]}. Can be null when unused or lacking data.` }])
             ),
             industry: { type: ['string', 'null'], description: 'Exchange industry (產業別); filled in only when the industry filter is used' },
           },
@@ -411,12 +415,21 @@ export const screenStocksTool: Tool<Input> = {
     const technicalValues = new Map<string, Partial<Record<TechnicalMetric, number>>>()
     /** Share changes inside the technical window, by code. */
     let restated = new Map<string, PriceAdjustment[]>()
-    const technicalUsed = TECHNICAL_METRIC_NAMES.filter((metric) => filters[metric] || sort_by === metric)
+    const technicalUsed = TECHNICAL_METRIC_NAMES.filter(uses)
+    const rankPeriods = RANK_PERIODS.filter((period) => uses(`rs_rank_${period}d`))
     const signalValues = new Map<string, Set<Signal>>()
     if (technicalUsed.length || signals.length) {
       const depth = Math.max(...technicalUsed.map((metric) => TECHNICAL_DEPTH[metric]), ...signals.map((name) => SIGNAL_DEPTH[name]))
-      if (depth > MACD_DEPTH && allowed.has('warrant')) throw new ToolError('The 240-day metrics do not cover warrants. Leave "warrant" out of types.')
-      const loaded = await loadMarketDays({ latest: { date: found.date, quotes }, market, depth, warrants: allowed.has('warrant'), begun }, { signal, progress })
+      if (depth > MAX_WARRANT_DAYS && allowed.has('warrant')) throw new ToolError('The longer technical windows do not cover warrants. Leave "warrant" out of types.')
+      // A market filter limits the result rows, never the comparison group for a rank.
+      let universe = quotes
+      if (rankPeriods.length && market) {
+        const other = market === 'tse' ? await loadTpexDaily(found.date, signal) : (await loadTwseDaily(found.date, signal))?.quotes
+        universe = [...quotes, ...(other ?? [])]
+      }
+      const loaded = await loadMarketDays({
+        latest: { date: found.date, quotes: universe }, market: rankPeriods.length ? undefined : market, depth, warrants: allowed.has('warrant'), begun,
+      }, { signal, progress })
       const { days, missing } = loaded
       restated = loaded.adjustments
       notes.push(...loaded.notes)
@@ -424,27 +437,56 @@ export const screenStocksTool: Tool<Input> = {
         const more = missing.length > 5 ? ` and ${missing.length - 5} more days` : ''
         notes.push(`TPEx quotes for ${missing.slice(0, 5).map(({ day }) => day).join(', ')}${more} unavailable (${missing[0].reason}), so TPEx technical metrics skip ${missing.length > 1 ? 'those days' : 'that day'}.`)
       }
+      const wanted = new Set(quotes.filter((quote) => allowed.has(classifySecurity(quote.code))).map((quote) => quote.code))
       const series = new Map<string, TechnicalBar[]>()
       const add = (day: string, dayBars: DayBars) => {
         for (const [code, bar] of dayBars) {
-          if (!allowed.has(classifySecurity(code))) continue
+          if (!wanted.has(code)) continue
           const bars = series.get(code) ?? []
-          const factor = factorAt(restated.get(code) ?? [], day)
-          const scale = (value: number | null) => (value === null ? null : value * factor)
-          // Volume before the change is in the old shares, so it is left out and volume_ratio with it.
-          bars.push(factor === 1 ? bar : { close: bar.close * factor, high: scale(bar.high), low: scale(bar.low), volume: null })
+          // Volume in old shares cannot be compared, even if multiple share changes cancel out in price.
+          const changes = restated.get(code)
+          if (changes?.length && day < changes.at(-1)!.date) {
+            const factor = factorAt(changes, day)
+            const scale = (value: number | null) => (value === null ? null : value * factor)
+            bars.push({ close: bar.close * factor, high: scale(bar.high), low: scale(bar.low), volume: null })
+          } else bars.push(bar)
           series.set(code, bars)
         }
       }
       for (const { date: day, bars } of days) for (const dayBars of bars) add(day, dayBars)
       for (const [code, bars] of series) {
-        if (technicalUsed.length) technicalValues.set(code, technicals(bars))
-        if (signals.length) signalValues.set(code, signalsOf(bars))
+        if (technicalUsed.length) technicalValues.set(code, technicals(bars, technicalUsed))
+        if (signals.length) signalValues.set(code, signalsOf(bars, signals))
+      }
+      // Unlike a stock's own rolling windows, rank comparisons need matching calendar endpoints.
+      for (const period of rankPeriods) {
+        const start = days[period]
+        if (!start) continue
+        const metric = `rs_rank_${period}d` as const
+        const earlier = new Map(start.bars.flatMap((bars) => [...bars]))
+        const ratios = new Map<string, number>()
+        const counts = { tse: 0, otc: 0 }
+        for (const quote of universe) {
+          const prior = earlier.get(quote.code)
+          if (!prior || classifySecurity(quote.code) !== 'stock') continue
+          const factor = factorAt(restated.get(quote.code) ?? [], start.date)
+          ratios.set(quote.code, quote.close / (prior.close * factor))
+          counts[quote.market]++
+        }
+        for (const [code, rank] of relativeStrengthRanks(ratios)) {
+          const values = technicalValues.get(code)
+          if (values) values[metric] = rank
+        }
+        notes.push(`${metric} ranks ${ratios.size} common stocks (${counts.tse} TWSE, ${counts.otc} TPEx) with closes on both ${start.date} and ${found.date} before filters. Ties share the average rank.${ratios.size === 1 ? ' A sole eligible stock ranks 50.' : ''}`)
+        if (ratios.size && (!counts.tse || !counts.otc)) {
+          notes.push(`${metric} covers only ${counts.tse ? 'TWSE' : 'TPEx'} because the other exchange has no eligible stocks on both dates.`)
+        }
       }
       notes.push(
         `Technical metrics use ${days.length} trading days of quotes, ${days.at(-1)!.date} to ${found.date}, not adjusted for dividends (splits and other share changes are restated); a stock that did not trade on a day skips it.`
       )
       if (days.length < depth) notes.push(`Only ${days.length} trading days were found, so metrics needing more are null.`)
+      if (uses('cmf20') || uses('mfi14')) notes.push('CMF and MFI are unavailable for windows spanning a split or other share change.')
     }
 
     // Industry: the company profile datasets, only when the filter is used.

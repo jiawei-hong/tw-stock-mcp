@@ -1,7 +1,8 @@
 import { resetDailyQuotesCache } from '../src/core/daily-quotes.js'
 import { rsi } from '../src/core/indicators.js'
 import { resetMarketBarsCache } from '../src/core/market-bars.js'
-import { signalsOf, type TechnicalBar, technicals } from '../src/core/technicals.js'
+import { relativeStrengthRanks, signalsOf, type TechnicalBar, technicals } from '../src/core/technicals.js'
+import { type JsonSchema, validate } from '../src/mcp/schema.js'
 import { screenStocksTool } from '../src/tools/screen-stocks.js'
 import { shareTable, splitTable, stubFetch } from './fixtures.js'
 
@@ -24,6 +25,11 @@ describe('technicals', () => {
       from_20d_high: round((120 / 121 - 1) * 100),
       from_20d_low: round((120 / 100 - 1) * 100),
       volume_ratio: 3,
+      cmf20: 0,
+      mfi14: 100,
+      efficiency_ratio_10d: 1,
+      historical_volatility_20d: 0.78,
+      max_drawdown_20d: 0,
     })
   })
 
@@ -67,6 +73,25 @@ describe('technicals', () => {
     for (const metric of ['ma240_gap', 'from_240d_high', 'from_240d_low']) expect(short).not.toHaveProperty(metric)
     expect(technicals(bars(closes.slice(0, 59)))).not.toHaveProperty('ma60_gap')
   })
+
+  it('uses chronological windows for drawdowns and computes expensive additions only on request', () => {
+    const prices = bars([80, ...Array(19).fill(100), ...Array(39).fill(125), ...Array(180).fill(160), 200])
+    const result = technicals(prices)
+    expect(result).toMatchObject({ max_drawdown_20d: -20, max_drawdown_60d: -50, max_drawdown_240d: -60, mfi14: 0 })
+    expect(result.bandwidth_percentile).toBeTypeOf('number')
+    expect(technicals(prices, ['mfi14'])).not.toHaveProperty('bandwidth_percentile')
+    expect(technicals(prices.slice(0, 139))).not.toHaveProperty('bandwidth_percentile')
+    expect(technicals(prices.slice(0, 140))).toHaveProperty('bandwidth_percentile')
+    expect(technicals(prices.slice(0, 60))).not.toHaveProperty('historical_volatility_60d')
+    expect(technicals(prices.slice(0, 61))).toHaveProperty('historical_volatility_60d')
+  })
+
+  it('shares tied return ranks and treats a lone stock as the midpoint', () => {
+    expect([...relativeStrengthRanks(new Map([['a', 0.8], ['b', 1.002], ['c', 1.00200000000001], ['d', 1.00201]]))])
+      .toEqual([['a', 0], ['b', 50], ['c', 50], ['d', 100]])
+    expect(relativeStrengthRanks(new Map([['a', 1]])).get('a')).toBe(50)
+    expect(relativeStrengthRanks(new Map()).size).toBe(0)
+  })
 })
 
 describe('signalsOf', () => {
@@ -93,6 +118,18 @@ describe('signalsOf', () => {
     expect(golden.kd_golden_cross).toEqual([1])
     expect(golden.macd_golden_cross).toHaveLength(1)
     expect(golden.macd_golden_cross[0]).toBeGreaterThan(1)
+  })
+
+  it('excludes today from the channel and compares against the displaced cloud', () => {
+    const rising = Array.from({ length: 90 }, (_, index) => 100 + index * 2)
+    const falling = [...rising].reverse()
+    expect(signalsOf(newestFirst(rising))).toEqual(new Set(['ma_bullish', 'breakout_20d', 'breakout_60d', 'above_cloud', 'supertrend_up']))
+    expect(signalsOf(newestFirst(falling))).toEqual(new Set(['ma_bearish', 'breakdown_20d', 'breakdown_60d', 'below_cloud', 'supertrend_down']))
+    expect(signalsOf(newestFirst(rising.slice(-60)))).not.toContain('breakout_60d')
+    // Ties with the prior high fail the strict test.
+    expect(signalsOf(bars([101, ...Array(20).fill(100)]))).not.toContain('breakout_20d')
+    // Price has dropped into the recent range but is still above both spans computed 26 days ago.
+    expect(signalsOf(bars([110, ...Array(25).fill(120), ...Array(52).fill(100)]))).toContain('above_cloud')
   })
 })
 
@@ -178,6 +215,61 @@ describe('screen_stocks with technical metrics', () => {
     }
     const requested = (calls: URL[], path: string) => calls.filter((url) => url.pathname.endsWith(path)).map((url) => url.searchParams.get('date')!.replaceAll('/', ''))
 
+    it('combines breakout signals with money flow, volatility and drawdown filters', async () => {
+      const { calls } = stubFetch(markets)
+      const input = {
+        signals: ['breakout_20d' as const], min_cmf20: 0, min_mfi14: 100, min_efficiency_ratio_10d: 1,
+        min_max_drawdown_20d: -1, sort_by: 'historical_volatility_20d' as const,
+      }
+      expect(validate(screenStocksTool.inputSchema, input)).toEqual([])
+      const result = await screenStocksTool.run(input, context)
+      expect(validate(screenStocksTool.outputSchema as JsonSchema, result)).toEqual([])
+      expect(result.results).toEqual(['6488', '2330'].map((code) => expect.objectContaining({ code, cmf20: 0, mfi14: 100, max_drawdown_20d: 0 })))
+      expect(requested(calls, '/dailyQuotes')).toHaveLength(21)
+      const long = await screenStocksTool.run({
+        min_bandwidth_percentile: 0, min_historical_volatility_60d: 0, max_max_drawdown_60d: -1,
+        signals: ['breakdown_60d', 'below_cloud', 'supertrend_down'],
+      }, context)
+      expect(long.results).toEqual([expect.objectContaining({ code: '2303', bandwidth_percentile: 100 })])
+      expect(requested(calls, '/dailyQuotes')).toHaveLength(150)
+    })
+
+    it('ranks across both exchanges before market, type and price filters, using exact endpoints', async () => {
+      const { calls } = stubFetch(markets)
+      const result = await screenStocksTool.run({ market: 'tse', sort_by: 'rs_rank_20d', min_price: 900, min_rs_rank_60d: 50 }, context)
+      // 6488 ranks above 2330, which ranks above 2303. The warrant never enters the universe.
+      expect(result.results).toEqual([expect.objectContaining({ code: '2330', rs_rank_20d: 50, rs_rank_60d: 50 })])
+      expect(requested(calls, '/dailyQuotes')).toHaveLength(61)
+      expect((result.notes as string[]).join(' ')).toContain('3 common stocks (2 TWSE, 1 TPEx)')
+      expect((await screenStocksTool.run({ market: 'otc', sort_by: 'rs_rank_60d' }, context)).results)
+        .toEqual([expect.objectContaining({ code: '6488', rs_rank_60d: 100 })])
+      // A missing close on the starting day cannot be replaced by an older one, even with a longer window loaded.
+      const end = DAYS_OPEN[DAYS_OPEN.indexOf(SKIPPED) - 20]
+      const earlier = await screenStocksTool.run({
+        date: `${end.slice(0, 4)}-${end.slice(4, 6)}-${end.slice(6)}`, sort_by: 'rs_rank_20d', min_ma60_gap: -100,
+      }, context)
+      expect(earlier.results).toEqual([
+        expect.objectContaining({ code: '6488', rs_rank_20d: 100 }), expect.objectContaining({ code: '2303', rs_rank_20d: 0 }),
+      ])
+    })
+
+    it('discloses a single-exchange rank when the other exchange lacks the starting day', async () => {
+      stubFetch({
+        ...markets,
+        'www.tpex.org.tw': (url: URL) => {
+          const result = markets['www.tpex.org.tw'](url)
+          if (result.date === DAYS_OPEN[20]) result.tables[0].data = []
+          return result
+        },
+      })
+      const result = await screenStocksTool.run({ sort_by: 'rs_rank_20d' }, context)
+      expect(result.results).toEqual([
+        expect.objectContaining({ code: '2330', rs_rank_20d: 100 }),
+        expect.objectContaining({ code: '2303', rs_rank_20d: 0 }),
+      ])
+      expect(result.notes).toContainEqual(expect.stringContaining('rs_rank_20d covers only TWSE'))
+    })
+
     it('keeps the stocks on which every signal holds, also one that skipped a day', async () => {
       const { calls } = stubFetch(markets)
       const result = await screenStocksTool.run({ signals: ['ma_bullish'], min_ma60_gap: 1, sort_by: 'price' }, context)
@@ -256,6 +348,11 @@ describe('screen_stocks with technical metrics', () => {
       // 21 closes of its own back: it did not trade on SKIPPED, which is older than that.
       expect(row.return_20d).toBe(round((1000 / ((1000 - 20) * 0.25) - 1) * 100))
       expect((result.notes as string[]).join(' ')).not.toContain('Could not check for splits')
+      const ranked = await screenStocksTool.run({ sort_by: 'rs_rank_20d', min_price: 900 }, context)
+      expect(ranked.results).toEqual([expect.objectContaining({ code: '2330', rs_rank_20d: 100 })])
+      for (const metric of ['cmf20', 'mfi14'] as const) {
+        expect((await screenStocksTool.run({ sort_by: metric, min_price: 900 }, context)).matched).toBe(0)
+      }
     })
 
     it('does not load a year of warrants', async () => {

@@ -122,10 +122,42 @@ describe('get_index_history', () => {
     })
   })
 
-  it('offers every indicator but obv, as an index has no volume here', () => {
+  it('offers only indicators that do not require volume', () => {
     const problems = (indicators: string[]) => validate(getIndexHistoryTool.inputSchema as JsonSchema, { indicators })
-    expect(problems(['rsi', 'macd', 'kd', 'bollinger', 'atr', 'dmi'])).toEqual([])
-    expect(problems(['obv'])).toEqual([expect.stringContaining('must be one of')])
+    expect(problems(['rsi', 'macd', 'kd', 'bollinger', 'atr', 'dmi', 'donchian20', 'ichimoku', 'supertrend'])).toEqual([])
+    for (const name of ['obv', 'cmf', 'mfi']) expect(problems([name])).toEqual([expect.stringContaining('must be one of')])
+  })
+
+  it('compares the close with the prior trading range even when the day ends below its own high', async () => {
+    stubFetch({ 'www.twse.com.tw': twseRoute })
+    const result = await getIndexHistoryTool.run({ start: '2026-11-02', indicators: ['donchian20', 'supertrend', 'ichimoku'] }, context)
+    const [first] = result.bars as Record<string, unknown>[]
+    expect(first).toMatchObject({
+      indicators: {
+        donchian20: { upper: 40_350.5, breakout: true, breakdown: false },
+        supertrend: { value: expect.any(Number) },
+        ichimoku: { span_b: expect.any(Number) },
+      },
+    })
+    expect(validate(getIndexHistoryTool.outputSchema as JsonSchema, result, 'result')).toEqual([])
+  })
+
+  it('omits range indicators for a close-only index without warming up for them', async () => {
+    const { calls } = stubFetch({
+      'www.twse.com.tw': (url) => {
+        const date = url.searchParams.get('date') ?? ''
+        const month = `${date.slice(0, 4)}-${date.slice(4, 6)}`
+        return { stat: 'OK', data: tradingDays(month).map((day) => [roc(day), points(closeOn(day))]) }
+      },
+    })
+    const result = await getIndexHistoryTool.run({
+      index: 'TAIEX_TR', start: '2026-11-02',
+      indicators: ['donchian20', 'donchian60', 'ichimoku', 'supertrend', 'historical_volatility20', 'max_drawdown20'],
+    }, context)
+    expect(requestedMonths(calls)).toEqual(['20261101', '20261001'])
+    expect(result.notes).toContainEqual(expect.stringContaining('donchian20, donchian60, ichimoku, supertrend omitted'))
+    const [first] = result.bars as Record<string, unknown>[]
+    expect(first.indicators).toEqual({ historical_volatility20: expect.any(Number), max_drawdown20: 0 })
   })
 
   it('warms up indicators on earlier months and aggregates longer bars', async () => {

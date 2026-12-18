@@ -1,12 +1,14 @@
 import { factorAt, type PriceAdjustment } from './adjust.js'
 import type { DayBars } from './market-bars.js'
 import { classifySecurity } from './securities.js'
+import { donchian } from './technical-metrics.js'
 
 /**
  * Market breadth: how many stocks take part in a move, which an index weighted
  * by market value does not show. The measures are the usual ones: advancers and
  * decliners with their running total (騰落線, ADL) and 10-day ratio (漲跌比, ADR),
- * the percentage of stocks above a moving average, and new highs and lows.
+ * the percentage of stocks above a moving average, new highs and lows, and
+ * closes outside the previous trading range.
  * Common stocks only, each counted once whatever its size.
  */
 
@@ -17,6 +19,8 @@ const EXTREMES = [60, 240] as const
 /** Days of advancers and decliners in the ratio, the usual setting in Taiwan. */
 export const ADR_DAYS = 10
 
+type ChannelState = 'breakout' | 'breakdown' | 'inside' | null
+
 /** What one stock did on one day. Null where it has too few trading days to say. */
 export type StockState = {
   /** 1 up, -1 down, 0 unchanged against its previous close. */
@@ -25,6 +29,9 @@ export type StockState = {
   above: (boolean | null)[]
   /** Whether the day set a new high or low, in the order of EXTREMES. */
   extremes: ({ high: boolean; low: boolean } | null)[]
+  /** Position of the close against the preceding 20 and 60 trading days. */
+  channel20: ChannelState
+  channel60: ChannelState
 }
 
 export type BreadthCounts = {
@@ -32,9 +39,32 @@ export type BreadthCounts = {
   advancers: number
   decliners: number
   unchanged: number
+  donchian_20d: ReturnType<typeof channelCounts>
+  donchian_60d: ReturnType<typeof channelCounts>
 } & { [K in `above_ma${(typeof AVERAGES)[number]}_percent`]?: number | null } & { [K in `new_${'highs' | 'lows'}_${(typeof EXTREMES)[number]}`]?: number }
 
-type Price = { close: number; high: number; low: number }
+type Price = { close: number; high: number | null; low: number | null }
+
+function channelState(prices: readonly Price[], period: number): ChannelState {
+  const channel = donchian(prices, period)
+  if (!channel) return null
+  return channel.breakout ? 'breakout' : channel.breakdown ? 'breakdown' : 'inside'
+}
+
+function channelCounts(states: readonly StockState[], key: 'channel20' | 'channel60') {
+  let eligible = 0
+  let breakouts = 0
+  let breakdowns = 0
+  for (const state of states) {
+    const position = state[key]
+    if (position === null) continue
+    eligible++
+    if (position === 'breakout') breakouts++
+    if (position === 'breakdown') breakdowns++
+  }
+  const percent = (count: number) => eligible ? Math.round((count * 1000) / eligible) / 10 : null
+  return { eligible, breakouts, breakdowns, breakout_percent: percent(breakouts), breakdown_percent: percent(breakdowns) }
+}
 
 /** Adjusted prices carry rounding noise near 1e-15 of their size, which must not count as a move; a tick is at least 0.1%. */
 const above = (value: number, base: number) => value > base * (1 + 1e-9)
@@ -51,8 +81,13 @@ function stateOf(prices: readonly Price[]): StockState {
     extremes: EXTREMES.map((period) => {
       if (prices.length < period) return null
       const before = prices.slice(-period, -1)
-      return { high: before.every((price) => above(high, price.high)), low: before.every((price) => above(price.low, low)) }
+      return {
+        high: before.every((price) => above(high ?? close, price.high ?? price.close)),
+        low: before.every((price) => above(price.low ?? price.close, low ?? close)),
+      }
     }),
+    channel20: channelState(prices, 20),
+    channel60: channelState(prices, 60),
   }
 }
 
@@ -73,7 +108,11 @@ export function statesByDay(
       if (classifySecurity(code) !== 'stock') continue
       const factor = factorAt(adjustments.get(code) ?? [], date)
       const prices = series.get(code) ?? []
-      prices.push({ close: bar.close * factor, high: (bar.high ?? bar.close) * factor, low: (bar.low ?? bar.close) * factor })
+      prices.push({
+        close: bar.close * factor,
+        high: bar.high === null ? null : bar.high * factor,
+        low: bar.low === null ? null : bar.low * factor,
+      })
       series.set(code, prices)
       if (index >= days.length - count) states.set(code, stateOf(prices))
     }
@@ -86,7 +125,10 @@ export function statesByDay(
 export function countBreadth(states: Iterable<StockState>, year: boolean): BreadthCounts {
   const all = [...states]
   const moved = (direction: number) => all.filter((state) => state.direction === direction).length
-  const counts: BreadthCounts = { stocks: all.length, advancers: moved(1), decliners: moved(-1), unchanged: moved(0) }
+  const counts: BreadthCounts = {
+    stocks: all.length, advancers: moved(1), decliners: moved(-1), unchanged: moved(0),
+    donchian_20d: channelCounts(all, 'channel20'), donchian_60d: channelCounts(all, 'channel60'),
+  }
   AVERAGES.forEach((period, index) => {
     if (period === 240 && !year) return
     const known = all.filter((state) => state.above[index] !== null)

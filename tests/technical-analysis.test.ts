@@ -159,6 +159,15 @@ describe('get_technical_analysis', () => {
 
     expect(result).toMatchObject({ code: '2330', market: 'tse', date: '2026-11-13', close: 999, change_percent: 0.1, adjusted: true })
     expect(result.daily).toMatchObject({ alignment: 'bullish', moving_averages: expect.arrayContaining([expect.objectContaining({ period: 240, value: 879.5 })]) })
+    expect(result.daily).toMatchObject({
+      donchian20: { upper: 999, lower: 978, breakout: false, breakdown: false },
+      donchian60: { upper: 999, lower: 938 },
+      bandwidth_percentile: 0, efficiency_ratio: 1, cmf: 0, mfi: 100,
+      historical_volatility20: expect.any(Number), historical_volatility60: expect.any(Number),
+      max_drawdown20: 0, max_drawdown60: 0, max_drawdown240: 0,
+      ichimoku: { conversion: 995, base: 986.5, span_b: 947.5, lagging: 999 },
+      supertrend: { direction: 'up', value: 993 },
+    })
     expect(result.weekly).toMatchObject({ week_start: '2026-11-09', trading_days: 5, rsi: 100 })
     expect(result.relative_strength).toMatchObject({ benchmark: 'TAIEX_TR', windows: [{ days: 20 }, { days: 60 }, { days: 240 }] })
     expect(validate(getTechnicalAnalysisTool.outputSchema as JsonSchema, result, 'result')).toEqual([])
@@ -177,10 +186,12 @@ describe('get_technical_analysis', () => {
     const options = { close: (day: string) => (day < '2026-11-09' ? 100 : 90), exRows: [['115年11月09日', '2330', '台積電', '100.00', '90.00', '10.00', '息']] }
     stubFetch(routes(options))
     const adjusted = await getTechnicalAnalysisTool.run({ symbol: '2330' }, context)
+    expect(adjusted.daily).toMatchObject({ max_drawdown20: 0, historical_volatility20: 0, donchian20: { breakdown: false } })
     expect(adjusted.daily).toMatchObject({ rsi: 50, moving_averages: expect.arrayContaining([expect.objectContaining({ period: 20, value: 90, bias_percent: 0 })]) })
     expect((adjusted.notes as string[])[0]).toContain('Dividend-adjusted for 1 ex-day (2026-11-09)')
 
     const traded = await getTechnicalAnalysisTool.run({ symbol: '2330', adjusted: false }, context)
+    expect(traded.daily).toMatchObject({ max_drawdown20: -10 })
     expect(traded).toMatchObject({ adjusted: false, daily: { rsi: 0 }, relative_strength: { benchmark: 'TAIEX' } })
   })
 
@@ -191,7 +202,7 @@ describe('get_technical_analysis', () => {
         : { stat: 'OK', fields: [], data: [] }
     )
     const result = await getTechnicalAnalysisTool.run({ symbol: '2330' }, context)
-    expect(result.daily).toMatchObject({ rsi: 50, volume: { latest: 1000, ratio_5d: null, average_20d: null } })
+    expect(result.daily).toMatchObject({ rsi: 50, cmf: null, mfi: null, max_drawdown20: 0, volume: { latest: 1000, ratio_5d: null, average_20d: null } })
   })
 
   it('analyses a past date, and says when that day had no trading', async () => {

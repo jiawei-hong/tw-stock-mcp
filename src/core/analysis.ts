@@ -68,10 +68,11 @@ export function buildBars(
   start: string,
   interval: Interval,
   periods: readonly number[],
-  indicators: readonly Indicator[] = []
+  indicators: readonly Indicator[] = [],
+  shareChangeDates: readonly string[] = []
 ): Bar[] {
   const averages = periods.map((period) => movingAverage(bars, period))
-  const indicatorValues = indicators.length ? indicatorSeries(bars, indicators) : []
+  const indicatorValues = indicators.length ? indicatorSeries(bars, indicators, shareChangeDates) : []
   const daily = bars
     .map((bar, index) => ({ bar, index }))
     .filter(({ bar }) => bar.date >= start)

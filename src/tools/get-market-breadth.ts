@@ -16,6 +16,18 @@ const DEFAULT_DAYS = 10
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
 const percentAbove = (average: string) => ({ type: ['number', 'null'], description: `% of stocks closing above their ${average}, among those with enough trading days` })
+const channelSchema = (period: number) => ({
+  type: 'object',
+  description: `Closes outside the previous ${period} trading days' range (Donchian channel), excluding today's high and low. Ties stay inside.`,
+  properties: {
+    eligible: { type: 'integer', description: 'Stocks with a close today and complete highs and lows for the entire previous window' },
+    breakouts: { type: 'integer', description: 'Closed above every previous high in the window' },
+    breakdowns: { type: 'integer', description: 'Closed below every previous low in the window' },
+    breakout_percent: { type: ['number', 'null'], description: 'Breakouts as a percentage of eligible stocks, null when none are eligible' },
+    breakdown_percent: { type: ['number', 'null'], description: 'Breakdowns as a percentage of eligible stocks, null when none are eligible' },
+  },
+  required: ['eligible', 'breakouts', 'breakdowns', 'breakout_percent', 'breakdown_percent'],
+})
 const countProperties = {
   stocks: { type: 'integer', description: 'Common stocks that traded that day' },
   advancers: { type: 'integer', description: 'Closed above their previous close' },
@@ -28,6 +40,8 @@ const countProperties = {
   new_lows_60: { type: 'integer', description: 'The same for lows' },
   new_highs_240: { type: 'integer', description: 'Over 240 trading days (about 52 weeks); only with include_240d' },
   new_lows_240: { type: 'integer' },
+  donchian_20d: channelSchema(20),
+  donchian_60d: channelSchema(60),
 } as const
 
 export const getMarketBreadthTool: Tool<Input> = {
@@ -36,6 +50,7 @@ export const getMarketBreadthTool: Tool<Input> = {
   description: [
     'How many Taiwan stocks take part in the market\'s move (市場廣度), day by day. The TAIEX is weighted by market value, so a few large companies can lift it while most stocks fall; this counts every common stock once.',
     'Per trading day: advancers and decliners, their running total (騰落線, ADL) and 10-day ratio (漲跌比, ADR), the percentage of stocks above their 20 and 60-day averages, 60-day new highs and lows, and the index close to compare with. `include_240d` adds the 240-day average and new highs and lows over about 52 weeks; `by_industry` adds the latest day per industry (類股).',
+    'Donchian breakouts and breakdowns (突破、跌破) count closes strictly above the highest high or below the lowest low of the previous 20 or 60 trading days, with percentages among stocks with complete ranges.',
     'Prices are adjusted for dividends, splits and other share changes, so a stock going ex-dividend is not counted as falling. For the exchange\'s own count for one day, with limit-up and limit-down stocks, use get_market_overview; for the stocks behind these numbers, screen_stocks (not dividend-adjusted).',
     'It describes the numbers and gives no buy or sell advice; no level of these measures is an agreed signal.',
     `It loads full-market quotes, one request per exchange and trading day, shared with screen_stocks and reused once loaded: ${60 + SPARE_DAYS + DEFAULT_DAYS - 1} days by default, over 250 with include_240d, which takes about 3 minutes the first time. A call that has not loaded its days in 50 seconds returns an error saying how many are ready; calling again continues from there.`,
@@ -119,6 +134,7 @@ export const getMarketBreadthTool: Tool<Input> = {
     )
     const profiles = by_industry ? loadIndustries(market ? [market] : ['tse', 'otc'], signal) : null
 
+    // The 60-day channel needs 61 bars including today, using one of the spare days.
     // The ratio on the first day returned looks back ADR_DAYS days, which the averages' window always covers.
     const depth = (include_240d ? 240 : 60) + SPARE_DAYS + days - 1
     const loaded = await loadMarketDays({ latest: { date: latest, quotes }, market, depth, dividends: true, begun }, context)
@@ -133,7 +149,7 @@ export const getMarketBreadthTool: Tool<Input> = {
       notes.push(`TPEx quotes for ${left.join(', ')} unavailable (${loaded.missing[0].reason}), so ${left.length > 1 ? 'those days are' : 'that day is'} left out of series, ad_line and adr_10, and the next day compares TPEx stocks with the last close before.`)
     }
     const older = loaded.missing.length - left.length
-    if (older) notes.push(`TPEx quotes for ${older} earlier day${older > 1 ? 's' : ''} unavailable, so the averages, highs and lows of TPEx stocks skip ${older > 1 ? 'them' : 'it'}.`)
+    if (older) notes.push(`TPEx quotes for ${older} earlier day${older > 1 ? 's' : ''} unavailable, so the averages, highs, lows and channels of TPEx stocks skip ${older > 1 ? 'them' : 'it'}.`)
     const states = statesByDay(loaded.days, loaded.adjustments, counted.length).filter((day) => !incomplete.has(day.date))
     const counts = states.map((day) => ({ date: day.date, ...countBreadth(day.states.values(), include_240d) }))
     const firstDate = loaded.days[Math.min(days, loaded.days.length) - 1].date

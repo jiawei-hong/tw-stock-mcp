@@ -6,7 +6,9 @@ import { atr, bollinger, dmi, INDICATORS, indicatorSeries, kd, lastCross, macd, 
 import { resetSecurityCache } from '../src/core/securities.js'
 import { type JsonSchema, validate } from '../src/mcp/schema.js'
 import { getHistoryTool } from '../src/tools/get-history.js'
-import { stubFetch, tdccRecords } from './fixtures.js'
+import { shareTable, splitTable, stubFetch, tdccRecords } from './fixtures.js'
+
+vi.mock('node:timers/promises', () => ({ setTimeout: () => Promise.resolve() }))
 
 const bar = (date: string, close: number, extra: Partial<DailyBar> = {}): DailyBar => ({
   date, open: close, high: close + 1, low: close - 1, close, change: null, volume: 1000, turnover: close * 1000, trades: 10, ...extra,
@@ -282,8 +284,45 @@ describe('get_history indicators', () => {
 
   it('accepts only known indicator names', () => {
     expect(validate(getHistoryTool.inputSchema, { symbol: '2330', indicators: ['rsi', 'vwap'] })).toEqual([
-      'arguments.indicators[1] must be one of: rsi, macd, kd, bollinger, atr, dmi, obv',
+      `arguments.indicators[1] must be one of: ${INDICATORS.join(', ')}`,
     ])
+  })
+
+  it('warms up every requested indicator and samples the same daily values at weekly closes', async () => {
+    stubFetch({ 'openapi.tdcc.com.tw': () => tdccRecords, 'www.twse.com.tw': twseRoute })
+    const input = { symbol: '2330', start: '2026-11-02', indicators: [...INDICATORS].reverse() }
+    expect(validate(getHistoryTool.inputSchema, input)).toEqual([])
+    const daily = await getHistoryTool.run(input, context)
+    const weekly = await getHistoryTool.run({ ...input, interval: 'week' }, context)
+    type Row = { end_date: string; indicators: Record<string, unknown> }
+    const days = daily.bars as Row[]
+    expect(daily.notes).toEqual([])
+    expect(Object.keys(days[0].indicators)).toEqual(INDICATORS)
+    for (const [name, value] of Object.entries(days[0].indicators)) {
+      expect(value, name).not.toBeNull()
+      if (value && typeof value === 'object') expect(Object.values(value), name).not.toContain(null)
+    }
+    for (const week of weekly.bars as Row[]) {
+      expect(week.indicators).toEqual(days.find((day) => day.end_date === week.end_date)!.indicators)
+    }
+    expect(validate(getHistoryTool.outputSchema as JsonSchema, daily, 'result')).toEqual([])
+  })
+
+  it('suppresses only money flow windows spanning a split and reports the original volumes', async () => {
+    stubFetch(
+      { 'openapi.tdcc.com.tw': () => tdccRecords, 'www.twse.com.tw': twseRoute },
+      (url) => shareTable(url) === 'TWTCAU'
+        ? splitTable([['115/10/09', '0050', '元大台灣50', '分割', '1,000.00', '250.00']])
+        : { stat: 'OK', fields: [], data: [] }
+    )
+    const result = await getHistoryTool.run({ symbol: '0050', start: '2026-10-08', indicators: ['mfi', 'cmf', 'donchian20'] }, context)
+    const bars = result.bars as { date: string; volume: number; indicators: Record<string, unknown> }[]
+    expect(bars[0].indicators).toMatchObject({ cmf: 0.6, mfi: expect.any(Number) })
+    expect(bars[1]).toMatchObject({ date: '2026-10-09', indicators: { cmf: null, mfi: null, donchian20: expect.any(Object) } })
+    expect(bars[15].indicators).toMatchObject({ cmf: null, mfi: expect.any(Number) })
+    expect(bars[19].indicators.cmf).toBeNull()
+    expect(bars[20].indicators.cmf).toBe(0.6)
+    expect(bars.every((day) => day.volume === 41_165_068)).toBe(true)
   })
 
   it('explains null early values for a security with too little history', async () => {

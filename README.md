@@ -59,8 +59,8 @@ If the first start never finishes, npm probably cannot reach `registry.npmjs.org
 | `compare_stocks` | 2–10 stocks side by side: close, 1M/3M/1Y price return and total return (dividends reinvested), P/E, P/B, yield (for ETFs, computed from their distributions), revenue YoY, margins and foreign ownership, with the highest, lowest and median per metric. Costs the same however many stocks you compare. |
 | `search_security` | Find securities by code or name fragment. Excludes warrants and convertible bonds unless asked. |
 | `get_quote` | Near-realtime quotes for up to 50 stocks/ETFs: price, change, OHLC, limits, volume, 5-level bid/ask, status. ETFs add estimated NAV, premium/discount and previous NAV; ETNs add the issuer's estimated indicative value (指標價值) and premium. |
-| `get_history` | Daily/weekly bars for up to a year, monthly/yearly bars for up to 10 years (from exchange statistics), with a summary, and moving averages (up to 240 days) and RSI, MACD, KD, Bollinger Bands, ATR, DMI/ADX and OBV on windows up to a year. Prices before a split, par value change or capital reduction are always rescaled to the new share basis; with `adjusted: true`, they are dividend-adjusted too (還原股價) for total return. |
-| `get_technical_analysis` | The technical state of one stock at its latest close or a past date, already worked out: 5 to 240-day averages with 乖離率 and alignment (多頭/空頭排列), RSI, KD and MACD with their last cross, DMI/ADX, Bollinger Bands, ATR, volume and OBV, 20/60/240-day highs and lows, weekly RSI, KD and MACD, and strength against the TAIEX. Dividend-adjusted by default. It describes the numbers and gives no buy or sell advice. |
+| `get_history` | Daily/weekly bars for up to a year, monthly/yearly bars for up to 10 years (from exchange statistics), with a summary, and moving averages (up to 240 days) and RSI, MACD, KD, Bollinger Bands, ATR, DMI/ADX, OBV and the [additional technical indicators](#technical-indicators) on windows up to a year. Prices before a split, par value change or capital reduction are always rescaled to the new share basis; with `adjusted: true`, they are dividend-adjusted too (還原股價) for total return. |
+| `get_technical_analysis` | The technical state of one stock at its latest close or a past date, already worked out: 5 to 240-day averages with 乖離率 and alignment (多頭/空頭排列), RSI, KD and MACD with their last cross, DMI/ADX, Bollinger Bands, ATR, volume and OBV, 20/60/240-day highs and lows, [additional daily indicators](#technical-indicators), weekly RSI, KD and MACD, and strength against the TAIEX. Dividend-adjusted by default. It describes the numbers and gives no buy or sell advice. |
 | `get_fundamentals` | P/E, dividend yield, P/B; latest monthly revenue with MoM/YoY; latest income statement with EPS and margins. Optional (`include`): balance sheet with debt ratio, current ratio and ROE/ROA; dividend history with cash/stock dividends and ex-dividend dates; company profile with industry, listing and founding dates, paid-in capital, chairman, general manager and website; up to 12 quarters of history (`include: ["history"]`) with single-quarter revenue, EPS, margins, ROE, debt ratio and operating, investing and financing cash flow. ETFs, which file no statements, get their fund type, tracked index (TWSE funds), listing date, distributions and trailing 12-month yield instead. |
 | `get_revenue_history` | Monthly revenue (月營收) for up to 20 companies and 36 months back to 2016: revenue, MoM, YoY and year to date, with trailing-12-month totals, the window's highest and lowest months and the current YoY growth or decline streak. |
 | `get_announcements` | Material announcements (重大訊息) from the latest filing day on both exchanges, by company or keyword, with the full text on request. |
@@ -75,13 +75,13 @@ If the first start never finishes, npm probably cannot reach `registry.npmjs.org
 | Tool | What it does |
 | --- | --- |
 | `get_market_index` | Realtime TAIEX, TPEx index and FRMSA, with an optional intraday series. |
-| `get_index_history` | Daily TAIEX, TPEx index or TAIEX total return index (`TAIEX_TR`, 報酬指數, dividends reinvested, closes from 2003) bars for up to a year, with the same summary, moving averages and indicators as `get_history` (except OBV). |
+| `get_index_history` | Daily TAIEX, TPEx index or TAIEX total return index (`TAIEX_TR`, 報酬指數, dividends reinvested, closes from 2003) bars for up to a year, with the same summary, moving averages and indicators as `get_history` except OBV, CMF and MFI. The close-only `TAIEX_TR` also omits Donchian, Ichimoku and Supertrend. |
 | `get_market_overview` | End-of-day brief: key and sector indices with the TAIEX and Taiwan 50 total return indices, breadth, turnover, institutional net flows, and USD/TWD (TAIFEX reference rate, last ~30 days). |
-| `get_market_breadth` | How many stocks take part in a move (市場廣度), for up to 60 trading days next to the index: advancers and decliners with their running total (騰落線, ADL) and 10-day ratio (漲跌比, ADR), the percentage of stocks above their 20/60-day averages, and 60-day new highs and lows; optionally the 240-day average and highs and lows, and the latest day per industry. Adjusted for dividends. The 240-day measures load as slowly the first time as those of `screen_stocks`. |
+| `get_market_breadth` | How many stocks take part in a move (市場廣度), for up to 60 trading days next to the index: advancers and decliners with their running total (騰落線, ADL) and 10-day ratio (漲跌比, ADR), the percentage of stocks above their 20/60-day averages, 60-day new highs and lows, and 20/60-day closing breakouts and breakdowns with eligible counts and percentages; optionally the 240-day average and highs and lows, and the latest day per industry. Adjusted for dividends. The 240-day measures load as slowly the first time as those of `screen_stocks`. |
 | `get_market_movers` | Top gainers, losers, volume or turnover across both exchanges. |
 | `get_sector_performance` | Each industry (類股) over 1–10 trading days: market-cap weighted and median change, breadth, share of turnover, 三大法人 net buying in TWD and the leading stocks, for sector rotation. |
 | `get_futures_positioning` | TAIFEX positioning: 三大法人 open interest in TAIEX futures (net TX-equivalent lots, with the day's change) and TXO calls and puts, the put/call ratio, the TX near-month price and basis, and the largest traders' open interest, for up to 60 days. |
-| `screen_stocks` | Filter every stock by price, change, volume, turnover, P/E, yield, P/B, revenue growth, EPS, margins, ROE, debt ratio, industry, the day's 三大法人 net buying (foreign, trust, dealer, total) or 融資/融券 balance change, and technicals: 5/20-day return, gap to the 5/20/60/240-day average, RSI, distance from the 20/240-day high and low, volume ratio (量比), moving-average alignment, and KD and MACD crosses. The 240-day ones load 250 days of both exchanges' quotes, about 3 minutes the first time and spread over a few calls; with a disk cache later sessions take seconds. |
+| `screen_stocks` | Filter every stock by price, change, volume, turnover, P/E, yield, P/B, revenue growth, EPS, margins, ROE, debt ratio, industry, the day's 三大法人 net buying (foreign, trust, dealer, total) or 融資/融券 balance change, and technicals: 5/20-day return, gap to the 5/20/60/240-day average, RSI, distance from the 20/240-day high and low, volume ratio (量比), moving-average alignment, KD and MACD crosses, and [additional technical filters](#technical-indicators) including relative strength ranks. The 240-day ones load 250 days of both exchanges' quotes, about 3 minutes the first time and spread over a few calls; with a disk cache later sessions take seconds. |
 
 Conventions:
 
@@ -99,6 +99,39 @@ Conventions:
 - Resources `tw-stock://calendar/holidays` (market holidays) and `tw-stock://securities` (security directory, also `/tse` and `/otc`) are read-only JSON to attach as context.
 - Resource template `tw-stock://stock/{code}` attaches one stock: the same JSON as `get_stock_overview`.
 - Completion: stock codes and names autocomplete in the prompts' `symbol` and `symbols` arguments and in the template's `{code}` (`23` suggests 2330, 2317, ...; `台積` suggests 台積電).
+
+### Technical indicators
+
+Use `get_technical_analysis` for a snapshot at the latest close or a past `date`. Its `daily` fields use the same names as the `indicators` requested from `get_history`. History computes indicators on daily bars even when returning weekly or monthly bars, with each reading as of `end_date`.
+
+| Daily field or history indicator | Meaning | `screen_stocks` filter or signal |
+|---|---|---|
+| `donchian20`, `donchian60` | Highest high, lowest low and midpoint of the **previous** 20 or 60 sessions. A breakout requires a close strictly above that high. A breakdown requires a close strictly below that low. | Signals `breakout_20d`, `breakdown_20d`, `breakout_60d`, `breakdown_60d` |
+| `bandwidth_percentile` | Bollinger (20, 2) width relative to its middle band, ranked against the preceding 120 widths. Ties count half. A low percentile means unusually narrow bands. | `bandwidth_percentile` (0–100) |
+| `cmf` | Chaikin Money Flow over 20 sessions weights the close's position in each daily range by volume. A single-price day adds volume with zero directional weight. | `cmf20` (−1 to 1) |
+| `historical_volatility20`, `historical_volatility60` | Sample standard deviation of 20 or 60 close-to-close log returns, annualized with √252 and expressed as a percentage. | `historical_volatility_20d`, `historical_volatility_60d` |
+| `mfi` | Money Flow Index over 14 changes in typical price (mean of high, low and close). Unchanged prices add no flow. | `mfi14` (0–100) |
+| `efficiency_ratio` | Kaufman's absolute net move divided by the sum of the last 10 absolute moves. A flat window returns 0. | `efficiency_ratio_10d` (0–1) |
+| `max_drawdown20`, `max_drawdown60`, `max_drawdown240` | Worst percentage decline from an earlier peak within the window of closes. A 15% decline reads −15. | `max_drawdown_20d`, `max_drawdown_60d`, `max_drawdown_240d` |
+| `ichimoku` | Ichimoku (9, 26, 52). Today's cloud uses spans computed 26 sessions ago. `projected_a` and `projected_b` plot 26 sessions ahead. `lagging` is today's close plotted 26 sessions back. | Signals `above_cloud`, `below_cloud` compare the close to both current spans |
+| `supertrend` | Trailing band and direction, seeded down with Wilder ATR(10) and a multiplier of 3. The screen uses the latest 90 bars, so a longer history can give a different direction. | Signals `supertrend_up`, `supertrend_down` |
+| Cross-sectional rank (screen only) | Percentile of the 20- or 60-session return among TWSE and TPEx common stocks with closes on both dates, before any filters. The response flags single-exchange coverage. Ties share the average rank. A sole stock ranks 50. | `rs_rank_20d`, `rs_rank_60d` (0–100) |
+
+Use `min_` or `max_` with numeric fields, or pass the field name to `sort_by`. All requested `signals` must hold. This `screen_stocks` example finds stocks that closed above the previous 20 highs on at least twice their usual volume with nonnegative CMF. It sorts the results by 60-session relative strength.
+
+```json
+{
+  "signals": ["breakout_20d"],
+  "min_volume_ratio": 2,
+  "min_cmf20": 0,
+  "sort_by": "rs_rank_60d"
+}
+```
+
+- The existing `from_20d_high` and `from_20d_low` include today's range. For closing breakouts across the market or an industry, `get_market_breadth` reports `donchian_20d` and `donchian_60d` percentages among stocks with complete prior ranges.
+- Stock analysis and breadth adjust for dividends by default. Screens and default history use prices before dividend adjustment, so ex-days can appear as declines. Use `adjusted: false` in stock analysis to match the screen's price basis.
+- CMF and MFI need 20 and 15 complete bars respectively on one share basis. Missing volume, a share change inside the window or a zero denominator gives `null`. These price and volume measures do not identify actual institutional trades.
+- Rank requests load both exchanges even with a market filter. BandWidth percentile needs 140 bars and the screen loads 10 spare sessions for skipped days. Screens loading more than 90 sessions exclude warrants.
 
 ## Options
 
