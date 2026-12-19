@@ -134,7 +134,12 @@ describe('get_sector_performance', () => {
     ['20261015', 'otc', '欣雄', 39.80, 5_031_144, -11_000],
     ['20261016', 'tse', '欣雄', 40.20, 1_215_118, 3_000],
   ]
-  type Evidence = { extraStock?: boolean; shareName?: string; flowName?: string; flowDate?: string }
+  type Evidence = {
+    extraStock?: boolean; shareName?: string; flowName?: string; flowDate?: string
+    shareCopy?: 'first' | 'last' | 'same' | 'held' | 'incomplete' | 'columnFirst' | 'columnLast' | 'tableFirst' | 'tableLast'
+    shareTitle?: string
+    ownership?: (data: (string | number)[][]) => object
+  }
   function transferReports(code: string, industry: string, quotes: TransferQuote[], missingFlow?: string, evidence: Evidence = {}) {
     const [end, target, name] = quotes.at(-1)!
     const roc = '115' + end.slice(4)
@@ -154,7 +159,7 @@ describe('get_sector_performance', () => {
         quote[1] = row?.[2] ?? '元大台灣50'
         const data = [quote]
         if (tse && evidence.extraStock) data.push(Object.assign(twseQuote('1101', date === end ? 30 : 40, 30_000), { 1: '台泥' }))
-        return { date, stat: 'OK', tables: [{ fields: quoteFields[market], title: '每日收盤行情', data }] }
+        return { date, stat: 'OK', tables: [{ fields: quoteFields[market], title: tse ? '每日收盤行情' : '上櫃股票行情', data }] }
       }
       if (url.pathname.endsWith(tse ? '/T86' : '/3itrade_hedge_result.php')) {
         const trade = (tse ? t86Row : tpexInstiRow)(date === missingFlow ? '0050' : entry, row?.[5] ?? 0, 0, 0)
@@ -171,7 +176,29 @@ describe('get_sector_performance', () => {
       if (tse) {
         const data = [Object.assign(qfiis(code, evidence.shareName === undefined ? issued : 1_000_000_000), { 1: shareName })]
         if (evidence.extraStock) data.push(Object.assign(qfiis('1101', 1_000_000_000), { 1: '台泥' }))
-        return { date, stat: 'OK', fields: QFIIS_FIELDS, data }
+        if (evidence.ownership) return { date, stat: 'OK', ...evidence.ownership(structuredClone(data)) }
+        if (evidence.shareCopy?.startsWith('column')) {
+          const position = evidence.shareCopy === 'columnFirst' ? 3 : 4
+          const fields = [...QFIIS_FIELDS]
+          fields.splice(position, 0, '發行股數')
+          for (const entry of data) entry.splice(position, 0, '1,000,000,000')
+          return { date, stat: 'OK', fields, data }
+        }
+        if (evidence.shareCopy?.startsWith('table')) {
+          const table = { fields: QFIIS_FIELDS, data }
+          const copy = structuredClone(table)
+          copy.data[0][3] = '1,000,000,000'
+          return { date, stat: 'OK', tables: evidence.shareCopy === 'tableFirst' ? [copy, table] : [table, copy] }
+        }
+        if (evidence.shareCopy) {
+          const copy = structuredClone(data[0])
+          if (evidence.shareCopy === 'held') copy[5] = '10,000'
+          else if (evidence.shareCopy !== 'same') copy[3] = '1,000,000,000'
+          if (evidence.shareCopy === 'incomplete') copy[5] = '--'
+          if (evidence.shareCopy === 'first') data.unshift(copy)
+          else data.push(copy)
+        }
+        return { date, stat: 'OK', title: evidence.shareTitle, fields: QFIIS_FIELDS, data }
       }
       return { date, stat: 'ok', tables: [{ fields: QFII_FIELDS, data: [['1', code, shareName, fmt(issued), '0', '0', '0%', '0%', '100%', '']] }] }
     }
@@ -234,6 +261,175 @@ describe('get_sector_performance', () => {
       expect((await tool.run({ ...args, include_quality }, context)).industries).toMatchObject([{ weighted_change_percent: -18.55 }])
     }
     expect(calls.filter((url) => url.pathname.endsWith('MI_QFIIS'))).toHaveLength(3)
+  })
+
+  it.each(['first', 'last', 'incomplete', 'columnFirst', 'columnLast', 'tableFirst', 'tableLast'] as const)('isolates contradictory issued shares for 8908 with the copy %s and retries after correction', async (shareCopy) => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const evidence: Evidence = { extraStock: true, shareCopy }
+    const { calls } = transferReports('8908', '23', xinhung, undefined, evidence)
+    const tool = withQuality(getSectorPerformanceTool)
+    const run = (include_quality: boolean) => tool.run({ date: '2026-10-16', days: 2, sort_by: 'turnover', include_quality }, context)
+    for (const quality of [false, true]) {
+      const result = await run(quality)
+      expect(result.industries).toMatchObject([{
+        stocks: 2, median_change_percent: -11.74, turnover: 6_306_262,
+        institutional_net: { total: -317_200 }, weighted_change_percent: null,
+      }])
+      expect(result.coverage).toMatchObject([{ weighted: 1, missing_weights: ['8908'] }, {}])
+      expect(result.warnings).toContainEqual(expect.stringMatching(/MI_QFIIS.*2026-10-16.*8908.*issued_shares/))
+    }
+    evidence.shareCopy = 'same'
+    for (const quality of [true, false]) {
+      const corrected = await run(quality)
+      expect(corrected.coverage).toMatchObject([{ weighted: 2, missing_weights: [] }, {}])
+      expect(corrected.industries).toMatchObject([{ weighted_change_percent: -18.55 }])
+    }
+    expect(calls.filter((url) => url.pathname.endsWith('MI_QFIIS'))).toHaveLength(3)
+  })
+
+  it.each([
+    ['alone', 5], ['first', 5], ['last', 5], ['mixed holdings', 5], ['mixed names', 5],
+    ['alone', 4], ['first', 4], ['last', 4],
+    ['combined', 0], ['combined first', 0], ['combined last', 0], ['combined no limit', 0],
+    ['split', 0], ['split reversed', 0],
+    ['scaled subtable', '單位：（千股）'], ['scaled subtable', '單位為千股'],
+    ['scaled subtable', '單位為「千股」'], ['scaled subtable', '單位為一千股'],
+    ['scaled subtable', '單位為1千股'],
+  ] as const)(
+    'withholds the 8908 weight with conflicting shares %s (%s) until the report is corrected', async (variant, columnOrHint) => {
+      vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+      const evidence: Evidence = {
+        extraStock: true,
+        ownership(data) {
+          const [row, other] = data
+          expect(data.map((entry) => entry[0])).toEqual(['8908', '1101'])
+          expect(row[3]).toBe('324,764,524')
+          if (typeof columnOrHint === 'string') {
+            row[3] = '324,765'
+            return { tables: [
+              { fields: QFIIS_FIELDS, hints: columnOrHint, data: [row] },
+              { fields: QFIIS_FIELDS, hints: '單位：（股）', data: [other] },
+            ] }
+          }
+          row[3] = '100,000,000'
+          if (columnOrHint === 0) {
+            if (variant === 'split' || variant === 'split reversed') {
+              const rows = [
+                ['100,000,000', '80,000,000', '--', 80, '--'],
+                ['--', '--', '70,000,000', '--', 70],
+                ['--', '79,000,000', '--', 79, '--'],
+              ].map((counts) => [...row.slice(0, 3), ...counts, ...row.slice(8)])
+              if (variant === 'split reversed') rows.reverse()
+              return { fields: QFIIS_FIELDS, data: [...rows, other] }
+            }
+            row.splice(4, 4, '80,000,000', '70,000,000', 80, 70)
+            if (variant === 'combined no limit') row[8] = '--'
+            if (variant === 'combined first' || variant === 'combined last') {
+              const alternative = [...row]
+              alternative[4] = '1,000,000'
+              if (variant === 'combined first') data.push(alternative)
+              else data.unshift(alternative)
+            }
+            return { fields: QFIIS_FIELDS, data }
+          }
+          row[columnOrHint] = '200,000,000'
+          if (variant !== 'alone') {
+            const copy = [...row]
+            copy[4] = '1,000'
+            if (variant === 'mixed holdings') copy[5] = '0'
+            if (variant === 'mixed names') copy[1] = '其他公司'
+            if (variant === 'last') data.push(copy)
+            else data.unshift(copy)
+          }
+          return { fields: QFIIS_FIELDS, data }
+        },
+      }
+      const { calls } = transferReports('8908', '23', xinhung, undefined, evidence)
+      const tool = withQuality(getSectorPerformanceTool)
+      const args = { date: '2026-10-16', days: 2, sort_by: 'turnover' } as const
+      for (const [step, include_quality] of [undefined, true, true, false].entries()) {
+        if (step === 2) delete evidence.ownership
+        const result = await tool.run(include_quality === undefined ? args : { ...args, include_quality }, context)
+        expect(result.industries).toMatchObject([{
+          stocks: 2, median_change_percent: -11.74, turnover: 6_306_262,
+          institutional_net: { total: -317_200 }, weighted_change_percent: step < 2 ? null : -18.55,
+        }])
+        expect(result.coverage).toMatchObject([{
+          weighted: step < 2 ? 1 : 2, missing_weights: step < 2 ? ['8908'] : [],
+        }, {}])
+        if (step < 2) {
+          const fields = variant === 'scaled subtable' ? ['千股'] : ['issued_shares']
+          if (columnOrHint === 0) fields.push('foreign_shares.*remaining_shares.*exceed.*issued_shares')
+          if (columnOrHint === 5) fields.push('foreign_shares')
+          if (columnOrHint === 4 || columnOrHint === 5 && variant !== 'alone') fields.push('remaining_shares')
+          if (variant === 'mixed names') fields.push('name')
+          for (const field of fields) {
+            expect(result.warnings).toContainEqual(expect.stringMatching(new RegExp(`MI_QFIIS.*2026-10-16.*8908.*${field}`)))
+          }
+        }
+        expect(calls.filter((url) => url.pathname.endsWith('MI_QFIIS'))).toHaveLength([1, 2, 3, 3][step])
+      }
+    }
+  )
+
+  it.each(['under limit', 'over legal limit', 'separate pairs'])(
+    'keeps an independent 8908 denominator when amounts fit the issued shares (%s)', async (scenario) => {
+      transferReports('8908', '23', xinhung, undefined, {
+        extraStock: true,
+        ownership(data) {
+          const row = data[0]
+          row.splice(4, 5, '200,000,000', '100,000,000', 61.58, 30.79, scenario === 'over legal limit' ? 90 : 99)
+          if (scenario === 'separate pairs') {
+            const copy = [...row]
+            copy.splice(4, 4, '100,000,000', '200,000,000', 30.79, 61.58)
+            data.push(copy)
+          }
+          return { fields: QFIIS_FIELDS, data }
+        },
+      })
+      const result = await getSectorPerformanceTool.run({ date: '2026-10-16', days: 2, sort_by: 'turnover' }, context)
+      expect(result.coverage).toMatchObject([{ weighted: 2, missing_weights: [] }, {}])
+      expect(result.industries).toMatchObject([{ weighted_change_percent: -18.55 }])
+      if (scenario === 'over legal limit') expect(result.warnings).toContainEqual(expect.stringMatching(/8908.*limit_percent/))
+      if (scenario === 'under limit') expect(result.warnings).not.toContainEqual(expect.stringMatching(/MI_QFIIS.*8908/))
+    }
+  )
+
+  it('uses the verified issued shares when the other holdings fields are absent', async () => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    transferReports('8908', '23', xinhung, undefined, {
+      extraStock: true,
+      ownership(data) {
+        data[0].fill('--', 4, 10)
+        return { fields: QFIIS_FIELDS, hints: '單位：（股）', data }
+      },
+    })
+    const result = await getSectorPerformanceTool.run({ date: '2026-10-16', days: 2, sort_by: 'turnover' }, context)
+    expect(result.coverage).toMatchObject([{ weighted: 2, missing_weights: [] }, {}])
+    expect(result.industries).toMatchObject([{ weighted_change_percent: -18.55 }])
+  })
+
+  it('preserves a verified weight when the ownership rows disagree only on foreign holdings', async () => {
+    transferReports('8908', '23', xinhung, undefined, { extraStock: true, shareCopy: 'held' })
+    const result = await getSectorPerformanceTool.run({ date: '2026-10-16', days: 2, sort_by: 'turnover' }, context)
+    expect(result.coverage).toMatchObject([{ weighted: 2, missing_weights: [] }, {}])
+    expect(result.industries).toMatchObject([{ weighted_change_percent: -18.55 }])
+    expect(result.warnings).toContainEqual(expect.stringMatching(/MI_QFIIS.*2026-10-16.*8908.*foreign_shares/))
+  })
+
+  it('refuses the October 15 ownership title on October 16 while retaining the independent results', async () => {
+    const evidence = { extraStock: true, shareTitle: '115年10月15日 外資及陸資投資持股統計' }
+    const { calls } = transferReports('8908', '23', xinhung, undefined, evidence)
+    const tool = withQuality(getSectorPerformanceTool)
+    const run = (include_quality: boolean) => tool.run({ date: '2026-10-16', days: 2, sort_by: 'turnover', include_quality }, context)
+    const bad = await run(false)
+    expect(bad.industries).toMatchObject([{
+      stocks: 2, median_change_percent: -11.74, turnover: 6_306_262, institutional_net: { total: -317_200 }, weighted_change_percent: null,
+    }])
+    expect(bad.warnings).toContainEqual(expect.stringMatching(/MI_QFIIS.*1151015.*2026-10-16/))
+    evidence.shareTitle = '115年10月16日 外資及陸資投資持股統計'
+    expect((await run(true)).industries).toMatchObject([{ weighted_change_percent: -18.55 }])
+    expect(calls.filter((url) => url.pathname.endsWith('MI_QFIIS'))).toHaveLength(2)
   })
 
   it('joins a verified reverse transfer into the end date TPEx industry', async () => {
@@ -548,7 +744,7 @@ describe('get_sector_performance', () => {
         const rows = [twseQuote('2330', 100, 100), twseQuote('2603', 110, 200)]
         if (date === '20261125') {
           rows[0][8] = '--'
-          if (caseName === 'zero') rows[0][4] = rows[0][2] = '0'
+          if (caseName === 'zero') rows[0].splice(2, 9, '0', '0', '0', '--', '--', '--', '--', '', '--')
           if (caseName === 'missing row') rows.shift()
           if (caseName === 'missing amount') rows[0][4] = '--'
         }

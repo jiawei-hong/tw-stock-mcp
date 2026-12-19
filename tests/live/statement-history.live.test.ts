@@ -51,9 +51,11 @@ test.each([
   const quarter = { year: 2026, season: 3 }
   const form = { ...statementForm('tse', quarter), step: '2', co_id: code }
   const html = await getText(`${MOPS_STATEMENT_BASE}/ajax_t164sb04`, { form })
-  expect(parseCompanyIncome(html, code, quarter)).toMatchObject({
+  const report = parseCompanyIncome(html, code, quarter)
+  expect(report).toMatchObject({
     scope: 'individual', quarter: { operatingRevenue: revenue, net }, ytd: { operatingRevenue: cumulativeRevenue, net: cumulativeNet },
   })
+  if (code === '2633') expect(report).toMatchObject({ quarter: { operating: 4962858 }, ytd: { operating: 16135023 } })
 })
 
 describe.each([

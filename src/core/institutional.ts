@@ -92,7 +92,7 @@ export function parseInstitutional(data: unknown, market: Market, date?: string)
   if (!rows) return null
   const response = data as Response
   const table = response.tables?.[0]
-  checkFlowDate(market, 'institutional trading data', date, response.date, table?.date, response.title, table?.title)
+  checkFlowDate({ market, what: 'institutional trading data', date, response, tables: table ? [table] : [] })
   const count = response.total ?? table?.totalCount
   if ((date || count !== undefined) && count !== rows.length) {
     throw new Error(`Incomplete ${market} institutional table for ${date ?? response.date}: received ${rows.length}, expected ${count ?? 'unknown'}`)
@@ -138,7 +138,7 @@ export function parseSummary(data: unknown, date?: string): MarketSummary | null
   if (!rows) return null
   const response = data as Response
   const table = response.tables?.[0]
-  checkFlowDate('tse', 'the summary', date, response.date, table?.date, response.title, table?.title)
+  checkFlowDate({ market: 'tse', what: 'the summary', date, response, tables: table ? [table] : [] })
   const summary: Partial<MarketSummary> = { market: 'tse', unit: 'TWD' }
   for (const row of rows) {
     if (!Array.isArray(row)) throw new Error('Invalid institutional summary row')

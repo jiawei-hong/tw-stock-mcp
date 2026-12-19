@@ -229,8 +229,8 @@ export function parseMargin(data: unknown, market: Market, date?: string): Margi
   const stocks = stockTables[0]
   if (!stocks || !Array.isArray(stocks.data)) throw new Error('Invalid margin trading rows')
   if (!stocks.data.length) return null
-  checkFlowDate(market, 'margin data', date, response.date, stocks.date, response.title, stocks.title)
-  if (totals.length) checkFlowDate(market, 'margin summary', date, response.date, totals[0].date, totals[0].title)
+  checkFlowDate({ market, what: 'margin data', date, response, tables: [stocks] })
+  if (totals.length) checkFlowDate({ market, what: 'margin summary', date, response, tables: totals })
   if (stocks.totalCount !== undefined && stocks.totalCount !== stocks.data.length) throw new Error('Incomplete margin table')
   const asOf = date ?? marketDate(response.date)
   const rows = parseRows(stocks.data, market, asOf)
@@ -361,7 +361,7 @@ export function parseSbl(data: unknown, market: Market, date?: string): SblDay |
   const rows = market === 'tse' ? response.data : tables[0]?.data
   if (!Array.isArray(rows)) throw new Error('Invalid securities lending rows')
   if (!rows.length) return null
-  checkFlowDate(market, 'securities lending data', date, response.date, tables[0]?.date, response.title, tables[0]?.title)
+  checkFlowDate({ market, what: 'securities lending data', date, response, tables: tables.slice(0, 1) })
   const count = response.total ?? tables[0]?.totalCount
   if (count !== undefined && count !== rows.length) throw new Error('Incomplete securities lending table')
   const seen = new Set<string>()

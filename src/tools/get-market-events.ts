@@ -178,8 +178,7 @@ export const getMarketEventsTool: Tool<Input> = {
     const events = loaded.events
       .filter((event) => event.date <= to && finish(event) >= since(event))
       .filter((event) => !codes || event.code === null || codes.has(event.code))
-      .sort((left, right) => left.date.localeCompare(right.date) || (left.code ?? '').localeCompare(right.code ?? '') ||
-        (left.kind === 'holiday' && right.kind === 'holiday' ? left.name.localeCompare(right.name) || String(left.details.description).localeCompare(String(right.details.description)) : 0))
+      .sort((left, right) => left.date.localeCompare(right.date) || (left.code ?? '').localeCompare(right.code ?? ''))
 
     return {
       start: from,

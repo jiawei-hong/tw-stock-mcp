@@ -255,8 +255,8 @@ export const getSectorPerformanceTool: Tool<Input> = {
         })
       )),
       ...markets.map((target) =>
-        loadForeignOwnership(target, signal, window[0], ({ rows, date }) => {
-          for (const [code, row] of rows) {
+        loadForeignOwnership(target, signal, window[0], ({ weights, date }) => {
+          for (const [code, row] of weights) {
             if (series.get(code)?.transfer?.to === target && identityIssue(code, row.name, date, target)) return false
           }
           return true
@@ -287,7 +287,7 @@ export const getSectorPerformanceTool: Tool<Input> = {
         quote_source: target === 'tse' ? 'MI_INDEX' : 'dailyQuotes',
         flow_source: target === 'tse' ? 'T86' : '3itrade_hedge_result',
       }
-      const shares = ownership[index]?.rows
+      const shares = ownership[index]?.weights
       for (const [code, security] of series) {
         if (security.market !== target) continue
         const { rows: byDay, transfer } = security
@@ -302,10 +302,12 @@ export const getSectorPerformanceTool: Tool<Input> = {
           continue
         }
         covered.classified++
+        const conflict = ownership[index]?.conflicts.get(code)
+        if (conflict) warnings.push(conflict)
         const shareholder = shares?.get(code)
         const issue = transfer && shareholder && identityIssue(code, shareholder.name, window[0], target)
         if (issue) warnings.push(`${covered.weight_source} on ${window[0]}: ${issue}`)
-        const issued = issue ? null : shareholder?.ownership.issued_shares
+        const issued = issue ? null : shareholder?.issued_shares
         const weight = issued && issued > 0 ? issued : null
         const venueOn = (day: string) => transfer ? listedMarket(code, day, target) : target
         if (close === null || referenceClose === null) {

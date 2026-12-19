@@ -1,5 +1,7 @@
 import { type CachePolicy, isCompleteAnswer } from './disk-cache.js'
 import { type Market, marketDate, strictNumber } from './market.js'
+import { titleDate } from './report-date.js'
+import { normalizeReportText } from './report-text.js'
 
 export function flowInteger(row: unknown[], index: number, what: string): number {
   const value = strictNumber(row[index])
@@ -9,15 +11,17 @@ export function flowInteger(row: unknown[], index: number, what: string): number
   return value
 }
 
-const titleClause = /\((?:[^()]|\([^()]*\))*\)|【[^】]*】|\[[^\]]*\]|〔[^〕]*〕|[^()\[\]【】〔〕\n,;。]+/g
-const note = /備註|附註|註記|註\s*(?:\(?[0-9一二三四五六七八九十]+\)?)?\s*:|說明|\b(?:notes?|remarks?)\b/i
+const titleClause = /\((?:[^()]|\([^()]*\))*\)|【[^】]*】|\[[^\]]*\]|〔[^〕]*〕|「[^」]*」|『[^』]*』|〈[^〉]*〉|《[^》]*》|“[^”]*”|"[^"]*"|[^()\[\]【】〔〕「」『』〈〉《》“”"\n,;。]+/g
+const note = /備註|附註|註記|註\s*(?:\(?[0-9一二三四五六七八九十]+\)?)?\s*[:,、.]|說明|\b(?:notes?|remarks?)\b/i
 
 function titleDates(value: string): string[] {
-  const title = value.normalize('NFKC')
+  const title = normalizeReportText(value)
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<[^>]*>/g, ' ')
-    .replace(titleClause, (clause) => clause.split(note, 1)[0])
-  const matches = [...title.matchAll(/(?<!\d)(?:(\d{2,4})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})(?:\s*日)?|\d{7,8})(?!\d)/g)]
+    .replace(titleClause, (clause) => clause
+      .split(/(?=資料\s*日(?:\s*期)?\s*(?:[:=為係是\d]|民國|\(民國\)))/)
+      .map((part) => part.split(note, 1)[0]).join(' '))
+  const matches = [...title.matchAll(titleDate)]
   const range = (index: number) => {
     const left = matches[index]
     const right = matches[index + 1]
@@ -28,25 +32,43 @@ function titleDates(value: string): string[] {
   return matches.flatMap(([raw, year, month, day], index) => {
     if (range(index - 1) || range(index)) return []
     const after = title.slice(matches[index].index + raw.length)
-    if (/^\s*(?:起?至|到|[-~–—]|to)\s*(?:\d{1,2}\s*[月./-]\s*)?\d{1,2}(?:\s*日|(?=$|[\s,;。)】\]〕]))/i.test(after)) return []
+    if (/^\s*修正/.test(after)) return []
+    if (/^\s*(?:起?至|到|[-~–—]|to)\s*(?:\d{1,2}\s*[月./-]\s*)?\d{1,2}\s*日?\s*(?=$|[,;。)】\]〕」』〉》”"])/i.test(after)) return []
     return [year ? year.padStart(3, '0') + month.padStart(2, '0') + day.padStart(2, '0') : raw]
   })
 }
 
-export function checkFlowDate(market: Market, what: string, date: string | undefined, answered: unknown, tableDate?: unknown, ...titles: unknown[]) {
+type DatedReport = { date?: unknown; title?: unknown }
+type FlowDateCheck = {
+  market: Market
+  what: string
+  date: string | undefined
+  response: DatedReport
+  tables: DatedReport[]
+}
+
+export function flowDateIssue({ market, what, date, response, tables }: FlowDateCheck): string | undefined {
+  const answered = response.date
   const expected = date ?? marketDate(answered)
   if (!expected) return
   const label = market === 'tse' ? 'TWSE' : 'TPEx'
-  if (!answered) throw new Error(`${label} ${what} has no date for ${expected}`)
-  const dates = [answered, tableDate]
-  for (const title of titles) {
-    if (typeof title === 'string') dates.push(...titleDates(title))
-  }
-  for (const value of dates) {
-    if (value !== undefined && marketDate(value) !== expected) {
-      throw new Error(`${label} answered with ${what} for ${value} instead of ${expected}`)
+  if (!answered) return `${label} ${what} has no date for ${expected}`
+  for (const report of [response, ...tables]) {
+    const dates = [report.date]
+    if (typeof report.title === 'string') dates.push(...titleDates(report.title))
+    for (const value of dates) {
+      if (value === undefined) continue
+      const actual = marketDate(value)
+      if (actual === expected) continue
+      const reported = actual && /^\d{7}$/.test(String(value)) ? `${value} (${actual})` : value
+      return `${label} answered with ${what} for ${reported} instead of ${expected}`
     }
   }
+}
+
+export function checkFlowDate(input: FlowDateCheck) {
+  const issue = flowDateIssue(input)
+  if (issue) throw new Error(issue)
 }
 
 export function flowCachePolicy(policy: CachePolicy | undefined, parse: (data: unknown) => unknown): CachePolicy | undefined {

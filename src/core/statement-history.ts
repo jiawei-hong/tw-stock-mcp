@@ -65,22 +65,50 @@ export const quarterEnd = ({ year, season }: Quarter) => `${year}-${QUARTER_END[
 const filingDeadline = ({ year, season }: Quarter) => `${season === 4 ? year + 1 : year}-${FILING_DEADLINE[season - 1]}`
 
 type Row = Record<string, string>
-export type StatementPage = { published: boolean; rows: Map<string, Row>; conflicts?: Set<string>; epsConflicts?: Set<string> }
+export type StatementPage = {
+  published: boolean
+  rows: Map<string, Row>
+  conflicts?: Set<string>
+  fieldConflicts?: Map<string, string[]>
+  epsConflicts?: Set<string>
+}
+
+function uniqueValue(values: string[], indices: number[]) {
+  if (indices.length === 1) return values[indices[0]]
+  const present = indices.map((i) => values[i]).filter((value) => value !== '' && value !== '-' && value !== '--')
+  const distinct = new Set(present.map((value) => strictNumber(value) ?? value))
+  return distinct.size > 1 ? null : present[0] ?? ''
+}
 
 export function parseStatementPage(html: string, report: Report, quarter: Quarter): StatementPage {
   const wanted = new Set(COLUMNS[report])
   const rows = new Map<string, Row>()
   const conflicts = new Set<string>()
+  const fieldConflicts = new Map<string, string[]>()
   const originals = new Map<string, { names: string[]; values: string[] }>()
   const fields = (names: string[], values: string[]) =>
     names.map((name, i) => [name, values[i]]).sort(([a], [b]) => a.localeCompare(b))
   let headers = 0
   for (const table of html.split(/<table\b/i)) {
     let names: string[] | null = null
+    const columns = new Map<string, number[]>()
     for (const markup of table.split(/<\/tr>/i)) {
       const values = cells(markup)
       if (values.includes('公司代號')) {
-        names = values
+        names = report === 'income' ? values.map((name) => {
+          const normalized = name.normalize('NFKC').replace(/\s+/g, '')
+          if (normalized === '基本每股盈餘(元)') return '基本每股盈餘（元）'
+          return normalized === '基本每股盈餘' ? normalized : name
+        }) : values
+        const unitLabel = names.includes('基本每股盈餘（元）')
+        columns.clear()
+        names.forEach((name, index) => {
+          if (!wanted.has(name)) return
+          const key = unitLabel && name === '基本每股盈餘' ? '基本每股盈餘（元）' : name
+          const group = columns.get(key)
+          if (group) group.push(index)
+          else columns.set(key, [index])
+        })
         headers += 1
         continue
       }
@@ -97,13 +125,15 @@ export function parseStatementPage(html: string, report: Report, quarter: Quarte
       }
       originals.set(code, { names, values })
       const row: Row = { 年度: String(quarter.year - 1911), 季別: String(quarter.season) }
-      names.forEach((name, index) => {
-        if (wanted.has(name) && (name.endsWith('共同控制下前手權益') || values[index] !== '--' && values[index] !== '')) row[name] = values[index]
-      })
+      for (const [name, indices] of columns) {
+        const value = uniqueValue(values, indices)
+        if (value === null) fieldConflicts.set(code, [...fieldConflicts.get(code) ?? [], name])
+        else if (name.endsWith('共同控制下前手權益') || value !== '--' && value !== '') row[name] = value
+      }
       rows.set(code, row)
     }
   }
-  if (rows.size || conflicts.size) return { published: true, rows, conflicts }
+  if (rows.size || conflicts.size) return { published: true, rows, conflicts, fieldConflicts }
   if (html.includes('查詢無資料')) return { published: false, rows }
   // Anything else is a refusal (too many queries) or a new layout, not an empty quarter.
   const problem = headers ? 'has headers but no rows it can read' : `answered: ${cellText(html).slice(0, 80)}`
@@ -111,7 +141,7 @@ export function parseStatementPage(html: string, report: Report, quarter: Quarte
 }
 
 function consistentPage(page: StatementPage, report: Report) {
-  if (page.conflicts?.size) return false
+  if (page.conflicts?.size || page.fieldConflicts?.size) return false
   if (report === 'income') for (const row of page.rows.values()) {
     const { incomplete, conflict } = incomeAttribution(row)
     if (incomplete || conflict) return false
@@ -179,6 +209,7 @@ export type QuarterFigures = {
   period: string
   report_scope: ReportScope | null
   revenue_source: 't163sb04' | 't164sb04' | null
+  operating_income_source: 't163sb04' | 't164sb04' | null
   net_income_source: 't163sb04' | 't164sb04' | null
   net_income_method: IncomeStatement['source']['net_income_method']
   insurance_service_result: number | null
@@ -260,7 +291,10 @@ function figures(
     amount(individual.ytd.operatingRevenue) === income?.revenue && individual.quarter.operatingRevenue !== null
   const revenue = insurer ? amount(insurer.revenue) : reportedRevenue ? amount(individual.quarter.operatingRevenue) : flow('revenue')
   const gross = flow('gross_profit')
-  const operating = insurer ? amount(insurer.operating) : flow('operating_income')
+  const reportedProfit = quarter.season !== 4 && income?.source.report_scope === 'individual' &&
+    income.source.revenue_fields.includes('營業收入') && company?.ytd.operatingRevenueField === '營業收入合計'
+    ? company.quarter.operating : null
+  const operating = insurer ? amount(insurer.operating) : reportedProfit != null ? amount(reportedProfit) : flow('operating_income')
   const net = individual ? amount(individual.quarter.net) : flow('net_income')
   const capital = thousands(current.balance?.rows.get(code), '股本')
   const priorCapital = thousands(earlier?.balance?.rows.get(code), '股本')
@@ -279,6 +313,7 @@ function figures(
     net_income_method: net !== null && income ? income.source.net_income_method : 'unresolved',
     net_income_source: net === null ? null : individual ? 't164sb04' : 't163sb04',
     revenue_source: revenue === null ? null : insurer || reportedRevenue ? 't164sb04' : 't163sb04',
+    operating_income_source: operating === null ? null : insurer || reportedProfit != null ? 't164sb04' : 't163sb04',
     insurance_service_result: insurer ? amount(insurer.service) : null,
     revenue,
     gross_profit: gross,
@@ -361,6 +396,9 @@ export async function loadStatementHistory(
     const page = await loadStatementPage(report, market, quarter, { signal, onNetwork: pacer.onNetwork })
     for (const code of page.conflicts ?? []) {
       if (codes.includes(code)) warnings.push(`${code}: ${quarterLabel(quarter)} MOPS ${report} templates conflict. Values withheld.`)
+    }
+    for (const [code, fields] of page.fieldConflicts ?? []) {
+      if (codes.includes(code)) warnings.push(`${code}: ${quarterLabel(quarter)} MOPS ${REPORTS[report]} conflicting duplicate columns ${fields.join(', ')}. Values withheld.`)
     }
     done += 1
     onStep?.(Math.min(done, total), total)

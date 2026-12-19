@@ -164,6 +164,10 @@ export class DiskCache {
     return join(this.root, hash.slice(0, 2), `${hash}.json`)
   }
 
+  async delete(url: string, body = ''): Promise<void> {
+    await rm(this.fileFor(url, body), { force: true }).catch(this.onError)
+  }
+
   /** The cached answer, or undefined on a miss. A corrupt, mismatched or expired file is deleted. */
   async read(url: string, policy: CachePolicy, body = ''): Promise<unknown> {
     const file = this.fileFor(url, body)

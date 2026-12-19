@@ -1,9 +1,10 @@
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { type CachePolicy, cacheIfClosedMonth, isCompleteAnswer } from './disk-cache.js'
-import { type DailyActivity, loadDailyActivity } from './daily-quotes.js'
+import { type DailyActivity, type DailySession, discardDailyReport, InvalidQuoteReport, loadDailyActivity, sessionIssue } from './daily-quotes.js'
 import { isWeekend, previousDay } from './trading-day.js'
 import { requestJson } from './http.js'
+import { discardDayBars } from './market-bars.js'
 import { tradingUnits } from './trading-units.js'
 import { checkListing, listedMarket, transferCoverageStart, transferOf, verifyListingName } from './listings.js'
 import { isIsoDate, type Market, marketDate, strictNumber, taipeiToday } from './market.js'
@@ -255,26 +256,24 @@ async function loadMonth(source: MonthlySource, month: string, signal?: AbortSig
   }
 }
 
-export async function loadHistorySession(code: string, market: Market, date: string, signal: AbortSignal | undefined, validate: (row: DailyActivity) => void) {
+class UnverifiedSession extends Error {
+  constructor(readonly row: DailySession, issue: string) {
+    super(issue)
+  }
+}
+
+export async function loadHistorySession(code: string, market: Market, date: string, signal: AbortSignal | undefined, validate?: (row: DailyActivity) => void) {
   const rows = await loadDailyActivity(date, market, signal, true, (entries) => {
     if (!entries.length) return
     const row = entries.find((entry) => entry.code === code)
     if (!row) throw new Error('Security missing from the daily report')
     verifyListingName(code, row.name, date, market)
-    validate(row)
+    const issue = sessionIssue(row)
+    if (issue) throw new UnverifiedSession(row, issue)
+    validate?.(row)
   })
   if (!rows) throw new Error('No dated market report')
   return rows.find((entry) => entry.code === code)
-}
-
-function validateRecovery(row: DailyActivity, previous?: DailyBar) {
-  const { open, high, low, close, change, volume } = row
-  if (close === null && volume === 0) return
-  if (close === null || open === null || low === null || high === null || low <= 0 ||
-    Math.min(open, close) < low || Math.max(open, close) > high) throw new Error('Invalid daily price range')
-  if (previous && change !== null && Math.abs(close - change - previous.close) > 0.000001) {
-    throw new Error(`Reported change conflicts with the previous close on ${previous.date}`)
-  }
 }
 
 export function historySource(code: string, market: Market, window: Pick<HistoryWindow, 'start' | 'end'>, restrict?: Market, priorSessions = 1) {
@@ -298,30 +297,36 @@ export function historySource(code: string, market: Market, window: Pick<History
       const earliest = reference?.date ?? prior[0].date
       if (earliest >= move.date) return bars
       const additions: DailyBar[] = []
+      const evidence = new Map<string, DailySession | undefined>()
+      const consecutive = (from: string, to: string) => {
+        for (let day = previousDay(to); day > from; day = previousDay(day)) {
+          if (!isWeekend(day) && !nonTrading.has(day)) return false
+        }
+        return true
+      }
+      const gap = (day: string, venue: Market, error: unknown) => {
+        const dataset = venue === 'otc' ? 'dailyQuotes' : 'MI_INDEX'
+        unavailable.set(`Cannot verify ${code} on ${day} from ${dataset} at the ${move.date} transfer: ${error instanceof Error ? error.message : error}`, {
+          month: day.slice(0, 7), market: venue, date: day,
+        })
+      }
       const recover = async (day: string, venue: Market) => {
         if (dates.has(day) || checked.has(day)) return
         checked.add(day)
-        const dataset = venue === 'otc' ? 'dailyQuotes' : 'MI_INDEX'
         try {
-          let previous: DailyBar | undefined
-          if (day !== move.date) {
-            for (const bar of [...prior, ...additions]) {
-              if (bar.date < day && (!previous || bar.date > previous.date)) previous = bar
-            }
-          }
-          const quote = await loadHistorySession(code, venue, day, signal, (row) => validateRecovery(row, previous))
-          if (!quote || quote.close === null) {
+          const quote = await loadHistorySession(code, venue, day, signal)
+          if (!quote || quote.volume === 0 || quote.close === null) {
             nonTrading.add(day)
             return
           }
           const { open, high, low, close, change, volume, turnover, trades } = quote
+          evidence.set(day, quote)
           additions.push({ date: day, open, high, low, close, change, volume, turnover, trades })
-          recovered.push({ date: day, market: venue, dataset })
         } catch (error) {
           signal?.throwIfAborted()
-          unavailable.set(`Cannot verify ${code} on ${day} from ${dataset} at the ${move.date} transfer: ${error instanceof Error ? error.message : error}`, {
-            month: day.slice(0, 7), market: venue, date: day,
-          })
+          if (error instanceof UnverifiedSession) evidence.set(day, error.row)
+          if (error instanceof InvalidQuoteReport) evidence.set(day, undefined)
+          gap(day, venue, error)
         }
       }
       let day = previousDay(move.date)
@@ -336,7 +341,44 @@ export function historySource(code: string, market: Market, window: Pick<History
         })
       }
       await recover(move.date, move.to)
-      return additions.length ? mergeBars([bars, additions]) : bars
+      if (!additions.length) return bars
+      const candidates = new Set(additions.map((bar) => bar.date))
+      const sessions = [...bars, ...Array.from(evidence, ([date, row]) => ({
+        date, close: row?.close ?? null, change: row?.change ?? null,
+      }))].sort((a, b) => a.date.localeCompare(b.date))
+      const disputed = new Set<string>()
+      for (let i = 1; i < sessions.length; i++) {
+        const previous = sessions[i - 1]
+        const next = sessions[i]
+        if (!candidates.has(previous.date) && !candidates.has(next.date)) continue
+        if (previous.date < move.date && next.date >= move.date) continue
+        if (!consecutive(previous.date, next.date)) continue
+        if (next.change === null) {
+          if (dates.has(next.date) || evidence.get(next.date)?.changeStatus === 'not_comparable') continue
+        } else if (previous.close !== null && next.close !== null && Math.abs(next.close - next.change - previous.close) <= 0.000001) continue
+        const venue = next.date < move.date ? move.from : move.to
+        if (candidates.has(previous.date)) {
+          disputed.add(previous.date)
+          gap(previous.date, venue, next.change === null
+            ? `Cannot verify consecutive recoveries without the change on ${next.date}`
+            : `Recovered close conflicts with the reported change on ${next.date}`)
+        }
+        if (candidates.has(next.date)) {
+          disputed.add(next.date)
+          gap(next.date, venue, next.change === null
+            ? `Cannot verify the change from the previous close on ${previous.date}`
+            : `Reported change conflicts with the previous close on ${previous.date}`)
+        }
+      }
+      for (const bar of additions) {
+        const venue = bar.date < move.date ? move.from : move.to
+        if (disputed.has(bar.date)) {
+          await Promise.all([discardDailyReport(venue, bar.date), discardDayBars(venue, bar.date)])
+          continue
+        }
+        recovered.push({ date: bar.date, market: venue, dataset: venue === 'otc' ? 'dailyQuotes' : 'MI_INDEX' })
+      }
+      return mergeBars([bars, additions.filter((bar) => !disputed.has(bar.date))])
     }
     source.page = async (month, signal) => {
       const transition = move.date.slice(0, 7)

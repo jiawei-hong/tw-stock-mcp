@@ -175,6 +175,103 @@ describe('get_market_events', () => {
     }
   })
 
+  it.each([
+    ['開市', '市場無交易，僅辦理結算交割作業。'],
+    ['開市', '本日休市。'],
+    ['開市', '本日不開市。'],
+    ['開市', '今日停止交易。'],
+    ['開市', '本日暫停交易。'],
+    ['開市', '今日停市。'],
+    ['開市', '２／１ 本日不開市。'],
+    ['開市', '116年2月1日停止交易。'],
+    ['開市', '2/1 及 2/2 市場無交易，僅辦理結算交割作業。'],
+    ['開市', '2/2 及 2/1 市場無交易，僅辦理結算交割作業。'],
+    ['開市', '2月1日及2月2日停止交易。'],
+    ['開市', '2月1日（星期一）及2月2日（星期二）市場無交易，僅辦理結算交割作業。'],
+    ['開市', '2月2日（星期二）及2月1日（星期一）市場無交易，僅辦理結算交割作業。'],
+    ['開市', '２／１（週一）、２／２（週二）及２／３（週三）休市。'],
+    ['開市', '今日(一)與明日(二)不開市。'],
+    ['開市', '2/1（含）至2/2（含）停止交易。'],
+    ['開市', '2/1（星期一，含）至2/2（星期二，含）停止交易。'],
+    ['開市', '2月1日（星期一）暨2月2日（星期二）市場無交易。'],
+    ['開市', '2月2日（星期二）暨2月1日（星期一）市場無交易。'],
+    ['開市', '今日（週一、含）暨明日（週二、含）停止交易。'],
+    ['開市', '自2/1（星期一，含）起，至2/2（星期二，含）止，市場無交易。'],
+    ['開市', '自2/1（星期一，含）起至2/2（星期二，含）止，市場無交易。'],
+    ['開市', '１／３１（含，週日）至２／２（含，週二）休市。'],
+    ['開市', '115/12/31（四、含）至116/2/2（二、含）本市場無交易。'],
+    ['開市', '1/31(日)(含)至2/2(二)(含)停止交易。'],
+    ['開市', '115年12月31日（含）至2月2日（含）休市。'],
+    ['開市', '２／１、２／２及２／３休市。'],
+    ['開市', '本日及明日不開市。'],
+    ['開市', '明日及本日不開市。'],
+    ['開市', '2/1至2/2停止交易。'],
+    ['開市', '１月３１日～２月２日停止交易。'],
+    ['開市', '2027-01-31 至 2027-02-02 休市。'],
+    ['開市', '115/12/31至116/2/2休市。'],
+    ['開市', '115/12/31至2/2休市。'],
+    ['開市', '12/31至2/2停止交易。'],
+    ['開市', '1/31、2/1及2/4至2/6休市。'],
+    ['開市', '2/2休市。1/31至2/2停止交易。'],
+    ['開市', '2/2 無交易。2027/2/1 本日不開市。'],
+    ['開市', '2月2日休市。今日停止交易。'],
+    ['開市', '本日交易。市場無交易，僅辦理結算交割作業。'],
+    ['休市', '今日正常交易。'],
+    ['市場無交易，僅辦理結算交割作業。', '開市交易。'],
+    ['農曆春節前最後交易日', '2月1日市場無交易。'],
+  ])('checks a holiday name %s against its own description %s before applying a limit', async (Name, Description) => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const tool = tools.find((entry) => entry.name === 'get_market_events')!
+    const request = { market: 'tse', kinds: ['holiday'], start: '2027-02-01', end: '2027-02-02', limit: 100 }
+    const bad = { Date: '1160201', Name, Description }
+    const open = { Date: '1160201', Name: '開市', Description: '交易' }
+    const settlement = { Date: '1160202', Name: '市場無交易，僅辦理結算交割作業。', Description: '' }
+    let rows = [bad]
+    const { calls } = stubFetch({ 'openapi.twse.com.tw': () => rows })
+    const unknown = { date: '2027-02-01', details: { description: Description, trading_status: 'unknown', market_open: null } }
+    for (const sample of [[bad], [bad, open, settlement], [settlement, open, bad]]) {
+      rows = sample
+      const limit = rows.length === 1 ? 100 : 1
+      expect(await tool.run({ ...request, limit, include_quality: limit === 1 }, context)).toMatchObject({
+        total: rows.length, truncated: limit === 1, events: [unknown], coverage: [{ availability: 'partial' }],
+        warnings: [expect.stringMatching(/TWSE holiday.*conflict.*2027-02-01/)],
+      })
+      if (rows.length === 1) {
+        expect(await tool.run({ ...request, include_quality: true }, context)).toMatchObject({
+          total: 1, events: [unknown], coverage: [{ availability: 'partial' }],
+          warnings: [expect.stringMatching(/TWSE holiday.*conflict.*2027-02-01/)],
+        })
+      }
+    }
+    rows = [open, settlement]
+    const recovered = await tool.run({ ...request, include_quality: true }, context)
+    expect(recovered).toMatchObject({
+      total: 2, warnings: [], coverage: [{ availability: 'available' }],
+      events: [{ details: { trading_status: 'open', market_open: true } }, { details: { trading_status: 'settlement_only', market_open: false } }],
+    })
+    expect(await tool.run(request, context)).toMatchObject({ events: recovered.events, warnings: [] })
+    expect(calls).toHaveLength(5)
+  })
+
+  it.each(['only', 'first', 'last'])('keeps 含當日 attached to the dates of a later closure (%s)', async (position) => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const tool = tools.find((entry) => entry.name === 'get_market_events')!
+    const request = { market: 'tse', kinds: ['holiday'], start: '2027-02-01', end: '2027-02-02' }
+    const next = { Date: '1160201', Name: '開市', Description: '2/2（含當日）至2/3（含當日）市場無交易，僅辦理結算交割作業。' }
+    const open = { Date: '1160201', Name: '開市', Description: '交易' }
+    const settlement = { Date: '1160202', Name: '市場無交易，僅辦理結算交割作業。', Description: '' }
+    const rows = position === 'only' ? [next] : position === 'first' ? [next, open, settlement] : [settlement, open, next]
+    const { calls } = stubFetch({ 'openapi.twse.com.tw': () => rows })
+    for (const limit of [1, 100]) {
+      const result = await tool.run({ ...request, limit, include_quality: limit === 1 }, context)
+      expect(result).toMatchObject({ total: rows.length, coverage: [{ availability: 'available' }], warnings: [] })
+      expect(result.events).toEqual(expect.arrayContaining([
+        expect.objectContaining({ date: '2027-02-01', details: expect.objectContaining({ trading_status: 'open', market_open: true }) }),
+      ]))
+    }
+    expect(calls).toHaveLength(1)
+  })
+
   it.each([false, true])('resolves conflicting calendar status before truncation and retries on repair (reverse %s)', async (reverse) => {
     vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
     const tool = tools.find((entry) => entry.name === 'get_market_events')!
@@ -215,6 +312,8 @@ describe('get_market_events', () => {
 
   it.each([
     ['unpublished', [{ Name: '', Date: '', Description: '' }]],
+    ['unpublished', [{ Name: '', Date: '1160201', Description: '' }]],
+    ['unpublished', [{ Name: '　', Date: '1160201', Description: ' <br> ' }]],
     ['confirmed_empty', []],
   ] as const)('retries the %s holiday feed after one minute without implying annual coverage', async (availability, initial) => {
     const now = Date.parse('2026-12-19T04:00:00Z')
@@ -247,6 +346,54 @@ describe('get_market_events', () => {
     vi.setSystemTime(now + 1_860_000)
     expect(await tool.run(input, context)).toMatchObject({ coverage: [{ retrieved_at: '2026-12-19T04:31:00.000Z' }] })
     expect(calls).toHaveLength(3)
+  })
+
+  it.each([
+    '2月2日及2月3日', '2/2 及 2/3', '０２／０２ 及 ２／３', '116/2/2', '2027/02/02', '117年2月1日', '2028/2/1', '明日',
+    '2/2至2/3', '117年1月31日至2月2日', '117/2/2及2/1', '2027/12/31至2028/2/2', '2/1正常交易。2/2及2/3',
+    '116年12月31日至2月1日', '116年12月31日至2月2日', '12月31日至1月3日',
+    '2月2日（星期二）及2月3日（星期三）', '２／２（含）至２／３（含）',
+    '2/1(一)正常交易。2/2(二)及2/3(三)', '2/1（開市交易）。2/2（週二）',
+    '117年2月2日（星期三）及2月1日（星期二）', '116年12月31日（含）至2月2日（含）',
+    '2月2日（星期二，含）暨2月3日（星期三，含）', '117年2月2日（含、週三）暨2月1日（含、週二）',
+    '2/1（星期一，含）照常交易。2/2（星期二，含）暨2/3（星期三，含）',
+  ])('keeps the final trading day open when a closure applies to %s', async (other) => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const tool = tools.find((entry) => entry.name === 'get_market_events')!
+    const request = { market: 'tse', kinds: ['holiday'], start: '2027-02-01', end: '2027-02-02', limit: 100 }
+    const closure = '市場無交易，僅辦理結算交割作業。'
+    const rows = [
+      { Date: '1160201', Name: '農曆春節前最後交易日', Description: `農曆春節前最後交易。<br>${other}${closure}` },
+      { Date: '1160202', Name: closure, Description: '' },
+    ]
+    for (const source of [rows, [...rows].reverse()]) {
+      resetEventsCache()
+      const { calls } = stubFetch({ 'openapi.twse.com.tw': () => source })
+      const result = await tool.run(request, context)
+      expect(result).toMatchObject({
+        events: [
+          { date: '2027-02-01', details: { trading_status: 'open', market_open: true } },
+          { date: '2027-02-02', details: { trading_status: 'settlement_only', market_open: false } },
+        ],
+        coverage: [{ availability: 'available' }], warnings: [],
+      })
+      expect(await tool.run({ ...request, include_quality: true }, context)).toMatchObject(result)
+      expect(await tool.run({ ...request, limit: 1 }, context)).toMatchObject({
+        truncated: true, events: [{ details: { trading_status: 'open', market_open: true } }], warnings: [],
+      })
+      expect(calls).toHaveLength(1)
+    }
+  })
+
+  it('does not attribute a next-year January closure to December trading', async () => {
+    stubFetch({ 'openapi.twse.com.tw': () => [
+      { Date: '1151231', Name: '最後交易日', Description: '最後交易。116/1/1 休市。' },
+      { Date: '1160101', Name: '休市', Description: '放假1日。' },
+    ] })
+    expect(await getMarketEventsTool.run({ kinds: ['holiday'], start: '2026-12-31', end: '2027-01-01' }, context)).toMatchObject({
+      events: [{ details: { trading_status: 'open' } }, { details: { trading_status: 'closed' } }],
+      coverage: [{ availability: 'partial' }], warnings: [expect.stringMatching(/2026.*2027/)],
+    })
   })
 
   it('distinguishes missing calendar years, partial overlap, blank rows and single-year publication', async () => {

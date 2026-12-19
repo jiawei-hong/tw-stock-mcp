@@ -68,7 +68,11 @@ it('keeps zero and missing volumes distinct across a long suspension and a disk 
   try {
     vi.stubEnv(CACHE_DIR_ENV, dir)
     restart()
-    const row = (code: string, volume: string) => [code, code, '10', '0', '10', '10', '10', '10', volume, '', '']
+    const row = (code: string, volume: string) => {
+      const traded = volume !== '0' && volume !== '--'
+      const price = traded ? '10' : '---'
+      return [code, code, '10', '0', price, price, price, '10', volume, traded ? '10000' : volume, traded ? '1' : volume]
+    }
     stubFetch({
       'www.tpex.org.tw': (url) => {
         const date = url.searchParams.get('date')!.replaceAll('/', '')

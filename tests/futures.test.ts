@@ -231,11 +231,12 @@ describe('loadDownload', () => {
     vi.setSystemTime(new Date('2026-12-10T09:00:00Z'))
     try {
       const files = async () => (await readdir(dir, { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile()).length
-      let reply = csv(RATIO_HEADER, ratioRows)
+      let reply = csv(RATIO_HEADER, [ratioRows[1]])
       const { fetchMock } = stubFetch({ 'www.taifex.com.tw': () => new Response(encodeBig5(reply)) })
       await loadDownload('pcRatioDown', '2026-12-01', '2026-12-09')
       await loadDownload('pcRatioDown', '2026-12-02', '2026-12-09')
       expect(await files()).toBe(2)
+      reply = csv(RATIO_HEADER, [ratioRows[0]])
       await loadDownload('pcRatioDown', '2026-12-10', '2026-12-10')
       reply = NO_DATA_PAGE
       await loadDownload('pcRatioDown', '2026-11-28', '2026-11-29')
@@ -286,7 +287,13 @@ describe('get_futures_positioning', () => {
     largeTraderFutDown: csv(LARGE_HEADER, largeRows),
   }
   const routes = (overrides: Record<string, string> = {}) => ({
-    'www.taifex.com.tw': (url: URL) => new Response(encodeBig5({ ...downloads, ...overrides }[url.pathname.split('/').pop()!] ?? NO_DATA_PAGE)),
+    'www.taifex.com.tw': (url: URL, init?: RequestInit) => {
+      const name = url.pathname.split('/').pop()!
+      if (String(init?.body).includes('2026%2F11') && (name === 'pcRatioDown' || name === 'futDataDown')) {
+        return new Response(encodeBig5(csv(name === 'pcRatioDown' ? RATIO_HEADER : QUOTE_HEADER, [])))
+      }
+      return new Response(encodeBig5({ ...downloads, ...overrides }[name] ?? NO_DATA_PAGE))
+    },
     'www.twse.com.tw': () => ({
       stat: 'OK', title: '發行量加權股價指數歷史資料',
       data: [['115/12/09', '38,800.00', '38,900.00', '38,500.00', '38,633.29'], ['115/12/10', '38,700.00', '39,000.00', '38,600.00', '38,880.12']],
@@ -308,7 +315,7 @@ describe('get_futures_positioning', () => {
 
   const decemberOptions = optionsRows.map((row) => row.replace('12/10', '12/18'))
   const decemberRatios = [16, 17, 18].map((day) => `2026/12/${day},10,20,50,10,20,50`)
-  const positionFeeds = (overrides: Record<string, string> = {}) => {
+  const positionFeeds = (overrides: Record<string, string> = {}, novemberRatios = csv(RATIO_HEADER, [])) => {
     const feeds = routes({
       futContractsDateDown: csv(FUTURES_HEADER, decemberFutures),
       callsAndPutsDateDown: csv(OPTIONS_HEADER, decemberOptions),
@@ -321,7 +328,10 @@ describe('get_futures_positioning', () => {
     stubFetch({
       'www.taifex.com.tw': (url: URL, init?: RequestInit) => {
         const name = url.pathname.split('/').at(-1)!
-        if (name === 'pcRatioDown' && String(init?.body).includes('2026%2F11')) return new Response(encodeBig5(csv(RATIO_HEADER, [])))
+        if (name === 'pcRatioDown' && String(init?.body).includes('2026%2F11')) {
+          counts.set('november', (counts.get('november') ?? 0) + 1)
+          return new Response(encodeBig5(novemberRatios))
+        }
         counts.set(name, (counts.get(name) ?? 0) + 1)
         return feeds['www.taifex.com.tw'](url)
       },
@@ -351,6 +361,214 @@ describe('get_futures_positioning', () => {
     const repaired = positionFeeds()
     expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject({ ...validDecember, position_gaps: [] })
     expect(repaired.get('futContractsDateDown')).toBe(1)
+  })
+
+  const skippedSession = csv(FUTURES_HEADER, decemberFutures.map((row) => row.replace('12/17', '12/16')))
+  const ratioCopy = (day: number, reverse: boolean) => csv(`${RATIO_HEADER},買賣權未平倉量比率%`, decemberRatios.map((row) =>
+    row.startsWith(`2026/12/${day}`) ? `${row.slice(0, -2)}${reverse ? '51,50' : '50,51'}` : `${row},50`))
+  const skippedResult = {
+    previous_observation: '2026-12-16', change_from: null,
+    position_gaps: [{ date: '2026-12-17', sources: ['TAIFEX/pcRatioDown'] }],
+    taiex_futures_net_oi: { foreign: { tx_equivalent_lots: -104218.5, change_lots: null } },
+  }
+
+  const ratioRow = (day: number, cells: string) => csv(RATIO_HEADER, decemberRatios.map((row) =>
+    row.startsWith(`2026/12/${day}`) ? `2026/12/${day},${cells}` : row))
+
+  it.each([
+    ['10,-20', '買權成交量'],
+    ['-40,20', '賣權成交量'],
+    ['10,20.5', '買權成交量'],
+  ])('retains positive evidence with invalid volume %s and retries the affected month', async (volumes, field) => {
+    const now = new Date('2026-12-19T04:00:00Z')
+    vi.setSystemTime(now)
+    const bad = ratioRow(17, `${volumes},50,10,20,50`)
+    const calls = positionFeeds({ futContractsDateDown: skippedSession, pcRatioDown: bad })
+    const first = await tool.run(decemberInput, context)
+    expect(first).toMatchObject({
+      ...skippedResult, put_call_ratio: { put_volume: 10, call_volume: 20, volume_ratio_percent: 50, oi_ratio_percent: 50 },
+      warnings: expect.arrayContaining([expect.stringMatching(new RegExp(`pcRatioDown.*2026-12-17.*${field}`))]),
+    })
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject(first)
+    expect(calls.get('pcRatioDown')).toBe(2)
+    expect(cacheIfPastRange(decemberInput.date, now, 'pcRatioDown', '2026-12-01')!.complete!(bad)).toBe(false)
+    const ratioFixed = positionFeeds({ futContractsDateDown: skippedSession })
+    const held = await tool.run(decemberInput, context)
+    expect(held).toMatchObject({ ...skippedResult, warnings: expect.not.arrayContaining([expect.stringContaining(field)]) })
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject(held)
+    expect(ratioFixed.get('pcRatioDown')).toBe(1)
+    const restored = positionFeeds()
+    expect(await tool.run(decemberInput, context)).toMatchObject({ ...validDecember, position_gaps: [] })
+    expect(restored.get('futContractsDateDown')).toBe(1)
+    expect(restored.has('pcRatioDown')).toBe(false)
+  })
+
+  it('does not treat an invalid volume alone as proof of a trading day or of continuity', async () => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    positionFeeds({ futContractsDateDown: skippedSession, pcRatioDown: ratioRow(17, '0,0.5,0,10,20,50') })
+    expect(await tool.run(decemberInput, context)).toMatchObject({
+      ...skippedResult, position_gaps: [],
+      warnings: expect.arrayContaining([expect.stringMatching(/continuity.*unknown.*2026-12-16.*2026-12-18/i)]),
+    })
+  })
+
+  it.each([
+    ['10,20,500,10,20,500', { put_volume: 10, call_volume: 20, volume_ratio_percent: null, put_oi: 10, call_oi: 20, oi_ratio_percent: null }, '成交量比率'],
+    ['10,20,50,-10,20,50', { volume_ratio_percent: 50, put_oi: null, call_oi: 20, oi_ratio_percent: null }, '賣權未平倉量'],
+    ['10,20,50,10,20.1,50', { volume_ratio_percent: 50, put_oi: 10, call_oi: null, oi_ratio_percent: null }, '買權未平倉量'],
+    ['10,20,50,10,0,50', { volume_ratio_percent: 50, put_oi: 10, call_oi: 0, oi_ratio_percent: null }, '未平倉量比率'],
+    ['10,20,50,10,,50', { volume_ratio_percent: 50, put_oi: 10, call_oi: null, oi_ratio_percent: null }, '買權未平倉量'],
+    ['10,20,50,10,20,-', { volume_ratio_percent: 50, put_oi: 10, call_oi: 20, oi_ratio_percent: null }, '未平倉量比率'],
+    ['10,20,50,1,3,33.34', { volume_ratio_percent: 50, put_oi: 1, call_oi: 3, oi_ratio_percent: null }, '未平倉量比率'],
+  ] as const)('isolates unsupported put/call ratios in %s and retries without stale series', async (cells, expected, field) => {
+    const now = new Date('2026-12-19T04:00:00Z')
+    vi.setSystemTime(now)
+    const bad = ratioRow(18, cells)
+    const calls = positionFeeds({ pcRatioDown: bad })
+    const first = await tool.run(decemberInput, context)
+    expect(first).toMatchObject({
+      ...validDecember, put_call_ratio: expected,
+      series: [{ put_call_oi_ratio_percent: 50 }, { put_call_oi_ratio_percent: null }],
+      warnings: expect.arrayContaining([expect.stringMatching(new RegExp(`pcRatioDown.*2026-12-18.*${field}`))]),
+    })
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject(first)
+    expect(calls.get('pcRatioDown')).toBe(2)
+    expect(calls.get('futContractsDateDown')).toBe(1)
+    expect(cacheIfPastRange(decemberInput.date, now, 'pcRatioDown', '2026-12-01')!.complete!(bad)).toBe(false)
+    const fixed = positionFeeds()
+    const restored = await tool.run(decemberInput, context)
+    expect(restored).toMatchObject({
+      ...validDecember, put_call_ratio: { oi_ratio_percent: 50, volume_ratio_percent: 50 },
+      series: [{ put_call_oi_ratio_percent: 50 }, { put_call_oi_ratio_percent: 50 }],
+      warnings: expect.not.arrayContaining([expect.stringMatching(/pcRatioDown/)]),
+    })
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject(restored)
+    expect(fixed.get('pcRatioDown')).toBe(1)
+  })
+
+  it.each([
+    ['10,2,500,1,3,33.33', 500, 33.33],
+    ['0,20,0,30,2,1500', 0, 1500],
+    ['406742,456156,89.17,30645,80626,38.01', 89.17, 38.01],
+  ] as const)('accepts valid rounded ratios without a percentage ceiling in %s', async (cells, volume, oi) => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const calls = positionFeeds({ pcRatioDown: ratioRow(18, cells) })
+    const result = await tool.run(decemberInput, context)
+    expect(result).toMatchObject({
+      put_call_ratio: { volume_ratio_percent: volume, oi_ratio_percent: oi },
+      series: [{ put_call_oi_ratio_percent: 50 }, { put_call_oi_ratio_percent: oi }],
+      warnings: expect.not.arrayContaining([expect.stringMatching(/pcRatioDown/)]),
+    })
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject(result)
+    expect(calls.get('pcRatioDown')).toBe(1)
+  })
+
+  it.each([
+    ['different', '51', false, null],
+    ['reordered', '51', true, null],
+    ['blank', '', true, 50],
+    ['placeholder', '-', false, 50],
+    ['equivalent', '50.00', true, 50],
+  ] as const)('retains independent fields for a %s duplicate ratio row', async (kind, amount, reverse, expected) => {
+    const now = new Date('2026-12-19T04:00:00Z')
+    vi.setSystemTime(now)
+    const copy = `2026/12/18,10,20,50,10,20,${amount}`
+    const rows = [...decemberRatios, copy]
+    if (reverse) rows.unshift(copy)
+    const bad = csv(RATIO_HEADER, reverse ? rows.reverse() : rows)
+    const calls = positionFeeds({ pcRatioDown: bad })
+    const first = await tool.run(decemberInput, context)
+    expect(first).toMatchObject({
+      ...validDecember,
+      put_call_ratio: { put_volume: 10, call_volume: 20, volume_ratio_percent: 50, put_oi: 10, call_oi: 20, oi_ratio_percent: expected },
+      series: [{ put_call_oi_ratio_percent: 50 }, { put_call_oi_ratio_percent: expected }],
+      warnings: kind === 'equivalent' ? expect.not.arrayContaining([expect.stringMatching(/pcRatioDown/)]) :
+        expect.arrayContaining([expect.stringMatching(/pcRatioDown.*2026-12-18.*買賣權未平倉量比率/)]),
+    })
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject(first)
+    if (kind === 'blank' || kind === 'placeholder') expect(first.warnings).toContainEqual(expect.stringMatching(/未平倉量比率.*retained/))
+    expect(calls.get('pcRatioDown')).toBe(kind === 'equivalent' ? 1 : 2)
+    expect(cacheIfPastRange(decemberInput.date, now, 'pcRatioDown', '2026-12-01')!.complete!(bad)).toBe(kind === 'equivalent')
+    const fixed = positionFeeds()
+    const restored = await tool.run(decemberInput, context)
+    expect(restored).toMatchObject({
+      ...validDecember, put_call_ratio: { oi_ratio_percent: 50 }, warnings: expect.not.arrayContaining([expect.stringMatching(/pcRatioDown/)]),
+    })
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject(restored)
+    expect(fixed.get('pcRatioDown')).toBe(kind === 'equivalent' ? undefined : 1)
+  })
+
+  it.each([[17, false], [18, false], [17, true], [18, true]] as const)(
+    'preserves volume evidence across a duplicated OI ratio on day %i (reverse %s)', async (day, reverse) => {
+      const now = new Date('2026-12-19T04:00:00Z')
+      vi.setSystemTime(now)
+      const bad = ratioCopy(day, reverse)
+      const calls = positionFeeds({ pcRatioDown: bad, futContractsDateDown: skippedSession })
+      for (const include_quality of [false, true]) {
+        const oi = day === 17 ? 50 : null
+        const result = await tool.run({ ...decemberInput, include_quality }, context)
+        expect(result).toMatchObject({
+          ...skippedResult,
+          put_call_ratio: { put_volume: 10, call_volume: 20, volume_ratio_percent: 50, oi_ratio_percent: oi },
+          series: [{ put_call_oi_ratio_percent: 50 }, { put_call_oi_ratio_percent: oi }],
+          warnings: expect.arrayContaining([expect.stringMatching(new RegExp(`pcRatioDown.*conflict.*2026-12-${day}.*買賣權未平倉量比率`))]),
+        })
+      }
+      expect(calls.get('pcRatioDown')).toBe(2)
+      expect(cacheIfPastRange(decemberInput.date, now, 'pcRatioDown', '2026-12-01')!.complete!(bad)).toBe(false)
+      const repaired = positionFeeds({ futContractsDateDown: skippedSession })
+      expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject({
+        ...skippedResult, put_call_ratio: { oi_ratio_percent: 50 }, warnings: expect.not.arrayContaining([expect.stringMatching(/conflict/)]),
+      })
+      expect(repaired.get('pcRatioDown')).toBe(1)
+      const complete = positionFeeds()
+      expect(await tool.run(decemberInput, context)).toMatchObject({ ...validDecember, position_gaps: [] })
+      expect(complete.has('pcRatioDown')).toBe(false)
+    })
+
+  it('keeps a December ratio independent of a November response with an out-of-range date', async () => {
+    const now = new Date('2026-12-19T04:00:00Z')
+    vi.setSystemTime(now)
+    const bad = csv(RATIO_HEADER, ['2026/12/18,20,10,200,20,10,200'])
+    const counts = positionFeeds({}, bad)
+    for (const include_quality of [false, true]) {
+      expect(await tool.run({ ...decemberInput, include_quality }, context)).toMatchObject({
+        ...validDecember, put_call_ratio: { oi_ratio_percent: 50, volume_ratio_percent: 50 },
+        warnings: expect.arrayContaining([expect.stringMatching(/pcRatioDown.*2026-12-18.*outside.*2026-11-29.*2026-11-30/)]),
+      })
+    }
+    expect(counts.get('november')).toBe(2)
+    expect(counts.get('pcRatioDown')).toBe(1)
+    expect(cacheIfPastRange('2026-11-30', now, 'pcRatioDown', '2026-11-29')!.complete!(bad)).toBe(false)
+    const repaired = positionFeeds()
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject({
+      ...validDecember, put_call_ratio: { oi_ratio_percent: 50 },
+      warnings: expect.not.arrayContaining([expect.stringMatching(/outside/)]),
+    })
+    expect(repaired.get('november')).toBe(1)
+    expect(repaired.has('pcRatioDown')).toBe(false)
+  })
+
+  it('withholds a cross-day change when the intervening month cannot be parsed and retries only that month', async () => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const malformed = csv(RATIO_HEADER, ['bad-date,10,20,50,10,20,50'])
+    const calls = positionFeeds({ futContractsDateDown: skippedSession, pcRatioDown: malformed })
+    for (const include_quality of [false, true]) {
+      expect(await tool.run({ ...decemberInput, include_quality }, context)).toMatchObject({
+        ...skippedResult, position_gaps: [], put_call_ratio: null,
+        warnings: expect.arrayContaining([
+          expect.stringMatching(/pcRatioDown.*2026-12-01.*2026-12-18.*invalid TAIFEX/),
+          expect.stringMatching(/continuity.*unknown.*2026-12-16.*2026-12-18/i),
+        ]),
+      })
+    }
+    expect(calls.get('pcRatioDown')).toBe(2)
+    const repaired = positionFeeds({}, malformed)
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject({
+      ...validDecember, position_gaps: [], put_call_ratio: { oi_ratio_percent: 50 },
+      warnings: expect.arrayContaining([expect.stringMatching(/pcRatioDown.*2026-11-29.*2026-11-30.*invalid TAIFEX/)]),
+    })
+    expect(repaired.get('pcRatioDown')).toBe(1)
   })
 
   it.each([false, true])('keeps possible trading on a conflicting ratio date and retries that month (reverse %s)', async (reverse) => {
@@ -410,18 +628,135 @@ describe('get_futures_positioning', () => {
     }
   })
 
-  it('keeps missing legs null and retries them without inferring lot direction from value', async () => {
+  const changeTx = (changes: Record<string, string>) => csv(FUTURES_HEADER, decemberFutures.map((row) =>
+    row === latestTx ? row.split(',').map((cell, index) => changes[FUTURES_HEADER.split(',')[index]] ?? cell).join(',') : row))
+
+  const invalidTxAmount = (value: string) => changeTx({
+    '空方未平倉契約金額(千元)': value, '多空未平倉契約金額淨額(千元)': '810472998',
+  })
+  const missingTxHeader = invalidTxAmount('840064924').replace('空方未平倉契約金額(千元)', '')
+
+  it.each([
+    ['TX trading', 'futContractsDateDown', changeTx({ '多方交易契約金額(千元)': '-1', '多空交易契約金額淨額(千元)': '-534329138' }), '多方交易契約金額'],
+    ['CALL trading', 'callsAndPutsDateDown', csv(OPTIONS_HEADER, decemberOptions).replace('買方交易契約金額(千元)', ''), '買方交易契約金額'],
+    ['PUT OI', 'callsAndPutsDateDown', csv(OPTIONS_HEADER, decemberOptions).replace('2852588,1327,28437', '-1,1327,2881026'), '賣方未平倉契約金額'],
+    ['CALL OI', 'callsAndPutsDateDown', csv(OPTIONS_HEADER, decemberOptions).replace('873472', '').replace('605877', '-605877'), '買方未平倉契約金額'],
+  ] as const)('rechecks invalid %s amounts without suppressing independent figures', async (variant, download, bad, field) => {
     const now = new Date('2026-12-19T04:00:00Z')
     vi.setSystemTime(now)
-    const missing = latestTx.replace('65593', '-').replace('3820,29591926', ',29591926')
-    const bad = csv(FUTURES_HEADER, decemberFutures.map((row) => row === latestTx ? missing : row))
-    positionFeeds({ futContractsDateDown: bad })
+    const calls = positionFeeds({ [download]: bad })
     const result = await tool.run(decemberInput, context)
     expect(result).toMatchObject({
       ...validDecember,
+      options: { groups: { foreign: {
+        call: { net_oi: 13866, net_oi_value: variant === 'CALL OI' ? null : 605877000, net_traded_value: variant === 'CALL trading' ? null : -20237000 },
+        put: { net_oi: 1327, net_oi_value: variant === 'PUT OI' ? null : 28437000 },
+      } } },
+      series: [validDecember.series[0], { options_net_oi_value: { foreign: {
+        call: variant === 'CALL OI' ? null : 605877000, put: variant === 'PUT OI' ? null : 28437000,
+      } } }],
+      futures: expect.arrayContaining([expect.objectContaining({
+        code: 'TX', groups: expect.objectContaining({ foreign: expect.objectContaining({ net_traded_value: variant === 'TX trading' ? null : -22_684_568_000 }) }),
+      })]),
+      warnings: expect.arrayContaining([expect.stringMatching(new RegExp(`TAIFEX.*2026-12-18.*外資.*${field}`))]),
+    })
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject(result)
+    expect(calls.get(download)).toBe(2)
+    expect(cacheIfPastRange(decemberInput.date, now, download, '2026-11-29')!.complete!(bad)).toBe(false)
+    const repaired = positionFeeds()
+    const good = await tool.run(decemberInput, context)
+    expect(good).toMatchObject({
+      ...validDecember,
+      options: { groups: { foreign: { call: { net_oi_value: 605877000, net_traded_value: -20237000 }, put: { net_oi_value: 28437000 } } } },
+      warnings: expect.not.arrayContaining([expect.stringContaining(field)]),
+    })
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject(good)
+    expect(repaired.get(download)).toBe(1)
+  })
+
+  it.each([
+    ['negative', invalidTxAmount('-780881072')],
+    ['missing header', missingTxHeader],
+    ['empty', invalidTxAmount('')],
+    ['placeholder', invalidTxAmount('-')],
+    ['invalid', invalidTxAmount('invalid')],
+  ])('withholds TX net value for a %s short amount but preserves verified lots', async (_, bad) => {
+    const now = new Date('2026-12-19T04:00:00Z')
+    vi.setSystemTime(now)
+    const counts = positionFeeds({ futContractsDateDown: bad })
+    for (const input of [decemberInput, { ...decemberInput, include_quality: true }]) {
+      expect(await tool.run(input, context)).toMatchObject({
+        ...validDecember,
+        taiex_futures_net_oi: { foreign: { tx_equivalent_lots: -104218.5, change_lots: -2929.4, value: null } },
+        futures: expect.arrayContaining([expect.objectContaining({
+          code: 'TX', groups: expect.objectContaining({ foreign: expect.objectContaining({
+            net_oi: -104631, long_oi_value: 29_591_926_000, short_oi_value: null, net_oi_value: null, net_traded_value: -22_684_568_000,
+          }) }),
+        })]),
+        warnings: expect.arrayContaining([expect.stringMatching(/TAIFEX.*2026-12-18.*臺股期貨.*外資.*空方未平倉契約金額/)]),
+      })
+    }
+    expect(counts.get('futContractsDateDown')).toBe(2)
+    expect(cacheIfPastRange(decemberInput.date, now, 'futContractsDateDown', '2026-11-29')!.complete!(bad)).toBe(false)
+    const fixed = positionFeeds()
+    const recovered = await tool.run(decemberInput, context)
+    expect(recovered).toMatchObject(validDecember)
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject(recovered)
+    expect(fixed.get('futContractsDateDown')).toBe(1)
+  })
+
+  it.each([
+    ['空方未平倉口數', '-100811', '多空未平倉口數淨額', '104631'],
+    ['多方未平倉口數', '-1', '多空未平倉口數淨額', '-108452'],
+    ['空方交易口數', '-1', '多空交易口數淨額', '65594'],
+    ['多方交易口數', '-1', '多空交易口數淨額', '-68477'],
+    ['多方未平倉口數', '3820.5', '多空未平倉口數淨額', '-104630.5'],
+    ['空方交易口數', '68476.5', '多空交易口數淨額', '-2883.5'],
+  ])('rejects impossible gross lots %s=%s even when the net reconciles', async (field, value, netField, net) => {
+    const now = new Date('2026-12-19T04:00:00Z')
+    vi.setSystemTime(now)
+    const bad = changeTx({ [field]: value, [netField]: net })
+    const counts = positionFeeds({ futContractsDateDown: bad })
+    for (const input of [decemberInput, { ...decemberInput, include_quality: true }, {}]) {
+      await expect(tool.run(input, context)).rejects.toThrow(new RegExp(`TAIFEX.*2026-12-18.*臺股期貨.*外資.*${field}`))
+    }
+    expect(counts.get('futContractsDateDown')).toBe(3)
+    expect(cacheIfPastRange(decemberInput.date, now, 'futContractsDateDown', '2026-11-29')!.complete!(bad)).toBe(false)
+    const repaired = positionFeeds()
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject(validDecember)
+    expect(await tool.run(decemberInput, context)).toMatchObject(validDecember)
+    expect(repaired.get('futContractsDateDown')).toBe(1)
+  })
+
+  it('refuses a net reversal when the corresponding long OI header is missing', async () => {
+    const now = new Date('2026-12-19T04:00:00Z')
+    vi.setSystemTime(now)
+    const bad = changeTx({ 多空未平倉口數淨額: '104631' }).replace('多方未平倉口數', '')
+    const calls = positionFeeds({ futContractsDateDown: bad })
+    await expect(tool.run(decemberInput, context)).rejects.toThrow(/TAIFEX futContractsDateDown.*2026-12-18.*多方未平倉口數/)
+    expect(calls.get('futContractsDateDown')).toBe(1)
+    expect(cacheIfPastRange(decemberInput.date, now, 'futContractsDateDown', '2026-11-29')!.complete!(bad)).toBe(false)
+    const repaired = positionFeeds()
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject(validDecember)
+    expect(repaired.get('futContractsDateDown')).toBe(1)
+  })
+
+  it.each(['-104631', '104631'])('keeps missing legs null and withholds unverifiable net lots %s independently of value', async (net) => {
+    const now = new Date('2026-12-19T04:00:00Z')
+    vi.setSystemTime(now)
+    const bad = changeTx({ 多方交易口數: '-', 多方未平倉口數: '', 多空未平倉口數淨額: net })
+    positionFeeds({ futContractsDateDown: bad })
+    const result = await tool.run(decemberInput, context)
+    expect(result).toMatchObject({
+      taiex_futures_net_oi: {
+        foreign: { tx_equivalent_lots: null, change_lots: null, value: -807_284_907_000 },
+        trust: { tx_equivalent_lots: expect.any(Number), change_lots: expect.any(Number) },
+      },
+      series: [validDecember.series[0], { taiex_futures_net_oi_lots: { foreign: null } }],
+      warnings: expect.arrayContaining([expect.stringMatching(/TAIFEX.*2026-12-18.*臺股期貨.*外資.*多方交易口數.*多方未平倉口數/)]),
       futures: expect.arrayContaining([expect.objectContaining({
         code: 'TX', groups: expect.objectContaining({
-          foreign: expect.objectContaining({ long_traded: null, long_oi: null, net_oi: -104631 }),
+          foreign: expect.objectContaining({ long_traded: null, long_oi: null, net_traded: null, net_oi: null, short_oi: 108451, net_oi_value: -810_472_998_000 }),
         }),
       })]),
       options: { groups: { foreign: { call: { net_traded: 275, net_traded_value: -20237000 } } } },
@@ -430,6 +765,22 @@ describe('get_futures_positioning', () => {
     const repaired = positionFeeds()
     expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject(validDecember)
     expect(repaired.get('futContractsDateDown')).toBe(1)
+  })
+
+  it('warns about missing CALL lots, preserving verified PUT and premiums and retrying TXO', async () => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const bad = csv(OPTIONS_HEADER, [decemberOptions[0].replace('40478', '-').replace('13866', '-13866'), decemberOptions[1]])
+    positionFeeds({ callsAndPutsDateDown: bad })
+    expect(await tool.run(decemberInput, context)).toMatchObject({
+      ...validDecember,
+      options: { groups: { foreign: { call: { net_oi: null, net_oi_value: 605877000 }, put: { net_oi: 1327 } } } },
+      warnings: expect.arrayContaining([expect.stringMatching(/2026-12-18.*臺指選擇權.*外資.*CALL.*買方未平倉口數/)]),
+    })
+    const repaired = positionFeeds()
+    expect(await tool.run({ ...decemberInput, include_quality: true }, context)).toMatchObject({
+      options: { groups: { foreign: { call: { net_oi: 13866 } } } },
+    })
+    expect(repaired.get('callsAndPutsDateDown')).toBe(1)
   })
 
   it.each([
@@ -498,6 +849,8 @@ describe('get_futures_positioning', () => {
 
   it.each([
     ['opposite rows', csv(FUTURES_HEADER, [...decemberFutures, oppositeTx])],
+    ['negative short leg', changeTx({ 空方未平倉口數: '-100811', 多空未平倉口數淨額: '104631' })],
+    ['missing long header', changeTx({ 多空未平倉口數淨額: '104631' }).replace('多方未平倉口數', '')],
     ['reversed net lots', csv(FUTURES_HEADER, decemberFutures).replace('-104631', '104631')],
     ['repeated columns', duplicateColumn(true)],
   ])('evicts %s from an isolated disk cache and persists only the repaired response', async (_label, bad) => {
@@ -513,7 +866,7 @@ describe('get_futures_positioning', () => {
       const good = csv(FUTURES_HEADER, decemberFutures)
       expect(await disk.write(url, { mode: 'immutable', date: decemberInput.date, complete: () => true }, bad, body)).toBe(true)
       const corrupt = stubFetch(routes({ futContractsDateDown: bad }))
-      await expect(tool.run(decemberInput, context)).rejects.toThrow(/conflicting TAIFEX/)
+      await expect(tool.run(decemberInput, context)).rejects.toThrow(/(?:invalid|unexpected|conflicting) TAIFEX/)
       expect(corrupt.calls).toHaveLength(1)
       await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' })
       for (const replacement of ['', '2026/12/22,', '2026/11/01,']) {
@@ -540,8 +893,18 @@ describe('get_futures_positioning', () => {
 
   it.each([
     ['futContractsDateDown', '2026-11-29', csv(FUTURES_HEADER, decemberFutures.slice(9))],
+    ['futContractsDateDown', '2026-11-29', invalidTxAmount('-780881072')],
+    ['futContractsDateDown', '2026-11-29', invalidTxAmount('')],
+    ['futContractsDateDown', '2026-11-29', missingTxHeader],
+    ['callsAndPutsDateDown', '2026-11-29', csv(OPTIONS_HEADER, decemberOptions).replace('2852588,1327,28437', '-1,1327,2881026')],
+    ['pcRatioDown', '2026-12-01', ratioRow(17, '10,-20,50,10,20,50')],
+    ['pcRatioDown', '2026-12-01', ratioRow(18, '10,20,500,10,20,500')],
+    ['pcRatioDown', '2026-12-01', csv(RATIO_HEADER, [...decemberRatios, '2026/12/18,10,20,50,10,20,51'])],
     ['callsAndPutsDateDown', '2026-11-29', csv(OPTIONS_HEADER, [...decemberOptions, decemberOptions[0].replace('13866,605877', '-13866,-605877')])],
     ['pcRatioDown', '2026-12-01', csv(RATIO_HEADER, [...decemberRatios, '2026/12/17,0,0,-,10,20,50'])],
+    ['pcRatioDown', '2026-12-01', ratioCopy(17, true)],
+    ['pcRatioDown', '2026-12-01', ratioCopy(18, false)],
+    ['pcRatioDown', '2026-11-29', csv(RATIO_HEADER, ['2026/12/18,20,10,200,20,10,200'])],
   ] as const)('replaces a previously cached incomplete %s with a reusable download', async (download, start, bad) => {
     vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
     const dir = await mkdtemp(join(tmpdir(), 'tw-stock-mcp-window-recovery-'))
@@ -550,21 +913,25 @@ describe('get_futures_positioning', () => {
     resetDiskCache()
     try {
       const url = `https://www.taifex.com.tw/cht/3/${download}`
-      const body = new URLSearchParams(downloadForm(download, start, decemberInput.date)).toString()
-      expect(await disk.write(url, { mode: 'immutable', date: decemberInput.date, complete: () => true }, bad, body)).toBe(true)
-      const corrupt = positionFeeds({ [download]: bad })
+      const november = download === 'pcRatioDown' && start === '2026-11-29'
+      const key = november ? 'november' : download
+      const end = november ? '2026-11-30' : decemberInput.date
+      const body = new URLSearchParams(downloadForm(download, start, end)).toString()
+      expect(await disk.write(url, { mode: 'immutable', date: end, complete: () => true }, bad, body)).toBe(true)
+      const corruptFeed = () => november ? positionFeeds({}, bad) : positionFeeds({ [download]: bad })
+      const corrupt = corruptFeed()
       await tool.run(decemberInput, context)
-      expect(corrupt.get(download)).toBe(1)
+      expect(corrupt.get(key)).toBe(1)
       await expect(readFile(disk.fileFor(url, body))).rejects.toMatchObject({ code: 'ENOENT' })
-      const repaired = positionFeeds()
+      const repaired = positionFeeds({}, csv(RATIO_HEADER, ['2026/11/30,10,20,50,10,20,50']))
       const result = await tool.run({ ...decemberInput, include_quality: true }, context)
       expect(result).toMatchObject({ ...validDecember, position_gaps: [], options: { groups: { foreign: { call: { net_oi: 13866 } } } } })
-      expect(repaired.get(download)).toBe(1)
+      expect(repaired.get(key)).toBe(1)
       resetFuturesCache()
       resetDiskCache()
-      const offline = positionFeeds({ [download]: bad })
+      const offline = corruptFeed()
       expect(await tool.run(decemberInput, context)).toMatchObject(validDecember)
-      expect(offline.has(download)).toBe(false)
+      expect(offline.has(key)).toBe(false)
     } finally {
       delete process.env[CACHE_DIR_ENV]
       resetDiskCache()
@@ -722,7 +1089,7 @@ describe('get_futures_positioning', () => {
           refused.push(url.pathname)
           return new Response(encodeBig5(DATE_ERROR_PAGE))
         }
-        return sample['www.taifex.com.tw'](url)
+        return sample['www.taifex.com.tw'](url, init)
       },
       'www.twse.com.tw': () => ({ stat: 'OK', title: '發行量加權股價指數歷史資料', data: [['115/12/18', '-', '-', '-', '38,437.38']] }),
     })

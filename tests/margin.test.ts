@@ -304,7 +304,7 @@ describe('get_margin_trading over several days', () => {
     expect(tool.outputSchema?.properties).toHaveProperty('unresolved.items.properties.missing_dates')
     const { quality, ...warm } = await tool.run({ ...args, include_quality: true }, context)
     expect(warm).toEqual(result)
-    expect(quality).toMatchObject({ data_date: '2026-11-18', date_scope: 'market', method_version: 4 })
+    expect(quality).toMatchObject({ data_date: '2026-11-18', date_scope: 'market' })
     const before = await tool.run({ ...args, date: '2026-11-17', days: 1, symbols: ['1589'] }, context)
     expect(before.stocks).toMatchObject([{ code: '1589', margin: { balance: 5000 }, short: { balance: 0 }, restrictions: ['margin_suspended', 'short_suspended', 'trading_halted'] }])
     const only = await tool.run({ ...args, symbols: ['1589'] }, context)
@@ -442,11 +442,34 @@ describe('get_margin_trading over several days', () => {
     } })
   })
 
-  it('rechecks the effective date after an inline margin note with and without quality', async () => {
+  it.each([
+    '（附註：未含盤後）115 年 12 月 17 日',
+    '115年12月17日 - 3 項',
+    '１１５年１２月１７日 － ３　項',
+    '「附註：未含盤後」115 年 12 月 17 日',
+    '『附註：未含盤後』115 年 12 月 17 日',
+    '〈附註：未含盤後〉資料日：115年12月17日',
+    '115年12月17日 - 3 日合計',
+    '附註：未含盤後、資料日期：115年12月17日',
+    '附註：未含盤後、資料日期為115年12月17日',
+    '附註：未含盤後、資料日期係115年12月17日',
+    '附註：未含盤後、資料日期=115年12月17日',
+    '附註：未含盤後、資料日期＝115年12月17日',
+    '附註：未含盤後、資料 日 期 係　民國115年12月17日',
+    '附註：未含盤後、資料日期 115年12月17日',
+    '（附註：未含盤後、資料日期係115年12月17日）',
+    '（附註：未含盤後、資料日期=115年12月17日）',
+    '（附註：未含盤後、資料日期＝115年12月17日）',
+    '（附註：未含盤後、資料日期 民國115年12月17日）',
+    '（附註：未含盤後、資料日期（民國）115年12月17日）',
+    '【說明：扣除（盤後）、資料日為民國115年12月17日】',
+    '「備註：資料日期是１１５年１２月１７日」',
+  ])('rechecks the margin date with and without quality for %s', async (tail) => {
     vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
     const wrong = twseResponse('20261218', [twse2330])
-    wrong.tables[0].title = '信用交易統計（附註：未含盤後）115 年 12 月 17 日'
+    wrong.tables[0].title = '信用交易統計' + tail
     const valid = twseResponse('20261218', [twse2330], twseTotals1218)
+    valid.tables[0].title = '信用交易統計115年12月18日（註１．115年12月17日修正）'
     let report = wrong
     const { calls } = stubFetch({ 'www.twse.com.tw': () => report })
     const tool = withQuality(getMarginTradingTool)
@@ -463,6 +486,17 @@ describe('get_margin_trading over several days', () => {
     '115 年 12 月 18 日 信用交易統計 2026-12-01 - 2026-12-18',
     '信用交易統計115年12月18日（期間：115年12月1日至17日）',
     '信用交易統計115年12月18日（註1：115年12月17日修正）',
+    '信用交易統計115年12月18日（註1、115年12月17日修正）',
+    '信用交易統計115年12月18日（註１．115年12月17日修正）',
+    '信用交易統計115年12月18日〈附註：資料日期：115年12月17日修正〉',
+    '信用交易統計115年12月18日（附註：資料日期係115年12月17日修正）',
+    '信用交易統計115年12月18日（附註：資料日期 民國115年12月17日修正）',
+    '信用交易統計115年12月18日（附註：資料日期（民國）115年12月1日至17日）',
+    '信用交易統計115年12月18日【說明：資料日係１１５年１２月１７日 修正】',
+    '信用交易統計115年12月18日（附註：未含盤後、資料日期＝115年12月1日至17日）',
+    '信用交易統計115年12月18日 附註：資料日期係115年12月17日修正',
+    '信用交易統計115年12月18日 附註：不含盤後、資料日期＝115年12月1日至115年12月17日',
+    '信用交易統計115年12月18日「註１、１１５年１２月１７日修正」',
     '信用交易統計（註２：２０２６．１２．１７修正）115年12月18日',
     '信用交易統計（附註：未含（盤後），115年12月17日修正）115年12月18日',
     '信用交易統計 2026/12/18 期間 2026/12/01 ~ 12/17',

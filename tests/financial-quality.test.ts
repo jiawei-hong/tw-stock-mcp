@@ -381,17 +381,25 @@ it.each([
   expect(filtered.matched).toBe(Number(pass))
 })
 
-function epsReplay() {
-  const source = { q2: '49.34', q3: false, summary: '49.33' }
+function epsReplay(names?: string[]) {
+  const source = { q2: '49.34', q3: false, summary: '49.33', duplicate: null as string[] | null, q3Reads: 0 }
   const { calls } = stubFetch({
     'www.twse.com.tw': () => ({ stat: '很抱歉，沒有符合條件的資料!' }),
-    'openapi.tdcc.com.tw': () => [{ 證券代號: '2330', 證券名稱: '台積電', 市場別: '上市', 證券狀態: '正常' }],
+    'openapi.tdcc.com.tw': () => [{ 證券代號: '2330', 證券名稱: '台積電', 市場別: '上市', 證券狀態: '正常' }, ...directory],
     'openapi.twse.com.tw': (url) => url.pathname.endsWith('t187ap06_L_ci') ? [{
       公司代號: '2330', 年度: '115', 季別: '3', 營業收入: '3898726974', '淨利（淨損）歸屬於母公司業主': '2042106112',
-    }] : [],
+    }] : url.pathname.endsWith('t187ap06_L_fh') ? [first] : [],
     'mopsov.twse.com.tw': (url, init) => {
       const season = Number(new URLSearchParams(String(init?.body)).get('season'))
-      if (url.pathname.endsWith('t163sb04')) return new Response(incomePage(season, 'sii').replace('49.33', source.summary))
+      if (url.pathname.endsWith('t163sb04')) {
+        const html = incomePage(season, 'sii').replace('49.33', source.summary)
+        if (season === 3) source.q3Reads++
+        if (season !== 3 || !source.duplicate) return new Response(html)
+        const i = html.lastIndexOf('<table>')
+        return new Response(html.slice(0, i) + html.slice(i)
+          .replace('<td>基本每股盈餘（元）</td>', names ? names.map((name) => '<td>' + name + '</td>').join('') : '<td>基本每股盈餘（元）</td>'.repeat(source.duplicate.length))
+          .replace('<td>78.75</td>', source.duplicate.map((value) => '<td>' + value + '</td>').join('')))
+      }
       if (url.pathname.endsWith('t164sb04') && season === 2 && !source.q2) return new Response('failure')
       if (url.pathname.endsWith('t164sb04') && season === 2) return new Response(epsPage('2330')
         .replace('SSEASON=3', 'SSEASON=2').replaceAll('第3季', '第2季').replaceAll('09月30日', '06月30日')
@@ -408,6 +416,85 @@ function epsReplay() {
   const requests = () => calls.filter((url) => url.pathname.endsWith('t164sb04')).length
   return { source, read, requests }
 }
+
+const basic = '基本每股盈餘（元）'
+const shortBasic = '基本每股盈餘'
+it.each([
+  [[shortBasic, basic], ['78.75', '9.99']],
+  [[basic, shortBasic], ['9.99', '78.75']],
+  [[basic, basic, shortBasic], ['78.75', '9.99', '9.99']],
+  [[basic, basic, shortBasic], ['9.99', '78.75', '9.99']],
+  [[shortBasic, basic, basic], ['9.99', '9.99', '78.75']],
+])('isolates conflicting basic EPS aliases %j with %j', async (names, values) => {
+  const { source, read, requests } = epsReplay(names)
+  source.duplicate = values
+  for (const flag of [false, true]) {
+    const { latest, warnings } = await read(1, 'none', flag)
+    expect(latest).toMatchObject({ eps_year_to_date: null, eps_estimated: null, eps: null, eps_source: null,
+      eps_method: 'unavailable', net_income: 763_064_422_000 })
+    expect(warnings).toContainEqual(expect.stringMatching(/2330.*2026 Q3.*t163sb04.*基本每股盈餘/))
+  }
+  source.duplicate = null
+  expect((await read(1, 'none')).latest).toMatchObject({ eps_year_to_date: 78.75, eps_estimated: 29.42, eps: 29.42 })
+  expect(requests()).toBe(0)
+  source.q3 = true
+  expect((await read(1, 'latest')).latest).toMatchObject({ eps: 29.43, eps_estimated: 29.42, eps_source: 't164sb04' })
+  expect(requests()).toBe(1)
+  expect(source.q3Reads).toBe(3)
+})
+
+it.each([
+  [[shortBasic, basic], ['78.75', '78.75']],
+  [[shortBasic, basic], ['78.75', '--']],
+  [[basic, shortBasic], ['--', '78.75']],
+  [[basic, '稀釋每股盈餘'], ['78.75', '9.99']],
+])('preserves compatible basic and independent diluted EPS %j with %j', async (names, values) => {
+  const { source, read, requests } = epsReplay(names)
+  source.duplicate = values
+  for (const flag of [false, true]) {
+    expect((await read(1, 'none', flag)).latest).toMatchObject({ eps: 29.42, eps_estimated: 29.42, eps_year_to_date: 78.75 })
+  }
+  expect(source.q3Reads).toBe(1)
+  expect(requests()).toBe(0)
+})
+
+it.each([['78.75', '9.99'], ['9.99', '78.75'], ['78.75', 'bad']])('isolates conflicting EPS columns %s and %s until correction', async (...values) => {
+  const { source, read, requests } = epsReplay()
+  source.duplicate = values
+  source.q3 = true
+  const result = await read(1, 'none', false)
+  expect(result.latest).toMatchObject({
+    net_income: 763_064_422_000, eps: null, eps_year_to_date: null, eps_estimated: null, eps_source: null, eps_method: 'unavailable',
+  })
+  expect(result.warnings).toContainEqual(expect.stringMatching(/2330.*2026 Q3.*t163sb04.*基本每股盈餘/))
+  const independent = await getFundamentalsTool.run({ symbols: ['2892'], include: ['history'], quarters: 1, reported_eps: 'none' }, context)
+  expect(independent.companies).toMatchObject([{ history: [{ eps_year_to_date: 1.82, eps_estimated: 0.58 }] }])
+  expect(independent.warnings).not.toContainEqual(expect.stringMatching(/2330/))
+  expect(requests()).toBe(0)
+  const reported = await read(2, 'latest')
+  expect(reported.prior.eps_year_to_date).toBe(49.33)
+  expect(reported.latest).toMatchObject({
+    eps: 29.43, eps_year_to_date: 78.75, eps_estimated: null, eps_method: 'reported', eps_source: 't164sb04',
+  })
+  source.duplicate = null
+  expect((await read(1, 'none')).latest).toMatchObject({ eps: 29.42, eps_year_to_date: 78.75, eps_estimated: 29.42 })
+  expect((await read(1, 'latest')).latest).toMatchObject({ eps: 29.43, eps_estimated: 29.42 })
+  expect(requests()).toBe(1)
+  expect(source.q3Reads).toBe(4)
+})
+
+it.each([['78.75', '78.75'], ['78.75', '78.750'], ['-', '78.75'], ['78.75', '-'], ['78.75', '--'], ['', '78.75']])(
+  'coalesces compatible EPS columns %s and %s without a company request', async (...values) => {
+    const { source, read, requests } = epsReplay()
+    source.duplicate = values
+    for (const flag of [false, true]) {
+      const { latest, prior } = await read(2, 'none', flag)
+      expect(latest).toMatchObject({ eps_year_to_date: 78.75, eps_estimated: 29.42, eps_source: 't163sb04' })
+      expect(prior.eps_year_to_date).toBe(49.33)
+    }
+    expect(requests()).toBe(0)
+    expect(source.q3Reads).toBe(1)
+  })
 
 it('keeps Q2 EPS conflicts in shorter histories and all modes until corrected filings arrive', async () => {
   const { source, read, requests } = epsReplay()

@@ -1,6 +1,6 @@
 import { loadTpexDaily, loadTwseDaily } from './daily-quotes.js'
 import { cacheIfSettled } from './disk-cache.js'
-import { checkFlowDate, flowCachePolicy, flowInteger } from './flow-report.js'
+import { flowCachePolicy, flowDateIssue, flowInteger } from './flow-report.js'
 import { requestJson } from './http.js'
 import { type Market, strictNumber } from './market.js'
 import { DailyCache } from './trading-day.js'
@@ -58,7 +58,12 @@ export type DayTradeTotals = {
   sell_amount_percent: number | null
 }
 
-export type DayTradeDay = { rows: DayTradeRow[]; totals: DayTradeTotals | null }
+export type DayTradeDay = {
+  rows: DayTradeRow[]
+  totals: DayTradeTotals | null
+  detailIssue?: string
+  summaryIssue?: string
+}
 
 /** Both exchanges: 證券代號, 證券名稱, 註記, 成交股數, 買進成交金額, 賣出成交金額. */
 const ROW = { code: 0, name: 1, flag: 2, volume: 3, buy_amount: 4, sell_amount: 5 } as const
@@ -81,8 +86,8 @@ export function dayTradingUrl(date: string, market: Market): string {
   return `https://www.twse.com.tw/rwd/zh/dayTrading/TWTB4U?${query}`
 }
 
-type Table = { fields?: unknown; data?: unknown; date?: unknown; total?: unknown; totalCount?: unknown }
-type Response = { stat?: unknown; date?: unknown; tables?: unknown }
+type Table = { fields?: unknown; data?: unknown; date?: unknown; title?: unknown; total?: unknown; totalCount?: unknown }
+type Response = { stat?: unknown; date?: unknown; title?: unknown; tables?: unknown }
 
 const NO_DATA = ['沒有符合條件', '大於可查詢最大日期', '大於今日']
 
@@ -148,13 +153,18 @@ export function parseDayTrading(data: unknown, market: Market, date?: string): D
   const stocks = tables.find((table) => fieldIndex(table, ROWS_FIELD) >= 0)
   if (!stocks || !Array.isArray(stocks.data) || !stocks.data.length) return null
   const totals = tables.find((table) => fieldIndex(table, TOTALS_FIELD) >= 0)
-  checkFlowDate(market, 'day trading data', date, (data as Response).date, stocks.date)
-  if (totals) checkFlowDate(market, 'day trading totals', date, (data as Response).date, totals.date)
+  const report = { market, date, response: data as Response }
+  const issue = flowDateIssue({ ...report, what: 'day trading data', tables: [] })
+  if (issue) throw new Error(`${market === 'tse' ? 'TWTB4U' : 'intraday_trading_stat_result'}: ${issue}`)
+  const detailIssue = flowDateIssue({ ...report, what: 'day trading details', tables: [stocks] })
+  const summaryIssue = totals && flowDateIssue({ ...report, what: 'day trading totals', tables: [totals] })
   const count = stocks.total ?? stocks.totalCount
-  if (count !== undefined && count !== stocks.data.length) throw new Error('Incomplete day trading table')
+  if (!detailIssue && count !== undefined && count !== stocks.data.length) throw new Error('Incomplete day trading table')
   return {
-    rows: parseRows(stocks.data, market),
-    totals: parseTotals(totals, market),
+    rows: detailIssue ? [] : parseRows(stocks.data, market),
+    totals: summaryIssue ? null : parseTotals(totals, market),
+    ...(detailIssue && { detailIssue }),
+    ...(summaryIssue && { summaryIssue }),
   }
 }
 
@@ -168,9 +178,13 @@ export function resetDayTradingCache(): void {
 export function loadDayTrading(date: string, market: Market, signal?: AbortSignal): Promise<DayTradeDay | null> {
   const url = dayTradingUrl(date, market)
   const parse = (data: unknown) => parseDayTrading(data, market, date)
-  const policy = flowCachePolicy(cacheIfSettled(date), parse)
+  const verified = (day: DayTradeDay | null) => !day?.detailIssue && !day?.summaryIssue
+  const policy = flowCachePolicy(cacheIfSettled(date), (data) => {
+    const day = parse(data)
+    return verified(day) ? day : null
+  })
   return cache.get(url, date, async () =>
-    parse(await requestJson<unknown>(url, { signal, timeoutMs: 30_000, cache: policy }))
+    parse(await requestJson<unknown>(url, { signal, timeoutMs: 30_000, cache: policy })), verified
   )
 }
 

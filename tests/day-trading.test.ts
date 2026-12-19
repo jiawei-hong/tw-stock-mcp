@@ -6,6 +6,7 @@ import {
 } from '../src/core/day-trading.js'
 import { resetSecurityCache } from '../src/core/securities.js'
 import { getDayTradingTool } from '../src/tools/get-day-trading.js'
+import { withQuality } from '../src/tools/quality.js'
 import { quoteFields, stubFetch, tdccRecords } from './fixtures.js'
 
 // Real rows from TWSE TWTB4U and TPEx intraday_trading_stat_result for 2026-11-24: shares and TWD.
@@ -52,8 +53,8 @@ const twseResponse = (date: string, rows = twseRows) => ({
   stat: 'OK',
   date,
   tables: [
-    { title: '115年11月24日 當日沖銷交易統計資訊', fields: TWSE_TOTAL_FIELDS, data: [twseTotals] },
-    { title: '115年11月24日 當日沖銷交易標的及成交量值', fields: ROW_FIELDS, data: rows },
+    { title: `115年${date.slice(4, 6)}月${date.slice(6)}日 當日沖銷交易統計資訊`, fields: TWSE_TOTAL_FIELDS, data: [twseTotals] },
+    { title: `115年${date.slice(4, 6)}月${date.slice(6)}日 當日沖銷交易標的及成交量值`, fields: ROW_FIELDS, data: rows },
   ],
   selectType: 'All',
 })
@@ -169,6 +170,51 @@ describe('get_day_trading', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.unstubAllGlobals()
+  })
+
+  it.each(['mixed', 'summary', 'detail', 'root'])('isolates conflicting day trading dates and retries the report (%s)', async (fault) => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const valid = twseResponse('20261124')
+    const bad = structuredClone(valid)
+    expect(bad.tables[0].fields[0]).toBe('當日沖銷交易總成交股數')
+    expect(bad.tables[0].data[0]).toEqual(twseTotals)
+    const prior = '115年11月23日'
+    if (fault === 'root') Object.assign(bad, { title: prior + ' 當日沖銷交易' })
+    else {
+      const table = bad.tables[fault === 'detail' ? 1 : 0]
+      table.title = table.title.replace('115年11月24日', prior)
+      if (fault === 'mixed') table.data = [['5,757,871,000', '36.1', '557,610,011,110', '50.06', '562,530,559,330', '50.50']]
+    }
+    let report = bad
+    const { calls } = stubFetch({ 'www.twse.com.tw': (url) => url.pathname.endsWith('TWTB4U') ? report : miIndex(twseQuotes) })
+    const tool = withQuality(getDayTradingTool)
+    const date = '2026-11-24'
+    for (const [step, flag] of [undefined, true, true, false].entries()) {
+      if (step === 2) report = valid
+      const output = tool.run({ market: 'tse', date, limit: 1, ...(flag !== undefined && { include_quality: flag }) }, context)
+      if (step < 2 && fault === 'root') {
+        await expect(output).rejects.toThrow(/TWTB4U.*2026-11-23.*2026-11-24/)
+      } else if (step < 2 && fault === 'detail') {
+        const result = await output
+        expect(result.market_summary).toMatchObject({ tse: { volume: 2_339_964_000 } })
+        expect(result.most_day_traded).toEqual([])
+        expect(result.notes).toContainEqual(expect.stringMatching(/TWTB4U.*2026-11-23.*2026-11-24/))
+        expect(result.coverage).toContainEqual(expect.objectContaining({ dataset: 'TWTB4U', dates: [], missing_dates: [date] }))
+      } else {
+        const result = await output
+        expect(result.most_day_traded).toMatchObject([{ code: '2603', volume: 25_009_000, total_volume: 44_303_479 }])
+        if (step < 2) {
+          expect(result.market_summary).toEqual({ tse: null })
+          expect(result.notes).toContainEqual(expect.stringMatching(/TWTB4U.*2026-11-23.*2026-11-24/))
+          expect(result.coverage).toContainEqual(expect.objectContaining({ dataset: 'TWTB4U', dates: [date], missing_summary_dates: [date] }))
+        } else {
+          expect(result.market_summary).toMatchObject({ tse: { volume: 2_339_964_000, volume_percent: 17.72, buy_amount: 121_167_698_830, sell_amount: 121_294_153_740 } })
+          expect(result.notes).toEqual([])
+        }
+      }
+      expect(calls.filter((url) => url.pathname.endsWith('TWTB4U'))).toHaveLength([1, 2, 3, 3][step])
+    }
+    expect(calls.filter((url) => url.pathname.endsWith('MI_INDEX'))).toHaveLength(1)
   })
 
   type Options = { tpexDayTrading?: boolean; quotes?: 'ok' | 'fail' }

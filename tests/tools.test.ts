@@ -31,6 +31,119 @@ const decemberQuotes = [
 ]
 
 describe('alphanumeric security names', () => {
+  it('keeps a confirmed quote beside a placeholder, including an independent odd-lot update', async () => {
+    const good = decemberQuotes[0]
+    const rows = [{ ...good, z: '--' }, good]
+    const odd = [{ ...good, z: '330', v: '15' }, { ...good, z: '330.0000', v: '15' }]
+    stubFetch({
+      'openapi.tdcc.com.tw': () => decemberListings,
+      'mis.twse.com.tw': (url) => misRoute(url.pathname.endsWith('getOddInfo.jsp') ? odd : rows)(url),
+    })
+    for (const odd_lot of [false, true]) {
+      const result = await getQuoteTool.run({ symbols: ['M31'], odd_lot }, context)
+      expect(result).toMatchObject({
+        quotes: [{ price: odd_lot ? 330 : 333, session: odd_lot ? 'odd_lot' : 'regular', volume: odd_lot ? 15 : 527 }],
+        unresolved: [], warnings: [],
+      })
+    }
+  })
+
+  it.each([
+    ['price', { z: '122.5000' }], ['name', { n: '其他公司' }], ['volume', { v: '285' }],
+  ] as const)('isolates a same-time MIS %s conflict across quotes and overview in both orders', async (field, change) => {
+    const good = decemberQuotes[0]
+    const bad = { ...good, ...change }
+    const rows = [bad, good, decemberQuotes[1]]
+    const unavailable = () => new Response('down', { status: 404 })
+    const { calls } = stubFetch({
+      'openapi.tdcc.com.tw': () => decemberListings,
+      'mis.twse.com.tw': misRoute(rows),
+      'openapi.twse.com.tw': unavailable,
+      'www.twse.com.tw': unavailable,
+      'www.tpex.org.tw': unavailable,
+      'mopsov.twse.com.tw': unavailable,
+    })
+    const quote = withQuality(getQuoteTool)
+    const overview = withQuality(getStockOverviewTool)
+    const symbols = ['6643.TW', 'M31']
+    const warning = expect.stringMatching(new RegExp(`MIS.*otc.*6643.*2026-12-18.*13:30:00.*${field}`))
+    for (const include_quality of [false, true]) {
+      const result = await quote.run({ symbols: [...symbols, '6902'], include_quality }, context)
+      expect(result.quotes).toMatchObject([{ code: '6902', price: 122.5 }])
+      expect(result.unresolved).toMatchObject(symbols.map((input) => ({ input, reason: 'no_quote' })))
+      expect(result.warnings).toContainEqual(warning)
+      const stock = await overview.run({ symbol: 'M31', include_quality }, context)
+      expect(stock).toMatchObject({ name: 'M31', quote: null })
+      expect(stock.warnings).toContainEqual(warning)
+      rows.reverse()
+      symbols.reverse()
+    }
+    rows.splice(0, rows.length, good, { ...good, z: '333' }, { ...good, t: '13:29:59', z: '320' })
+    for (const include_quality of [true, false]) {
+      const expected = { market: 'otc', code: '6643', name: 'M31', price: 333 }
+      expect(await quote.run({ symbols, include_quality }, context)).toMatchObject({ quotes: [{ ...expected, inputs: symbols }], unresolved: [], warnings: [] })
+      expect(await overview.run({ symbol: 'M31', include_quality }, context)).toMatchObject({ quote: expected })
+      rows.reverse()
+    }
+    expect(calls.filter((url) => url.hostname === 'mis.twse.com.tw')).toHaveLength(8)
+  })
+
+  it.each([
+    { name: 'M31', code: '6643.TW', first: 'code' },
+    { name: 'ｍ３１', code: '６６４３．ＴＷＯ', first: 'name' },
+  ])('binds $name only to its TDCC market through a quote gap and recovery with $first first', async ({ name, code, first }) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const wrong = { ...decemberQuotes[1], c: '6643', n: '其他公司' }
+    const rows = [wrong]
+    const { calls } = stubFetch({
+      'openapi.tdcc.com.tw': () => decemberListings,
+      'mis.twse.com.tw': misRoute(rows),
+    })
+    const symbols = first === 'code' ? [code, name] : [name, code]
+    const tool = withQuality(getQuoteTool)
+    const run = (include_quality: boolean) => tool.run({ symbols, include_quality }, context)
+    const other = { market: 'tse', code: '6643', name: '其他公司', price: 122.5, inputs: [code] }
+    expect(await run(false)).toMatchObject({ quotes: [other], unresolved: [{ input: name, reason: 'no_quote' }] })
+    expect(await getQuoteTool.run({ symbols: [name] }, context)).toMatchObject({ quotes: [], unresolved: [{ input: name, reason: 'no_quote' }] })
+    rows.push(decemberQuotes[0])
+    for (const quality of [true, false]) {
+      expect(await run(quality)).toMatchObject({
+        quotes: [other, { market: 'otc', code: '6643', name: 'M31', price: 333, inputs: symbols }], unresolved: [],
+      })
+    }
+    expect(calls.filter((url) => url.hostname === 'mis.twse.com.tw')[1].searchParams.get('ex_ch')).toBe('otc_6643.tw')
+    expect(calls.filter((url) => url.hostname === 'openapi.tdcc.com.tw')).toHaveLength(1)
+  })
+
+  it('restricts a numeric name retry to the directory venue and keeps a missing alias unresolved', async () => {
+    const input = '１２３４x'
+    const rows = [{ ...decemberQuotes[1], c: '6643', n: '其他公司' }]
+    const { calls } = stubFetch({
+      'openapi.tdcc.com.tw': () => [{ ...decemberListings[0], 證券名稱: '1234X' }],
+      'mis.twse.com.tw': misRoute(rows),
+    })
+    expect(await getQuoteTool.run({ symbols: [input] }, context)).toMatchObject({
+      quotes: [], unresolved: [{ input, reason: 'no_quote' }],
+    })
+    rows.push({ ...decemberQuotes[0], n: '1234X' })
+    expect(await getQuoteTool.run({ symbols: [input] }, context)).toMatchObject({
+      quotes: [{ market: 'otc', code: '6643', inputs: [input] }], unresolved: [],
+    })
+    expect(calls.filter((url) => url.searchParams.get('ex_ch')?.includes('6643')).map((url) => url.searchParams.get('ex_ch')))
+      .toEqual(['otc_6643.tw', 'otc_6643.tw'])
+  })
+
+  it('keeps uppercase MIS exchange labels aligned with the requested market', async () => {
+    stubFetch({
+      'openapi.tdcc.com.tw': () => decemberListings,
+      'mis.twse.com.tw': () => ({ rtcode: '0000', msgArray: [{ ...decemberQuotes[0], ex: 'OTC' }] }),
+    })
+    expect(await getQuoteTool.run({ market: 'otc', symbols: ['M31', '6643.TW'] }, context)).toMatchObject({
+      quotes: [{ code: '6643', market: 'otc', inputs: ['M31', '6643.TW'] }], unresolved: [],
+    })
+  })
+
   it.each(['6643.TW', '６６４３．ＴＷＯ', '6643.tw', '6643.two'])('never reinterprets a missed explicit code %s as a name', async (input) => {
     const { calls } = stubFetch({
       'openapi.tdcc.com.tw': () => [{ ...decemberListings[1], 證券代號: '1000', 證券名稱: '6643' }],

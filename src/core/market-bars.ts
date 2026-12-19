@@ -1,4 +1,4 @@
-import { type DailyQuote, dailyQuotePolicy, handleDateMismatch, type OnDateMismatch, parseTpexDaily, parseTwseDaily, tpexDailyUrl, twseDailyUrl } from './daily-quotes.js'
+import { type DailyQuote, dailyQuotePolicy, handleDateMismatch, type OnDateMismatch, parseDailyReport, tpexDailyUrl, twseDailyUrl, verifiedActivity } from './daily-quotes.js'
 import { type CachePolicy, getDiskCache, isCompleteAnswer } from './disk-cache.js'
 import { requestJson } from './http.js'
 import type { Market } from './market.js'
@@ -19,7 +19,8 @@ import { DailyCache } from './trading-day.js'
 export type DayBars = ReadonlyMap<string, TechnicalBar>
 
 type Row = [code: string, close: number, high: number | null, low: number | null, volume: number | null]
-type Stored = { date: string; rows: Row[] }
+const storageVersion = 7
+type Stored = { version: typeof storageVersion; date: string; rows: Row[] }
 
 /** Past days do not change; a day is loaded again after this only without the disk cache. */
 const TTL_MS = 24 * 60 * 60_000
@@ -33,6 +34,11 @@ export const toDayBars = (quotes: readonly DailyQuote[]): DayBars =>
   new Map(quotes.map(({ code, close, high, low, volume }) => [code, { close, high, low, volume }]))
 
 const storageKey = (market: Market, date: string) => `tw-stock-mcp:daily-bars:${market}:${date}`
+
+export async function discardDayBars(market: Market, date: string) {
+  cache.delete(`${market}:${date}`)
+  await getDiskCache()?.delete(storageKey(market, date))
+}
 
 function validStoredRow(row: unknown): row is Row {
   if (!Array.isArray(row) || row.length !== 5) return false
@@ -48,36 +54,38 @@ const storagePolicy = (date: string): CachePolicy => ({
   date,
   complete(data) {
     const stored = data as Stored | null
-    return stored?.date === date && Array.isArray(stored.rows) && stored.rows.length > 0 && stored.rows.every(validStoredRow)
+    return stored?.version === storageVersion && stored.date === date && Array.isArray(stored.rows) && stored.rows.length > 0 && stored.rows.every(validStoredRow)
   },
 })
 
-async function load(market: Market, date: string, signal?: AbortSignal): Promise<DayBars | null> {
+async function load(market: Market, date: string, signal?: AbortSignal): Promise<{ bars: DayBars; verified: boolean } | null> {
   const disk = getDiskCache()
   const policy = dailyQuotePolicy(market, date)
   const stored = (policy && await disk?.read(storageKey(market, date), storagePolicy(date))) as Stored | undefined
   const url = market === 'otc' ? tpexDailyUrl(date) : twseDailyUrl(date)
   if (stored) {
     recordSource(url, 'disk')
-    return new Map(stored.rows.map(([code, close, high, low, volume]) => [code, { close, high, low, volume }]))
+    const bars = new Map(stored.rows.map(([code, close, high, low, volume]) => [code, { close, high, low, volume }]))
+    return { bars, verified: true }
   }
   const cached = policy && await disk?.read(url, policy)
   if (cached !== undefined) recordSource(url, 'disk')
   const report = cached ?? await requestJson<unknown>(url, { signal, timeoutMs: 30_000 })
-  const quotes = market === 'otc' ? parseTpexDaily(report, date, 'throw') : (parseTwseDaily(report, date, 'throw')?.quotes ?? null)
-  if (!quotes) return null
-  const kept = quotes.filter((quote) => classifySecurity(quote.code) !== 'warrant')
-  // The stored copy no longer shows which day the exchange answered for, so that is checked here.
-  if (policy && isCompleteAnswer(report, { date })) {
+  const parsed = parseDailyReport(report, market, date)
+  if (!parsed?.quotes.length) return null
+  const verified = verifiedActivity(parsed)
+  const kept = parsed.quotes.filter((quote) => classifySecurity(quote.code) !== 'warrant')
+  if (policy && verified && isCompleteAnswer(report, { date })) {
     await disk?.write(storageKey(market, date), storagePolicy(date), {
-      date,
+      version: storageVersion, date,
       rows: kept.map(({ code, close, high, low, volume }): Row => [code, close, high, low, volume]),
     } satisfies Stored)
   }
-  return toDayBars(kept)
+  return { bars: toDayBars(kept), verified }
 }
 
 /** Every bar on `market` for a past `date` except warrants', or null for a day without trading. */
-export function loadDayBars(market: Market, date: string, signal?: AbortSignal, onMismatch: OnDateMismatch = 'skip'): Promise<DayBars | null> {
-  return handleDateMismatch(cache.get(`${market}:${date}`, date, () => load(market, date, signal)), onMismatch)
+export async function loadDayBars(market: Market, date: string, signal?: AbortSignal, onMismatch: OnDateMismatch = 'skip'): Promise<DayBars | null> {
+  const report = cache.get(`${market}:${date}`, date, () => load(market, date, signal), (day) => day?.verified ?? true)
+  return (await handleDateMismatch(report, onMismatch))?.bars ?? null
 }

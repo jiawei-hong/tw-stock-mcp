@@ -1,5 +1,8 @@
+import { checkFlowDate } from './flow-report.js'
 import { requestJson } from './http.js'
 import { type Market, marketDate, strictNumber, taipeiToday } from './market.js'
+import { normalizeReportText } from './report-text.js'
+import { scaledUnits } from './report-units.js'
 import { DailyCache } from './trading-day.js'
 
 /**
@@ -97,6 +100,8 @@ export type ForeignOwnership = {
 export type ForeignOwnershipReport = {
   date: string
   rows: Map<string, { name: string | null; ownership: ForeignOwnership }>
+  weights: Map<string, { name: string; issued_shares: number }>
+  conflicts: Map<string, string>
 }
 
 /** Two decimals, cut off the way TDCC does, so a one-tier group equals its tier's percent. */
@@ -196,8 +201,82 @@ function noteOf(value: unknown, market: Market): string | null {
   return market === 'tse' ? (TWSE_CHANGE_REASONS[note] ?? `Change reason ${note}.`) : note
 }
 
-type ReportTable = { date?: unknown; fields?: unknown; data?: unknown }
+type ReportTable = { date?: unknown; title?: unknown; hints?: unknown; fields?: unknown; data?: unknown }
 type ReportResponse = ReportTable & { stat?: unknown; tables?: ReportTable[] }
+
+const ownershipLabel = (value: unknown) => normalizeReportText(String(value ?? '')).replace(/<[^>]*>|\s/g, '')
+
+const shareField = (value: unknown) => ownershipLabel(value).replace(/\((?:單位[為係是:=]*)?[「『"“‘']?股[」』"”’']?\)$/, '')
+
+function incompatibleUnit(table: ReportTable, fields: string[] = []): string | undefined {
+  const labels = [table.title, ...[table.hints].flat()].map(ownershipLabel)
+  for (const label of [...labels, ...fields.filter((field) => field.includes('股數'))]) {
+    for (const clause of label.split(/[,、;。](?!\d)/)) {
+      const unit = scaledUnits(clause).find((entry) => /(?:股|張|交易單位)$/.test(entry))
+      if (unit) return unit
+    }
+  }
+}
+
+type OwnershipEvidence = { name: Set<string>; note: Set<string>; combined_shares: Set<number> } & {
+  [K in Exclude<keyof ForeignOwnership, 'date' | 'note'>]: Set<number>
+}
+
+function ownershipConflicts(evidence: OwnershipEvidence, market: Market): Set<string> {
+  const [issued] = evidence.issued_shares
+  const [held] = evidence.foreign_shares
+  const [remaining] = evidence.remaining_shares
+  const [limit] = evidence.limit_percent
+  const invalid = new Set<string>()
+  for (const [field, values] of Object.entries<ReadonlySet<string | number>>(evidence)) {
+    if (values.size > 1 || values.has(NaN)) invalid.add(field)
+  }
+  if (!evidence.name.size) invalid.add('name')
+  if (!Number.isSafeInteger(issued) || issued <= 0) invalid.add('issued_shares')
+
+  const hasDenominator = !invalid.has('issued_shares')
+  for (const [countKey, ratioKey] of [['foreign_shares', 'foreign_percent'], ['remaining_shares', 'remaining_percent']] as const) {
+    for (const shares of evidence[countKey]) {
+      if (!Number.isSafeInteger(shares) || shares < 0) invalid.add(countKey)
+      if (hasDenominator && shares > issued) {
+        invalid.add('issued_shares')
+        invalid.add(countKey)
+      }
+    }
+    if (hasDenominator && evidence[countKey].size === 1 && evidence[ratioKey].size === 1) {
+      const [shares] = evidence[countKey]
+      const [published] = evidence[ratioKey]
+      const ratio = 100 * shares / issued
+      if (published !== truncate(ratio) && published !== Math.round(ratio * 100) / 100) invalid.add(ratioKey)
+    }
+  }
+
+  for (const field of ['foreign_percent', 'remaining_percent', 'limit_percent', 'mainland_limit_percent'] as const) {
+    for (const value of evidence[field]) {
+      if (value < 0 || value > 100) invalid.add(field)
+    }
+  }
+
+  const uniquePair = evidence.foreign_shares.size === 1 && evidence.remaining_shares.size === 1
+  const allPairsExceedIssued = evidence.foreign_shares.size > 0 && evidence.remaining_shares.size > 0 &&
+    Math.min(...evidence.foreign_shares) + Math.min(...evidence.remaining_shares) > issued
+  if (hasDenominator && (allPairsExceedIssued || [...evidence.combined_shares].some((total) => total > issued))) {
+    invalid.add('issued_shares')
+    invalid.add('foreign_shares and remaining_shares together exceed issued_shares')
+  }
+  if (hasDenominator && evidence.limit_percent.size === 1 && uniquePair && held + remaining > Math.floor(issued * limit / 100)) {
+    invalid.add('remaining_shares')
+    invalid.add('limit_percent')
+  }
+  if (market === 'otc' && [...evidence.remaining_shares].some((shares) => shares > 0)) {
+    for (const note of evidence.note) {
+      if (!/^(?:目前|依法|現行)?仍?禁止投資[。.!]*$/.test(ownershipLabel(note))) continue
+      invalid.add('remaining_shares')
+      invalid.add(`note: ${note}`)
+    }
+  }
+  return invalid
+}
 
 /** Parses the TWSE MI_QFIIS or TPEx qfii report; columns are found by their headers. */
 export function parseForeignOwnership(data: unknown, market: Market): ForeignOwnershipReport {
@@ -206,62 +285,111 @@ export function parseForeignOwnership(data: unknown, market: Market): ForeignOwn
   if (typeof response.stat !== 'string' || response.stat.toLowerCase() !== 'ok') {
     throw new Error(`${label} foreign ownership report unavailable: ${String(response.stat)}`)
   }
-  const table = Array.isArray(response.tables) ? (response.tables[0] ?? {}) : response
-  const fields = Array.isArray(table.fields) ? table.fields.map(String) : []
-  const column = (pattern: RegExp) => fields.findIndex((field) => pattern.test(field))
-  const index = {
-    code: column(/^(證券)?代號$/),
-    name: column(/^(證券)?名稱$/),
-    issued: column(/^發行股數/),
-    remaining: column(/尚可投資股數/),
-    held: column(/持有股數/),
-    remainingPercent: column(/尚可投資比率/),
-    heldPercent: column(/持股比率/),
-    limit: column(/^(外資及陸資共用)?法令投資上限比率/),
-  }
-  if (Object.values(index).some((value) => value < 0) || !Array.isArray(table.data)) {
-    throw new Error(`Unexpected ${label} foreign ownership report layout`)
-  }
-  const mainlandLimit = column(/^陸資法令投資上限比率/)
-  const note = column(/^(備註|與前日異動原因)/)
-
-  const date = marketDate(response.date) ?? marketDate(table.date)
-  if (!date) throw new Error(`${label} foreign ownership report has no date`)
-  if ([response.date, table.date].some((value) => value !== undefined && marketDate(value) !== date)) {
-    throw new Error(`${label} foreign ownership report has conflicting dates: ${response.date} and ${table.date}`)
-  }
-  if (!table.data.length) throw new Error(`${label} foreign ownership report for ${date} has no rows`)
-
-  const rows = new Map<string, { name: string | null; ownership: ForeignOwnership }>()
-  for (const row of table.data as unknown[]) {
-    if (!Array.isArray(row)) continue
-    const code = String(row[index.code] ?? '').trim().toUpperCase()
-    const values = {
-      issued: numeric(row[index.issued]),
-      held: numeric(row[index.held]),
-      heldPercent: numeric(row[index.heldPercent]),
-      limit: numeric(row[index.limit]),
-      remaining: numeric(row[index.remaining]),
-      remainingPercent: numeric(row[index.remainingPercent]),
-    }
-    if (!code || Object.values(values).some((value) => value === null)) continue
-    rows.set(code, {
-      name: String(row[index.name] ?? '').trim() || null,
-      ownership: {
-        date,
-        issued_shares: values.issued!,
-        foreign_shares: values.held!,
-        foreign_percent: values.heldPercent!,
-        limit_percent: values.limit!,
-        remaining_shares: values.remaining!,
-        remaining_percent: values.remainingPercent!,
-        mainland_limit_percent: mainlandLimit < 0 ? null : numeric(row[mainlandLimit]),
-        note: note < 0 ? null : noteOf(row[note], market),
-      },
+  const tables = [response, ...(Array.isArray(response.tables) ? response.tables : [])]
+    .flatMap((table) => {
+      const fields = Array.isArray(table?.fields) ? table.fields.map(shareField) : []
+      return fields.some((field) => field.startsWith('發行股數')) ? [{ ...table, fields }] : []
     })
+  if (!tables.length) throw new Error(`Unexpected ${label} foreign ownership report layout`)
+  const date = marketDate(response.date) ?? marketDate(tables.find((table) => table.date)?.date)
+  if (!date) throw new Error(`${label} foreign ownership report has no date`)
+  const source = market === 'tse' ? 'MI_QFIIS' : 'insti/qfii'
+  const reportUnit = incompatibleUnit(response)
+  if (reportUnit) throw new Error(`${source} on ${date} has an incompatible share unit (${reportUnit})`)
+  const byCode = new Map<string, OwnershipEvidence>()
+  const conflicts = new Map<string, string>()
+  for (const table of tables) {
+    const columns = (pattern: RegExp) => table.fields.flatMap((field, i) => pattern.test(field) ? [i] : [])
+    const codes = columns(market === 'tse' ? /^證券代號$/ : /^代號$/)
+    const names = columns(market === 'tse' ? /^證券名稱$/ : /^名稱$/)
+    const notes = columns(/^(備註|與前日異動原因)/)
+    const numericColumns = {
+      issued_shares: columns(/^發行股數(?:\(A\))?$/),
+      foreign_shares: columns(/持有股數(?:\(C\))?$/),
+      foreign_percent: columns(/持股比率/),
+      remaining_shares: columns(/尚可投資股數/),
+      remaining_percent: columns(/尚可投資比率/),
+      limit_percent: columns(/^(外資及陸資共用)?法令投資上限比率/),
+      mainland_limit_percent: columns(/^陸資法令投資上限比率/),
+    }
+    const keys = Object.keys(numericColumns) as (keyof typeof numericColumns)[]
+    const unit = incompatibleUnit(table, table.fields)
+    if (codes.length !== 1 || !names.length || !Array.isArray(table.data) ||
+        (!unit && keys.some((key) => key !== 'mainland_limit_percent' && !numericColumns[key].length))) {
+      throw new Error(`Unexpected ${label} foreign ownership report layout`)
+    }
+    if ([response.date, table.date].some((value) => value !== undefined && marketDate(value) !== date)) {
+      throw new Error(`${label} foreign ownership report has conflicting dates: ${response.date} and ${table.date}`)
+    }
+    if (!table.data.length) continue
+    checkFlowDate({ market, what: source, date, response: { date: response.date ?? table.date, title: response.title }, tables: [table] })
+    for (const row of table.data) {
+      if (!Array.isArray(row)) continue
+      const code = String(row[codes[0]] ?? '').trim().toUpperCase()
+      if (!code) continue
+      if (unit) {
+        conflicts.set(code, `${source} on ${date} ignored a table for ${code} with an incompatible share unit (${unit}).`)
+        continue
+      }
+      let evidence = byCode.get(code)
+      if (!evidence) {
+        evidence = {
+          name: new Set(), issued_shares: new Set(), foreign_shares: new Set(), foreign_percent: new Set(),
+          remaining_shares: new Set(), remaining_percent: new Set(), limit_percent: new Set(),
+          mainland_limit_percent: new Set(), note: new Set(), combined_shares: new Set(),
+        }
+        byCode.set(code, evidence)
+      }
+      for (const index of names) {
+        const name = String(row[index] ?? '').trim()
+        if (name) evidence.name.add(name)
+      }
+      for (const index of notes) {
+        const note = noteOf(row[index], market)
+        if (note) evidence.note.add(note)
+      }
+      let held = 0
+      let remaining = 0
+      for (const key of keys) {
+        for (const index of numericColumns[key]) {
+          const value = row[index]
+          if (/^(?:-+|—)?$/.test(String(value ?? '').trim())) continue
+          const number = key.endsWith('_shares') && typeof value === 'string' ? strictNumber(value) : numeric(value)
+          evidence[key].add(number ?? NaN)
+          if (key === 'foreign_shares' && number !== null) held = Math.max(held, number)
+          if (key === 'remaining_shares' && number !== null) remaining = Math.max(remaining, number)
+        }
+      }
+      if (held && remaining) evidence.combined_shares.add(held + remaining)
+    }
   }
-  if (!rows.size) throw new Error(`${label} foreign ownership report for ${date} has no usable rows`)
-  return { date, rows }
+  if (!byCode.size && !conflicts.size) throw new Error(`${label} foreign ownership report for ${date} has no rows`)
+  const rows: ForeignOwnershipReport['rows'] = new Map()
+  const weights: ForeignOwnershipReport['weights'] = new Map()
+  for (const [code, evidence] of byCode) {
+    const [name] = evidence.name
+    const [issued] = evidence.issued_shares
+    const [held] = evidence.foreign_shares
+    const [percent] = evidence.foreign_percent
+    const [remaining] = evidence.remaining_shares
+    const [remainingPercent] = evidence.remaining_percent
+    const [limit] = evidence.limit_percent
+    const invalid = ownershipConflicts(evidence, market)
+    if (!invalid.has('name') && !invalid.has('issued_shares')) weights.set(code, { name, issued_shares: issued })
+    if (invalid.size) {
+      const issue = invalid.has('name') ? 'cannot verify the identity of' : 'has invalid or conflicting values for'
+      conflicts.set(code, `${source} on ${date} ${issue} ${code} (${[...invalid].join(', ')}).`)
+      continue
+    }
+    if ([held, percent, limit, remaining, remainingPercent].some((value) => value === undefined)) continue
+    rows.set(code, { name, ownership: {
+      date, issued_shares: issued, foreign_shares: held, foreign_percent: percent,
+      limit_percent: limit, remaining_shares: remaining, remaining_percent: remainingPercent,
+      mainland_limit_percent: [...evidence.mainland_limit_percent][0] ?? null,
+      note: [...evidence.note][0] ?? null,
+    } })
+  }
+  return { date, rows, weights, conflicts }
 }
 
 let distributionCache:
@@ -297,7 +425,7 @@ export function loadForeignOwnership(market: Market, signal?: AbortSignal, date?
     const report = parseForeignOwnership(data, market)
     if (date && report.date !== date) throw new Error(`Ownership report for ${report.date} instead of ${date}`)
     return report
-  }, retain)
+  }, (report) => !report.conflicts.size && (!retain || retain(report)))
 }
 
 /** What a dataset covers, so a missing week or day is not mistaken for no change. */

@@ -21,7 +21,7 @@ const symbols = reports.map(([code]) => code)
 const row = (values: readonly unknown[]) => '<tr><td>' + values.join('</td><td>') + '</td></tr>'
 const amount = (name: string, single: number, ytd: number) => row([name, single, '', '', '', ytd, '', '', ''])
 
-function replay(missing = false, broad = false, changes: Record<string, Record<string, string>> = {}) {
+function replay(missing = false, broad = false, changes: Record<string, Record<string, string | undefined>> = {}) {
   return stubFetch({
     'openapi.tdcc.com.tw': () => [...reports, ['1105', '測試']].map(([證券代號, 證券名稱]) => ({ 證券代號, 證券名稱, 市場別: '上市', 證券狀態: '正常' })),
     'openapi.twse.com.tw': (url) => {
@@ -39,7 +39,8 @@ function replay(missing = false, broad = false, changes: Record<string, Record<s
           ...changes[公司代號],
         })),
         ...(url.pathname.endsWith('_ci') ? Array.from({ length: 100 }, (_, i) =>
-          ({ ...period, 公司代號: String(1100 + i), '本期淨利（淨損）': '12', 營業收入: '123', '基本每股盈餘（元）': '9.99', '營業利益（損失）': '12' })) : []),
+          ({ ...period, 公司代號: String(1100 + i), '本期淨利（淨損）': '12', 營業收入: '123', '基本每股盈餘（元）': '9.99', '營業利益（損失）': '12',
+            '淨利（淨損）歸屬於母公司業主': '--', '淨利（淨損）歸屬於非控制權益': '--' })) : []),
       ]
       return []
     },
@@ -67,6 +68,7 @@ function replay(missing = false, broad = false, changes: Record<string, Record<s
         row(['會計項目', '115年第3季', '114年第3季', '115年01月01日至115年09月30日', '114年01月01日至114年09月30日']) +
         row(['', '金額', '%', '金額', '%', '金額', '%', '金額', '%']) +
         amount(template === 'ci' ? '營業收入合計' : '淨收益', quarter[0], ytd[0] + ytd[1]) +
+        (code === '2633' ? amount('營業利益（損失）', 4962858, 16135023) : '') +
         amount('繼續營業單位本期淨利（淨損）', 1, 2) +
         amount(template === 'ci' ? '本期淨利（淨損）' : '本期稅後淨利（淨損）', quarter[1], ytd[2]) +
         amount('基本每股盈餘', quarter[2], ytd[3]) + '</table>')
@@ -85,11 +87,191 @@ beforeEach(() => {
 })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
+function replayProfit(edit: (profit: string) => string, changes: Record<string, Record<string, string>> = {}) {
+  const { calls, fetchMock } = replay(false, false, changes)
+  const fetch = fetchMock.getMockImplementation()!
+  fetchMock.mockImplementation(async (url, init) => {
+    const response = await fetch(url, init)
+    const form = new URLSearchParams(String(init?.body))
+    if (!String(url).endsWith('t164sb04') || form.get('co_id') !== '2633' ||
+      form.get('year') !== '115' || form.get('season') !== '03') return response
+    const profit = amount('營業利益（損失）', 4962858, 16135023)
+    const html = await response.text()
+    expect(html.split(profit)).toHaveLength(2)
+    return new Response(html.replace(profit, edit(profit)))
+  })
+  return calls
+}
+
+it('keeps escaped entity text distinct from whitespace in an operating income label', async () => {
+  replayProfit((profit) => profit + amount('營業利益&amp;nbsp;(損失)', 4962858, 161350230))
+  const result = await getFundamentalsTool.run({ symbols: ['2633'] }, context)
+  expect(result.companies).toMatchObject([{ income_statement: { operating_income: 16_135_023_000, operating_margin_percent: 38.62 } }])
+})
+
+it.each([1, 2])('checks amount headings against period spans, prior quarter colspan=%s', async (prior) => {
+  const { fetchMock } = replay()
+  const fetch = fetchMock.getMockImplementation()!
+  fetchMock.mockImplementation(async (url, init) => {
+    const response = await fetch(url, init)
+    if (!String(url).endsWith('t164sb04') || new URLSearchParams(String(init?.body)).get('co_id') !== '2633') return response
+    const html = await response.text()
+    return new Response(html.replace('<td>會計項目</td>', '<th rowspan="2">會計項目</th>')
+      .replace(/<td>(11[45]年[^<>]+)<\/td>/g, (_, name) => `<th colspan="${name === '114年第3季' ? prior : 2}">${name}</th>`)
+      .replace('<td></td><td>金額', '<td>金額'))
+  })
+  const result = await getFundamentalsTool.run({ symbols: ['2633'] }, context)
+  expect(result.companies).toMatchObject([{ income_statement: { operating_margin_percent: prior === 2 ? 38.62 : null } }])
+})
+
+it.each(['trailing colspan', 'leading colspan', 'rowspan', 'rowspan overlap', 'amount across periods', 'same period twice', 'encoded colspan', 'padded colspan'])(
+  'matches operating amounts to their logical columns with %s', async (variant) => {
+    let bad = true
+    const calls = replayProfit((profit) => {
+      if (!bad) return profit
+      const trailing = profit.replace('<td></td><td></td></tr>', '<td colspan="2"></td></tr>')
+      if (variant === 'trailing colspan') return trailing
+      if (variant === 'encoded colspan' || variant === 'padded colspan') {
+        const span = variant === 'encoded colspan' ? '&#50;' : ' 2 '
+        return trailing.replace('營業利益（損失）', '營業利益&NonBreakingSpace;(損失)').replace('colspan="2"', `colspan="${span}"`)
+      }
+      if (variant === 'leading colspan') return profit.replace('<td></td><td></td><td></td>', '<td colspan=3>&nbsp;</td>')
+      if (variant === 'same period twice') return trailing + profit
+      if (variant === 'amount across periods') return profit.replace('<td></td><td>16135023</td>', '<td colspan=2>16135023</td>')
+      const previous = row(['其他項目', '', '', '', '', '', '', '', '']).replace('<td></td></tr>', '<td rowspan="2"></td></tr>')
+      if (variant === 'rowspan overlap') return previous + trailing
+      return previous + profit.replace('<td></td></tr>', '</tr>')
+    })
+    const ambiguous = variant === 'rowspan overlap' || variant === 'amount across periods'
+    for (const [i, include_quality] of [true, false, false, true].entries()) {
+      bad = i < 2
+      const result = await withQuality(getFundamentalsTool).run({ symbols: ['2633'], include_quality }, context)
+      const withheld = bad && ambiguous
+      expect(result.companies).toMatchObject([{ income_statement: {
+        operating_income: withheld ? null : 16_135_023_000, operating_margin_percent: withheld ? null : 38.62,
+        source: { operating_income_dataset: withheld ? null : 't164sb04' }, net_margin_percent: 12.69, eps: 0.94,
+      } }])
+      expect(calls.filter((url) => url.pathname.endsWith('t164sb04'))).toHaveLength(ambiguous ? [1, 2, 3, 3][i] : 1)
+    }
+  }
+)
+
 describe.each(['screen', 'fundamentals'])('first call to %s', (first) => {
+  const variants: [string | null, boolean, string, boolean?, boolean?][] = []
+  for (const label of ['營業利益（損失）', '營業利益(損失)', '營業利益 (損失)']) {
+    for (const extra of ['16135023', '--', '161350230']) variants.push([extra, false, label], [extra, true, label])
+    variants.push([null, false, label])
+  }
+  variants.push([null, false, '營業利益&#160;&#40;損失&#x29;'], [null, false, '營業利益&nbsp;&lpar;損失&rpar;'])
+  for (const space of ['&nbsp;', '&NonBreakingSpace;', '&ThickSpace;', '&ZeroWidthSpace;', '&#x200B;']) {
+    const label = `營業利益${space}(損失)`
+    variants.push(['161350230', false, label, true], ['161350230', true, label, true], [null, false, label])
+  }
+  for (const reverse of [true, false]) variants.push(['161350230', reverse, '營業利益&NonBreakingSpace;(損失)', true, true])
+  for (const label of ['營業利益&NonBreakingSpace;(損失)&ZeroWidthSpace;', '營業&shy;利益（損失）', '營業&zwnj;利益（損失）']) {
+    for (const reverse of [true, false]) variants.push(['161350230', reverse, label, true, true])
+  }
+  it.each(variants)('checks duplicate operating income %s, reversed=%s, label=%s, correct API=%s, merged=%s', async (duplicate, reversed, label, correctApi, merged) => {
+    let inject = true
+    const changes: Record<string, Record<string, string>> = correctApi ? {} : { '2633': { '營業利益（損失）': '161350230' } }
+    const calls = replayProfit((profit) => {
+      if (!inject) return profit
+      const good = profit.replace('營業利益（損失）', label)
+      const variant = merged ? good.replace('<td></td><td></td></tr>', '<td colspan="2"></td></tr>') : good
+      const extra = duplicate === null ? '' : profit.replace('16135023', duplicate)
+      return reversed ? extra + variant : variant + extra
+    }, changes)
+    const conflict = duplicate === '161350230'
+    const margin = conflict ? null : 38.62
+    const screen = (include_quality?: boolean) => withQuality(screenStocksTool).run({
+      market: 'tse', min_operating_margin: 386, ...(include_quality !== undefined && { include_quality }),
+    }, context)
+    if (first === 'screen') expect((await screen()).matched).toBe(0)
+    const read = (include_quality?: boolean) => withQuality(getFundamentalsTool).run({
+      symbols: ['2633', '2836'], include: ['history', 'balance_sheet'], quarters: 1, reported_eps: 'latest',
+      ...(include_quality !== undefined && { include_quality }),
+    }, context)
+    const warning = expect.stringMatching(/2633.*2026 Q3.*operating income.*conflict.*t164sb04/)
+    const snapshot = { operating_margin_percent: margin, operating_income: conflict ? null : 16_135_023_000,
+      source: { operating_income_dataset: conflict ? null : 't164sb04' }, net_margin_percent: 12.69, eps: 0.94 }
+    for (const flag of [undefined, true]) {
+      const result = await read(flag)
+      expect(result.companies).toMatchObject([{ income_statement: snapshot,
+        history: [{ operating_income: 4_962_858_000, operating_income_source: 't164sb04', operating_margin_percent: 35.53,
+          operating_margin_ytd_percent: margin, eps: 0.27, net_margin_percent: 11.08 }] }, { code: '2836' }])
+      expect(result.warnings).toContainEqual(warning)
+    }
+    const overview = await getStockOverviewTool.run({ symbol: '2633' }, context)
+    expect(overview.fundamentals).toMatchObject({ income_statement: snapshot })
+    expect(overview.warnings).toContainEqual(warning)
+    const compared = await compareStocksTool.run({ symbols: ['2633', '2836'] }, context)
+    expect(compared.stocks).toContainEqual(expect.objectContaining({ code: '2633', operating_margin_percent: margin }))
+    expect(compared.warnings).toContainEqual(warning)
+    const filtered = await screen(true)
+    expect(filtered.matched).toBe(0)
+    expect(filtered.notes).toContainEqual(warning)
+    expect(filtered.statement_coverage).toMatchObject([{ eligible: conflict ? 0 : 1, excluded_unverified: 0,
+      individual: { candidates: 5, verified: 5 } }])
+    inject = false
+    delete changes['2633']
+    expect((await screen(true)).statement_coverage).toMatchObject([{ eligible: 1, requests: Number(conflict) }])
+    const corrected = await read(true)
+    expect(corrected.companies).toMatchObject([{ income_statement: { operating_margin_percent: 38.62 } }, { code: '2836' }])
+    expect(corrected.warnings).not.toContainEqual(warning)
+    expect((await read(false)).companies).toEqual(corrected.companies)
+    const count = () => calls.filter((url) => url.pathname.endsWith('t164sb04')).length
+    const verified = count()
+    expect((await screen()).matched).toBe(0)
+    expect(count()).toBe(verified)
+    vi.setSystemTime(Date.now() + 61 * 60_000)
+    expect((await screen()).matched).toBe(0)
+    expect(count()).toBe(verified + 5)
+  })
+
+  it('reconciles 2633 operating income before exposing YTD and single-quarter margins', async () => {
+    const changes: Record<string, Record<string, string>> = { '2633': { '營業利益（損失）': '161350230' } }
+    const { calls } = replay(false, false, changes)
+    const screen = (include_quality = false) => withQuality(screenStocksTool).run({ market: 'tse', min_operating_margin: 386, include_quality }, context)
+    if (first === 'screen') expect((await screen()).matched).toBe(0)
+    const read = (include_quality = false) => withQuality(getFundamentalsTool).run({
+      symbols: ['2633', '2836'], include: ['history', 'balance_sheet'], quarters: 1, reported_eps: 'latest', include_quality,
+    }, context)
+    const warning = expect.stringMatching(/2633.*2026 Q3.*t187ap06_L_ci.*operating income.*conflict.*t164sb04/)
+    const expected = { operating_income: 16_135_023_000, operating_margin_percent: 38.62, net_margin_percent: 12.69, eps: 0.94,
+      source: { operating_income_dataset: 't164sb04' } }
+    const result = await read()
+    expect(result.companies).toMatchObject([
+      { income_statement: expected, history: [{ operating_income: 4_962_858_000, operating_margin_percent: 35.53, eps: 0.27 }] },
+      { income_statement: { operating_income: null, operating_margin_percent: null, net_margin_percent: 28.63 } },
+    ])
+    expect(result.warnings).toContainEqual(warning)
+    const overview = await getStockOverviewTool.run({ symbol: '2633' }, context)
+    expect(overview.fundamentals).toMatchObject({ income_statement: expected })
+    expect(overview.warnings).toContainEqual(warning)
+    const compared = await compareStocksTool.run({ symbols: ['2633', '2836'] }, context)
+    expect(compared.stocks).toContainEqual(expect.objectContaining({ code: '2633', operating_margin_percent: 38.62 }))
+    expect(compared.warnings).toContainEqual(warning)
+    const filtered = await screen(true)
+    expect(filtered.matched).toBe(0)
+    expect(filtered.notes).toContainEqual(warning)
+    expect(filtered.statement_coverage).toMatchObject([{ individual: { candidates: 5, verified: 5 } }])
+    delete changes['2633']
+    const corrected = await read(true)
+    expect(corrected.companies).toMatchObject([{ income_statement: expected }, { code: '2836' }])
+    expect(corrected.warnings).not.toContainEqual(warning)
+    expect(calls.filter((url) => url.pathname.endsWith('t164sb04'))).toHaveLength(5)
+    expect(calls.filter((url) => url.pathname.endsWith('t187ap06_L_ci'))).toHaveLength(first === 'screen' ? 6 : 5)
+  })
+
   it.each([
     ['2633', { 營業收入: '4178074.00' }, { min_net_margin: 126.89, max_net_margin: 126.91 }],
     ['2633', { 營業收入: '4178074.00' }, { min_operating_margin: 386 }],
     ['2836', { '基本每股盈餘（元）': '9.99' }, { min_eps: 9.99, max_eps: 9.99 }],
+    ['2633', { 營業收入: '4178074.00', '淨利（淨損）歸屬於母公司業主': '--' }, { min_operating_margin: 386 }],
+    ['2836', { '基本每股盈餘（元）': '9.99', '淨利（淨損）歸屬於母公司業主': '--' }, { min_eps: 9.99, max_eps: 9.99 }],
+    ['2633', { '本期淨利（淨損）': '--', '營業利益（損失）': '161350230' }, { min_operating_margin: 386 }],
+    ['2633', { '本期淨利（淨損）': '--', 營業收入: '4178074.00' }, { min_operating_margin: 386 }],
+    ['2836', { '本期淨利（淨損）': '--', '基本每股盈餘（元）': '9.99' }, { min_eps: 9.99, max_eps: 9.99 }],
   ] as const)('resolves %s individual differences before screening %o', async (code, override, filters) => {
     const changes: Record<string, Record<string, string>> = { [code]: override }
     replay(false, false, changes)
@@ -105,12 +287,13 @@ describe.each(['screen', 'fundamentals'])('first call to %s', (first) => {
       const result = await read(mode)
       expect(result.companies).toMatchObject([
         { income_statement: { net_margin_percent: 12.69, operating_margin_percent: 38.62 }, history: [{ net_margin_percent: 11.08 }] },
-        { income_statement: { eps: 0.61 }, history: [{ eps_year_to_date: 0.61, eps_basic_reported: mode === 'none' ? null : 0.22 }] },
+        { income_statement: { eps: 0.61, net_margin_percent: 28.63 }, history: [{ eps_year_to_date: 0.61, eps_basic_reported: mode === 'none' ? null : 0.22 }] },
       ])
       expect(result.warnings).toContainEqual(warning)
     }
     const filtered = await screen(true)
     expect(filtered.matched).toBe(0)
+    expect(filtered.statement_coverage).toMatchObject([{ individual: { candidates: 5, verified: 5 } }])
     expect(filtered.notes).toContainEqual(warning)
     const overview = await getStockOverviewTool.run({ symbol: code }, context)
     expect(overview.fundamentals).toMatchObject({ income_statement: expected })
@@ -119,10 +302,83 @@ describe.each(['screen', 'fundamentals'])('first call to %s', (first) => {
     expect(comparison.stocks).toContainEqual(expect.objectContaining({ code: '2633', net_margin_percent: 12.69 }))
     expect(comparison.warnings).toContainEqual(warning)
     delete changes[code]
-    vi.setSystemTime(Date.now() + 61 * 60_000)
-    const corrected = await read('latest')
+    const corrected = await read('all')
     expect(corrected.companies).toMatchObject([{ income_statement: { net_margin_percent: 12.69 } }, { income_statement: { eps: 0.61 } }])
     expect(corrected.warnings).not.toContainEqual(warning)
+    expect((await screen(true)).matched).toBe(0)
+    vi.setSystemTime(Date.now() + 61 * 60_000)
+    expect((await screen()).matched).toBe(0)
+  })
+})
+
+it.each([
+  ['16135023', 16135023, 38.62],
+  ['--', 16135023, 38.62],
+  ['16135023', null, 38.62],
+  ['--', null, null],
+  ['16135023', 0, 0],
+  ['16135023', -16135023, -38.62],
+  ['161350230', 161350230, 386.18],
+] as const)('compares general-industry operating amounts %s and %s within a single period', async (published, reported, margin) => {
+  const { fetchMock } = replay(false, false, { '2633': { '營業利益（損失）': published } })
+  const fetch = fetchMock.getMockImplementation()!
+  fetchMock.mockImplementation(async (url, init) => {
+    const response = await fetch(url, init)
+    if (!String(url).endsWith('t164sb04')) return response
+    const html = await response.text()
+    const profit = amount('營業利益（損失）', 4962858, 16135023)
+    if (html.includes('CO_ID=2836')) return new Response(html.replace('</table>', profit + '</table>'))
+    return new Response(html.replace(profit, reported === null ? '' : amount('營業利益（損失）', 4962858, reported)))
+  })
+  const result = await getFundamentalsTool.run({ symbols: ['2633', '2836'] }, context)
+  expect(result.companies).toMatchObject([
+    { income_statement: { operating_margin_percent: margin, net_margin_percent: 12.69,
+      source: { operating_income_dataset: reported !== null ? 't164sb04' : margin === null ? null : 'opendata/t187ap06_L_ci' } } },
+    { income_statement: { operating_income: null, operating_margin_percent: null, net_margin_percent: 28.63 } },
+  ])
+  const conflicts = (result.warnings as string[]).filter((message) => message.includes('operating income'))
+  expect(conflicts).toHaveLength(reported !== null && published !== '--' && Number(published) !== reported ? 1 : 0)
+})
+
+it('does not apply a prior-quarter company filing to a current operating margin', async () => {
+  const { fetchMock } = replay()
+  const fetch = fetchMock.getMockImplementation()!
+  fetchMock.mockImplementation(async (url, init) => {
+    const response = await fetch(url, init)
+    if (!String(url).endsWith('t164sb04')) return response
+    return new Response((await response.text()).replace('SSEASON=3', 'SSEASON=2').replace('16135023', '161350230'))
+  })
+  const result = await getFundamentalsTool.run({ symbols: ['2633'] }, context)
+  expect(result.companies).toMatchObject([{ income_statement: {
+    operating_income: 16_135_023_000, operating_margin_percent: null, source: { operating_income_dataset: 'opendata/t187ap06_L_ci' },
+  } }])
+  expect(result.warnings).toContainEqual(expect.stringMatching(/2633.*2026 Q3.*t164sb04.*identity/))
+})
+
+it.each([undefined, '', '-', '--', 'invalid', '0', '-1'])('verifies scope even when total income is %s', async (total) => {
+  replay(false, false, { '2633': { '本期淨利（淨損）': total, '營業利益（損失）': '161350230' } })
+  const result = await screenStocksTool.run({ market: 'tse', min_operating_margin: 386 }, context)
+  expect(result.matched).toBe(0)
+  expect(result.statement_coverage).toMatchObject([{ individual: { candidates: 5, verified: 5 }, requests: 5 }])
+})
+
+it('withholds unverified earnings and margins when total income and the company report are missing', async () => {
+  replay(true, false, { '2836': { '本期淨利（淨損）': '--', '基本每股盈餘（元）': '9.99' } })
+  const result = await screenStocksTool.run({ market: 'tse', min_eps: 9.99 }, context)
+  expect(result.matched).toBe(0)
+  expect(result.statement_coverage).toMatchObject([{ individual: { candidates: 5, verified: 0 }, excluded_unverified: 5 }])
+  const read = await getFundamentalsTool.run({ symbols: ['2836'] }, context)
+  expect(read.companies).toMatchObject([{ income_statement: { eps: null, revenue: null, net_margin_percent: null } }])
+})
+
+describe.each(['淨利（淨損）歸屬於母公司業主', '淨利（損）歸屬於非控制權益'])('attribution field %s', (field) => {
+  it.each(['', '-', '--', 'n/a', '0', '-1'])('only counts numeric disclosures as attributed, value=%s', async (value) => {
+    const disclosed = value === '0' || value === '-1'
+    const { calls } = replay(false, false, { '2633': { [field]: value } })
+    const result = await screenStocksTool.run({ market: 'tse', sort_by: 'eps' }, context)
+    const candidates = disclosed ? 4 : 5
+    expect(result.statement_coverage).toMatchObject([{ individual: { candidates, verified: candidates }, requests: candidates }])
+    expect(calls.filter((url) => url.pathname.endsWith('t164sb04'))).toHaveLength(candidates)
   })
 })
 

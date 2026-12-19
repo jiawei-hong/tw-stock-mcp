@@ -153,7 +153,8 @@ export const getStockOverviewTool: Tool<Input> = {
     )
     const quote = quoteResult?.quotes[0] ?? null
     const market: Market | null = resolution.market ?? quote?.market ?? null
-    if (quoteResult && !quote) warnings.push('Quote unavailable: the exchange returned no realtime data for this code.')
+    if (quoteResult?.warnings.length) warnings.push(...quoteResult.warnings)
+    else if (quoteResult && !quote) warnings.push('Quote unavailable: the exchange returned no realtime data for this code.')
 
     const today = taipeiToday()
     const isEtf = classifySecurity(code) === 'etf'
@@ -200,7 +201,7 @@ export const getStockOverviewTool: Tool<Input> = {
         const found = report.rows.get(code)?.ownership
         if (!found) {
           const hint = market === 'otc' ? ' (TPEx publishes it for stocks only, not ETFs)' : ''
-          warnings.push(`Foreign ownership: ${code} is not in the ${EXCHANGE[market]} report for ${report.date}${hint}.`)
+          warnings.push(report.conflicts.get(code) ?? `Foreign ownership: ${code} is not in the ${EXCHANGE[market]} report for ${report.date}${hint}.`)
           return null
         }
         const { date, foreign_percent, limit_percent, remaining_percent } = found

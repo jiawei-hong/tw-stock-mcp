@@ -14,6 +14,11 @@ import type { Tool } from '../mcp/server.js'
 import { securityOutputSchema } from './search-security.js'
 
 type Input = { symbols: string[]; market?: Market; odd_lot?: boolean }
+type RequestedQuote = { input: string; code: string; market: Market | null }
+
+function matches(request: RequestedQuote, quote: Pick<Quote, 'code' | 'market'>) {
+  return request.code === quote.code && (!request.market || request.market === quote.market)
+}
 
 type Unresolved = {
   input: string
@@ -188,7 +193,7 @@ export const getQuoteTool: Tool<Input> = {
   description: [
     'Near-realtime quotes for Taiwan stocks and ETFs from TWSE MIS, covering both TWSE (上市) and TPEx (上櫃).',
     'Accepts codes ("2330", "2330.TW", "6488.TWO") or exact names ("台積電", "M31"). Name matching ignores width, case and whitespace. Each quote lists its original inputs.',
-    'A .TW or .TWO suffix requests that exact code. Only market restricts the exchange. Omit market to check both.',
+    'A .TW or .TWO suffix requests that exact code. Codes check both exchanges unless market is supplied. Names apply only to the exchange where the name was resolved.',
     'Prices use the reported currency. Volume is in lots of lot_size units for the regular session, or in shares for odd_lot. End-of-day totals in get_history also include odd-lot and after-hours trades.',
     'price_source identifies MIS z or a corroborated earlier regular-session trade.z. A missing price with zero volume means no_trade. Otherwise unknown_trade means the last trade could not be confirmed.',
     'Inputs that cannot be resolved are listed in `unresolved` with suggestions rather than failing the whole call.',
@@ -290,7 +295,7 @@ export const getQuoteTool: Tool<Input> = {
 
   async run({ symbols, market, odd_lot = false }, { signal }) {
     const unresolved: Unresolved[] = []
-    const inputsByCode = new Map<string, string[]>()
+    const requests: RequestedQuote[] = []
     const warnings: string[] = []
     const report = (input: string, resolution: Extract<Resolution, { ok: false }>) => {
       const reason = resolution.reason === 'not_listed' ? 'name_not_found' : resolution.reason
@@ -300,58 +305,57 @@ export const getQuoteTool: Tool<Input> = {
     }
 
     for (const input of symbols) {
-      let code = normaliseCode(searchKey(input))
-      if (!code) {
-        try {
-          const resolution = await resolveSecurity(input, market)
-          if (!resolution.ok) {
-            report(input, resolution)
-            continue
-          }
-          code = resolution.code
-        } catch (error) {
-          warnings.push(`Could not look up "${input}": ${errorText(error)}`)
-          unresolved.push({ input, reason: 'lookup_failed', suggestions: [] })
-          continue
-        }
+      const code = normaliseCode(searchKey(input))
+      if (code) {
+        requests.push({ input, code, market: market ?? null })
+        continue
       }
-      inputsByCode.set(code, [...(inputsByCode.get(code) ?? []), input])
+      try {
+        const resolution = await resolveSecurity(input, market)
+        if (resolution.ok) requests.push({ input, code: resolution.code, market: resolution.market })
+        else report(input, resolution)
+      } catch (error) {
+        warnings.push(`Could not look up "${input}": ${errorText(error)}`)
+        unresolved.push({ input, reason: 'lookup_failed', suggestions: [] })
+      }
     }
 
     const options = { market, oddLot: odd_lot, signal }
-    const result = await fetchQuotes([...inputsByCode.keys()], options)
-    const retry: string[] = []
-    const missing: string[] = []
-    for (const code of result.missing) {
-      for (const input of inputsByCode.get(code)!) {
+    const result = await fetchQuotes(requests, options)
+    const retry: RequestedQuote[] = []
+    const resolved: RequestedQuote[] = []
+    for (const request of requests) {
+      const { input, code } = request
+      if (result.missing.includes(code) && normaliseCode(searchKey(input))) {
         const resolution = await resolveSecurity(input, market)
         if (resolution.ok && resolution.code !== code) {
-          if (result.missing.includes(resolution.code)) {
-            missing.push(input)
-            continue
-          }
-          const aliases = inputsByCode.get(resolution.code)
-          if (!aliases) retry.push(resolution.code)
-          inputsByCode.set(resolution.code, [...(aliases ?? []), input].sort((a, b) => symbols.indexOf(a) - symbols.indexOf(b)))
-        } else if (!resolution.ok && (resolution.reason === 'other_market' || resolution.reason === 'ambiguous_name')) {
+          const alias = { input, code: resolution.code, market: resolution.market }
+          resolved.push(alias)
+          if (!requests.some((item) => item.code === alias.code && (!item.market || item.market === alias.market))) retry.push(alias)
+          continue
+        }
+        if (!resolution.ok && (resolution.reason === 'other_market' || resolution.reason === 'ambiguous_name')) {
           report(input, resolution)
-        } else {
-          missing.push(input)
+          continue
         }
       }
+      resolved.push(request)
     }
     if (retry.length) {
       const extra = await fetchQuotes(retry, options)
       result.quotes.push(...extra.quotes)
       result.warnings.push(...extra.warnings)
-      for (const code of extra.missing) missing.push(...inputsByCode.get(code)!)
     }
-    for (const input of missing) unresolved.push({ input, reason: 'no_quote', suggestions: await suggest(input, market) })
+    for (const request of resolved) {
+      if (!result.quotes.some((quote) => matches(request, quote))) {
+        unresolved.push({ input: request.input, reason: 'no_quote', suggestions: await suggest(request.input, request.market ?? undefined) })
+      }
+    }
 
     warnings.push(...result.warnings)
     const quotes = await withNav(result.quotes, warnings, signal)
     return {
-      quotes: quotes.map((quote) => ({ ...quote, inputs: inputsByCode.get(quote.code) })),
+      quotes: quotes.map((quote) => ({ ...quote, inputs: resolved.filter((item) => matches(item, quote)).map((item) => item.input) })),
       unresolved,
       warnings,
       retrieved_at: new Date().toISOString(),

@@ -146,7 +146,7 @@ export function normaliseQuote(row: MisRow, oddLot: boolean, now = new Date()): 
     code,
     name: row.n ?? '',
     full_name: row.nf || null,
-    market: row.ex === 'otc' ? 'otc' : 'tse',
+    market: row.ex?.toLowerCase() === 'otc' ? 'otc' : 'tse',
     ...tradingUnits(code, tradeDate, row.xf),
     session: oddLot ? 'odd_lot' : 'regular',
     price,
@@ -179,20 +179,55 @@ function rowKey(row: MisRow): string | undefined {
   return tickerKey(row.ex, row.c)
 }
 
+function latestQuote(rows: MisRow[], oddLot: boolean, now: Date, warnings: string[]): Quote | null {
+  const snapshots = rows.map((row) => normaliseQuote(row, oddLot, now))
+  if (snapshots.length === 1) return snapshots[0]
+  const timestamp = (quote: Quote) => `${quote.trade_date ?? ''} ${quote.quote_time ?? ''}`
+  const latest = snapshots.map(timestamp).sort().at(-1)!
+  const current = snapshots.filter((quote) => timestamp(quote) === latest)
+  if (current.length === 1) return current[0]
+
+  const quote = current[0]
+  const conflicts: string[] = []
+  const merge = <K extends keyof Quote>(key: K) => {
+    const values = new Map<string, Quote[K]>()
+    for (const row of current) {
+      const value = row[key]
+      if (value === null || value === '' || (Array.isArray(value) && !value.length)) continue
+      if (key === 'status' && value === 'unknown_trade') continue
+      values.set(JSON.stringify(value), value)
+    }
+    if (values.size > 1) conflicts.push(key)
+    else if (values.size === 1) quote[key] = [...values.values()][0]
+  }
+  for (const key of Object.keys(quote) as (keyof Quote)[]) merge(key)
+  if (!conflicts.length) return quote
+  warnings.push(`MIS ${quote.market} ${quote.code} ${quote.session} ${latest} has conflicting ${conflicts.join(', ')}. Quote withheld.`)
+  return null
+}
+
 /**
  * Fetches realtime quotes from TWSE MIS. When `market` is omitted, both
  * markets are queried and whichever lists the code answers.
  */
 export async function fetchQuotes(
-  codes: readonly string[],
+  codes: readonly (string | { code: string; market: Market | null })[],
   options: { market?: Market; oddLot?: boolean; signal?: AbortSignal } = {}
 ): Promise<QuoteFetchResult> {
-  const unique = [...new Set(codes.map((code) => code.toUpperCase()))]
-  const markets = options.market ? [options.market] : MARKETS
-  const tickers = unique.flatMap((code) => markets.map((market) => tickerKey(market, code)))
+  const targets = new Map<string, Set<Market>>()
+  for (const input of codes) {
+    const code = (typeof input === 'string' ? input : input.code).toUpperCase()
+    const market = options.market ?? (typeof input === 'string' ? null : input.market)
+    const venues = targets.get(code) ?? new Set<Market>()
+    for (const venue of market ? [market] : MARKETS) venues.add(venue)
+    targets.set(code, venues)
+  }
+  const tickers = [...targets].flatMap(([code, venues]) =>
+    MARKETS.filter((market) => venues.has(market)).map((market) => tickerKey(market, code))
+  )
   const endpoint = `${MIS_BASE_URL}/get${options.oddLot ? 'Odd' : 'Stock'}Info.jsp`
 
-  const rows = new Map<string, MisRow>()
+  const rows = new Map<string, MisRow[]>()
   const failures: string[] = []
   for (let offset = 0; offset < tickers.length; offset += MIS_BATCH_SIZE) {
     options.signal?.throwIfAborted()
@@ -206,7 +241,10 @@ export async function fetchQuotes(
       const wanted = new Set(batch)
       for (const row of data.msgArray) {
         const key = row && rowKey(row)
-        if (key && wanted.has(key) && !rows.has(key)) rows.set(key, row)
+        if (!key || !wanted.has(key)) continue
+        const entries = rows.get(key) ?? []
+        entries.push(row)
+        rows.set(key, entries)
       }
     } catch (error) {
       options.signal?.throwIfAborted()
@@ -221,19 +259,18 @@ export async function fetchQuotes(
   const now = new Date()
   const quotes: Quote[] = []
   const missing: string[] = []
-  for (const code of unique) {
-    const found = markets
-      .map((market) => rows.get(tickerKey(market, code)))
-      .filter((row): row is MisRow => row !== undefined)
-    if (found.length === 0) missing.push(code)
-    for (const row of found) quotes.push(normaliseQuote(row, options.oddLot ?? false, now))
+  const warnings = failures.length ? [`Some quote batches failed and may be incomplete: ${failures.join('; ')}`] : []
+  for (const code of targets.keys()) {
+    let found = false
+    for (const market of MARKETS) {
+      const entries = rows.get(tickerKey(market, code))
+      if (!entries) continue
+      found = true
+      const quote = latestQuote(entries, options.oddLot ?? false, now, warnings)
+      if (quote) quotes.push(quote)
+    }
+    if (!found) missing.push(code)
   }
 
-  return {
-    quotes,
-    missing,
-    warnings: failures.length
-      ? [`Some quote batches failed and may be incomplete: ${failures.join('; ')}`]
-      : [],
-  }
+  return { quotes, missing, warnings }
 }

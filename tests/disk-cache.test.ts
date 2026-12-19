@@ -3,6 +3,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import { twseDailyUrl, loadTpexDaily, loadTwseDaily, resetDailyQuotesCache, tpexDailyUrl } from '../src/core/daily-quotes.js'
+import { dayTradingUrl, loadDayTrading, resetDayTradingCache } from '../src/core/day-trading.js'
 import {
   CACHE_DIR_ENV,
   cacheIfClosedMonth,
@@ -404,7 +405,24 @@ describe('call sites', () => {
     expect(await loadInstitutional(PAST, 'tse')).toMatchObject([{ foreign_net: 0 }])
   })
 
-  it.each(['115.11.17', '115 年 11 月 17 日', '（附註：未含盤後）115 年 11 月 17 日'])('rejects %s titles before caching November 18 flow reports', async (wrong) => {
+  it.each([
+    '115.11.17', '115 年 11 月 17 日', '（附註：未含盤後）115 年 11 月 17 日',
+    '115年11月17日 - 3 項', '「附註：未含盤後」115 年 11 月 17 日',
+    '〈附註：未含盤後〉資料日：115年11月17日',
+    '115年11月17日 - 3 日合計',
+    '附註：未含盤後、資料日期：115年11月17日',
+    '附註：未含盤後、資料日期為115年11月17日',
+    '附註：未含盤後、資料日期係115年11月17日',
+    '附註：未含盤後、資料日期=115年11月17日',
+    '附註：未含盤後、資料日期 115年11月17日',
+    '（附註：未含盤後、資料日期係115年11月17日）',
+    '（附註：未含盤後、資料日期=115年11月17日）',
+    '（附註：未含盤後、資料日期＝115年11月17日）',
+    '（附註：未含盤後、資料日期 民國115年11月17日）',
+    '（附註：未含盤後、資料日期（民國）115年11月17日）',
+    '【說明：扣除（盤後）、資料日為民國115年11月17日】',
+    '「備註：資料日期是１１５年１２月１７日」',
+  ])('rejects %s titles before caching November 18 flow reports', async (wrong) => {
     vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
     const day = '2026-11-18'
     let date = wrong
@@ -420,7 +438,7 @@ describe('call sites', () => {
     await expect(loadMargin(day, 'tse')).rejects.toThrow(/instead of 2026-11-18/)
     expect(await cached(summaryUrl(day))).toBe(false)
     expect(await cached(marginUrl(day, 'tse'))).toBe(false)
-    date = '115.11.18'
+    date = '115年11月18日（註１．115年11月17日修正）'
     for (let attempt = 0; attempt < 2; attempt++) {
       resetMarginCache()
       resetInstitutionalCache()
@@ -428,6 +446,31 @@ describe('call sites', () => {
       expect(await loadMargin(day, 'tse')).toMatchObject({ summary: { margin: { balance: 0 } } })
     }
     expect(calls).toHaveLength(4)
+  })
+
+  it('rechecks a mixed TWTB4U report before serving or storing its summary', async () => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const date = '2026-11-24'
+    const url = dayTradingUrl(date, 'tse')
+    const report = twseTables(date, [
+      { title: '115年11月23日 當日沖銷交易統計資訊', fields: ['當日沖銷交易總成交股數'], data: [['5757871000', '36.1', '557610011110', '50.06', '562530559330', '50.50']] },
+      { title: '115年11月24日 當日沖銷交易標的及成交量值', fields: ['當日沖銷交易成交股數'], data: [['2603', '長榮', '', '25009000', '6153783000', '6232005000']] },
+    ])
+    const cache = new DiskCache({ dir })
+    expect(await cache.write(url, { mode: 'immutable', date }, report)).toBe(true)
+    const { calls } = stubFetch({ 'www.twse.com.tw': () => report })
+    expect(await loadDayTrading(date, 'tse')).toMatchObject({ totals: null, rows: [{ code: '2603' }] })
+    expect(await cached(url)).toBe(false)
+    Object.assign(report.tables[0], {
+      title: '115年11月24日 當日沖銷交易統計資訊',
+      data: [['2339964000', '17.72', '121167698830', '28.01', '121294153740', '28.04']],
+    })
+    for (let i = 0; i < 2; i++) {
+      expect(await loadDayTrading(date, 'tse')).toMatchObject({ totals: { volume: 2_339_964_000 } })
+      expect(await cached(url)).toBe(true)
+      resetDayTradingCache()
+    }
+    expect(calls).toHaveLength(2)
   })
 
   it('rechecks the title when reading an older flow cache and replaces the conflicting report', async () => {
@@ -500,7 +543,7 @@ describe('call sites', () => {
 
   it('keeps past TWSE daily quotes, and not a TPEx answer for the wrong day', async () => {
     stubFetch({
-      'www.twse.com.tw': () => twseTables(PAST, [{ fields: quoteFields.tse, title: '每日收盤行情', data: [['2330', '台積電', '1', '1', '1', '1', '1', '1', '1005', '+', '5']] }]),
+      'www.twse.com.tw': () => twseTables(PAST, [{ fields: quoteFields.tse, title: '每日收盤行情', data: [['2330', '台積電', '1', '1', '1005', '1005', '1005', '1005', '1005', '+', '5']] }]),
       // An answer for another day, as the older stk_quote_result.php gave whatever `d` said.
       'www.tpex.org.tw': () => tpexTables(TODAY, [['6488', '環球晶', '700']]),
     })
@@ -580,7 +623,8 @@ describe('security directory on disk', () => {
     const disk = await run()
     expect(disk.quality).toMatchObject({ sources: [{ provider: 'openapi.tdcc.com.tw', dataset: '/v1/opendata/1-1', access: 'disk', retrieved_at: null }] })
     for (const result of [first, shared, disk, await run()]) {
-      expect(result.quality).toMatchObject({ method_version: 4, method: expect.stringContaining('TDCC 1-1'), data_date: null })
+      expect(result.quality).toMatchObject({ method: expect.stringContaining('TDCC 1-1'), data_date: null })
+      expect(Object.keys(result.quality as object).sort()).toEqual(['data_date', 'date_scope', 'method', 'query_date', 'retrieval_note', 'sources'])
       expect(result.results).toEqual(first.results)
     }
     expect(calls).toHaveLength(1)

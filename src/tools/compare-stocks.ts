@@ -520,7 +520,7 @@ export const compareStocksTool: Tool<Input> = {
 
       if (foreign[row.market] && row.foreign_ownership_percent === null) {
         const hint = row.market === 'otc' ? ' (TPEx publishes it for stocks only, not ETFs)' : ''
-        notes.push(`${row.code}: foreign_ownership_percent is null: not in the ${LABEL[row.market]} foreign ownership report${hint}.`)
+        notes.push(foreign[row.market]?.conflicts.get(row.code) ?? `${row.code}: foreign_ownership_percent is null: not in the ${LABEL[row.market]} foreign ownership report${hint}.`)
       }
     }
 

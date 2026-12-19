@@ -211,10 +211,27 @@ describe('get_institutional_trading', () => {
     expect(corrected.market_summary).toMatchObject({ total: { buy: 579_499_181_199, sell: 558_029_443_099, net: 21_469_738_100 } })
   })
 
-  it.each(['115年12月18日（期間：115年12月1日至17日）', '115年12月18日（註1：115年12月17日修正）'])(
-    'rechecks the date outside a note and accepts the corrected summary %s', async (corrected) => {
+  it.each([
+    ['（附註：未含盤後）115 年 12 月 17 日', '115年12月18日（期間：115年12月1日至17日）'],
+    ['（附註：未含盤後）115 年 12 月 17 日', '115年12月18日（註1：115年12月17日修正）'],
+    ['115年12月17日 - 3 項', '115年12月18日（註1、115年12月17日修正）'],
+    ['「附註：未含盤後」115 年 12 月 17 日', '115年12月18日（註1、115年12月17日修正）'],
+    ['〈附註：未含盤後〉資料日：115年12月17日', '115年12月18日（註１．115年12月17日修正）'],
+    ['115年12月17日 - 3 日合計', '115年12月18日（註１．115年12月17日修正）'],
+    ['附註：未含盤後、資料日期：115年12月17日', '115年12月18日（註１．115年12月17日修正）'],
+    ['附註：未含盤後、資料日期為115年12月17日', '115年12月18日（註１．115年12月17日修正）'],
+    ['附註：未含盤後、資料日期係115年12月17日', '115年12月18日（註１．115年12月17日修正）'],
+    ['附註：未含盤後、資料日期=115年12月17日', '115年12月18日（註１．115年12月17日修正）'],
+    ['附註：未含盤後、資料日期 115年12月17日', '115年12月18日（註１．115年12月17日修正）'],
+    ['（附註：未含盤後、資料日期係115年12月17日）', '115年12月18日（註１．115年12月17日修正）'],
+    ['（附註：未含盤後、資料日期=115年12月17日）', '115年12月18日（註１．115年12月17日修正）'],
+    ['（附註：未含盤後、資料日期＝115年12月17日）', '115年12月18日（註１．115年12月17日修正）'],
+    ['（附註：未含盤後、資料日期 民國115年12月17日）', '115年12月18日（附註：資料日期 民國115年12月17日修正）'],
+    ['（附註：未含盤後、資料日期（民國）115年12月17日）', '115年12月18日（附註：資料日期（民國）115年12月1日至17日）'],
+  ])(
+    'rechecks the date outside a note in %s and accepts the corrected summary %s', async (wrong, corrected) => {
       vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
-      let tail = '（附註：未含盤後）115 年 12 月 17 日'
+      let tail = wrong
       const { calls } = stubFetch({
         'www.twse.com.tw': (url) => url.pathname.endsWith('BFI82U')
           ? { stat: 'OK', date: '20261218', title: '三大法人買賣金額統計表' + tail, data: tail === corrected ? summary1218 : summaryRows }
@@ -225,6 +242,7 @@ describe('get_institutional_trading', () => {
       for (const quality of [false, true]) {
         const result = await run(quality)
         expect(result.market_summary).toBeNull()
+        expect(result.top_buyers).toMatchObject([{ code: '2330', total_net: 743_613 }])
         expect(result.notes).toContainEqual(expect.stringMatching(/BFI82U.*2026-12-18/))
       }
       tail = corrected

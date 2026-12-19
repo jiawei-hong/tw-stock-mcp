@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 
-import { cachedCompanyIncome, type CompanyIncome, loadCompanyIncome, QUARTER_END, type ReportScope, resetCompanyIncomeCache, statementPacer } from './company-income.js'
+import { cachedCompanyIncome, type CompanyIncome, loadCompanyIncome, QUARTER_END, quarterLabel, type ReportScope, resetCompanyIncomeCache, statementPacer } from './company-income.js'
 import { requestJson } from './http.js'
 import type { Market } from './market.js'
 import { marketDate, strictNumber, taipeiToday } from './market.js'
@@ -83,6 +83,7 @@ export type IncomeStatement = {
   source: {
     dataset: string
     revenue_dataset: string | null
+    operating_income_dataset: string | null
     eps_dataset: string | null
     net_income_dataset: string | null
     report_scope: ReportScope | null
@@ -273,6 +274,7 @@ type IncomeContext = {
   code?: string
   warnings?: string[]
   company?: CompanyIncome | null
+  onConflict?: () => void
 }
 
 function incomeRevenue(row: Row, { template, market, mops }: IncomeContext) {
@@ -304,18 +306,25 @@ function incomeRevenue(row: Row, { template, market, mops }: IncomeContext) {
   return field ? result(amount(field), [field], 'reported') : result(null, [], 'unresolved')
 }
 
+function disclosed(row: Row, ...fields: string[]) {
+  for (const field of fields) {
+    const value = strictNumber(text(row, field))
+    if (value !== null) return value
+  }
+  return null
+}
+
 export function needsIndividualIncome(row?: Row) {
-  return !!row && text(row, '本期淨利（淨損）', '本期稅後淨利（淨損）') !== null &&
-    text(row, '淨利（淨損）歸屬於母公司業主', '淨利（損）歸屬於母公司業主', '淨利（淨損）歸屬於非控制權益', '淨利（損）歸屬於非控制權益') === null
+  return !!row && !incomeAttribution(row).consolidated
 }
 
 export function incomeAttribution(row: Row, publishedTemplate = true) {
-  const parent = strictNumber(text(row, '淨利（淨損）歸屬於母公司業主', '淨利（損）歸屬於母公司業主'))
-  const total = strictNumber(text(row, '本期淨利（淨損）', '本期稅後淨利（淨損）'))
-  const minority = strictNumber(text(row, '淨利（淨損）歸屬於非控制權益', '淨利（損）歸屬於非控制權益'))
+  const parent = disclosed(row, '淨利（淨損）歸屬於母公司業主', '淨利（損）歸屬於母公司業主')
+  const total = disclosed(row, '本期淨利（淨損）', '本期稅後淨利（淨損）')
+  const minority = disclosed(row, '淨利（淨損）歸屬於非控制權益', '淨利（損）歸屬於非控制權益')
   const predecessorFields = ['淨利（淨損）歸屬於共同控制下前手權益', '淨利（損）歸屬於共同控制下前手權益']
   const includesPredecessor = publishedTemplate || predecessorFields.some((field) => Object.hasOwn(row, field))
-  const predecessor = includesPredecessor ? strictNumber(text(row, ...predecessorFields)) : 0
+  const predecessor = includesPredecessor ? disclosed(row, ...predecessorFields) : 0
   const consolidated = parent !== null || minority !== null || predecessor !== null && predecessor !== 0
   const derived = total !== null && minority !== null && predecessor !== null ? total - minority - predecessor : null
   const conflict = parent !== null && derived !== null && derived !== parent
@@ -341,33 +350,47 @@ export function parseIncome(row: Row | undefined, context: IncomeContext = {}): 
     ? PATHS[context.market].income(context.template) : 't187ap06'
   const label = `${period.year} Q${period.season}`
   const prefix = `${context.code ?? codeOf(row)}: ${label} ${dataset}`
-  const needsVerification = Boolean(context.market) && needsIndividualIncome(row)
+  const reportConflict = (field: string, action = 'Value withheld.') => {
+    context.onConflict?.()
+    context.warnings?.push(`${prefix} ${field} conflicts with MOPS t164sb04. ${action}`)
+  }
+  const needsVerification = Boolean(context.market) && !consolidated
   const individualScope = !consolidated && company?.scope === 'individual'
   const denominator = summary.revenue_fields.includes('營業收入') ? '營業收入合計'
     : summary.revenue_fields.includes('利息淨收益') ? '淨收益' : null
   const companyRevenue = individualScope && denominator && filing?.operatingRevenueField === denominator
     ? twd(filing.operatingRevenue) : null
   if (companyRevenue !== null && summary.revenue !== null && summary.revenue !== companyRevenue) {
-    context.warnings?.push(`${prefix} revenue conflicts with MOPS t164sb04. Using the company YTD ${denominator}.`)
+    reportConflict('revenue', `Using the company YTD ${denominator}.`)
   }
   const revenue = companyRevenue ?? (needsVerification && !verified ? null : summary.revenue)
   const revenue_fields = !context.mops && companyRevenue !== null && denominator ? [denominator] : summary.revenue_fields
   const named = strictNumber(text(row, '保險收入', '保險收入合計'))
   if (verified && named !== null && named !== filing.revenue) {
-    context.warnings?.push(`${prefix} 保險收入 conflicts with MOPS t164sb04. Using the company insurance revenue.`)
+    reportConflict('保險收入', 'Using the company insurance revenue.')
   }
   const mismatch = (name: string, value: number | null, other?: number | null) => {
     if (value === null || other == null || value === other) return false
-    context.warnings?.push(`${prefix} ${name} conflicts with MOPS t164sb04. Value withheld.`)
+    reportConflict(name)
     return true
   }
   const serviceConflict = insurer && mismatch('insurance service result', service ?? published, filing?.service)
-  const profitConflict = insurer && mismatch('operating income', profit, filing?.operating)
+  const general = individualScope && denominator === '營業收入合計' && filing?.operatingRevenueField === denominator
+  const conflictingRows = (insurer || general) && filing?.conflicts.has('營業利益（損失）')
+  if (conflictingRows) {
+    context.onConflict?.()
+    context.warnings?.push(`${prefix} YTD operating income conflicts within MOPS t164sb04. Operating income and margin withheld.`)
+  }
+  const profitConflict = conflictingRows || insurer && mismatch('operating income', profit, filing?.operating)
+  const companyProfit = general ? filing.operating : null
+  if (companyProfit !== null && profit !== null && companyProfit !== profit) {
+    reportConflict('operating income', 'Using the company YTD operating income.')
+  }
   const totalConflict = mismatch('net income', total, filing?.net)
   let eps = strictNumber(text(row, '基本每股盈餘（元）', '基本每股盈餘', 'EPS'))
   const companyEps = !context.mops && (insurer || individualScope) && filing && filing.basic !== null
   if (companyEps) {
-    if (eps !== null && eps !== filing.basic) context.warnings?.push(`${prefix} EPS conflicts with MOPS t164sb04. Using the company YTD EPS.`)
+    if (eps !== null && eps !== filing.basic) reportConflict('EPS', 'Using the company YTD EPS.')
     eps = filing.basic
   } else if (needsVerification) {
     if (eps !== null) context.warnings?.push(`${prefix} YTD EPS unavailable without a matching company t164sb04 value.`)
@@ -377,9 +400,9 @@ export function parseIncome(row: Row | undefined, context: IncomeContext = {}): 
     context.warnings?.push(`${context.code ?? codeOf(row)}: ${label} ${dataset} revenue is unknown due to missing or conflicting fields (${revenue_fields.join(', ') || 'unknown template'}).`)
   }
   const gross = twd(number(row, '營業毛利（毛損）淨額', '營業毛利（毛損）'))
-  const operating = profitConflict ? null : twd(profit)
-  const individual = individualScope && total !== null && total === company.ytd.net
-  const net = conflict || totalConflict ? null : twd(parent ?? derived ?? (individual ? total : null))
+  const operating = profitConflict ? null : twd(companyProfit ?? profit)
+  const individual = individualScope && company.ytd.net !== null && !totalConflict
+  const net = conflict || totalConflict ? null : twd(parent ?? derived ?? (individual ? company.ytd.net : null))
   if (conflict) {
     context.warnings?.push(`${prefix} reported parent income conflicts with total less noncontrolling and predecessor interests. Net margin and ROE are unknown.`)
   } else if (incomplete) {
@@ -393,6 +416,7 @@ export function parseIncome(row: Row | undefined, context: IncomeContext = {}): 
     source: {
       dataset, statement_date: marketDate(text(row, '出表日期', 'Date')),
       revenue_dataset: verified || companyRevenue !== null ? 't164sb04' : revenue !== null ? dataset : null,
+      operating_income_dataset: operating === null ? null : companyProfit !== null ? 't164sb04' : dataset,
       eps_dataset: eps === null ? null : companyEps ? 't164sb04' : dataset,
       net_income_dataset: net === null ? null : individual ? 't164sb04' : dataset,
       report_scope: consolidated ? 'consolidated' : individualScope ? 'individual' : null,
@@ -602,7 +626,7 @@ function screenLookups(incomes: Map<string, Quarterly>, market: Market, options:
   if (options.verifyIndividual !== false) for (const [code, { industry, row }] of incomes) {
     const insurance = industry === 'ins' && incomePeriod(row)!.year >= 2026
     if (!insurance && !needsIndividualIncome(row)) continue
-    const net = twd(strictNumber(text(row, '本期淨利（淨損）', '本期稅後淨利（淨損）')))
+    const net = twd(disclosed(row, '本期淨利（淨損）', '本期稅後淨利（淨損）'))
     const margin = ratio(net, incomeRevenue(row, { template: industry, market }).revenue)
     const likely = !options.margin || margin !== null && margin >= (options.margin.min ?? -Infinity) && margin <= (options.margin.max ?? Infinity)
     candidates.push({ code, group: insurance ? 'insurance' : 'individual', amount: Math.abs(net ?? 0), likely })
@@ -637,7 +661,7 @@ function incomeLoader(market: Market, warnings: string[], signal?: AbortSignal, 
         const page = cached ?? loadCompanyIncome(code, market, period, pacer, signal, () => {
           if (screen) screen.coverage.requests++
         })
-        company = await settle(`${code} MOPS ${insurance ? 'insurance' : 'individual'} income t164sb04`, page, warnings)
+        company = await settle(`${code} ${quarterLabel(period)} MOPS ${insurance ? 'insurance' : 'individual'} income t164sb04`, page, warnings)
         signal?.throwIfAborted()
         if (counts) {
           if (company && (insurance || company.scope === 'individual')) counts.verified++
@@ -648,7 +672,10 @@ function incomeLoader(market: Market, warnings: string[], signal?: AbortSignal, 
       }
       if (!company || !insurance && company.scope !== 'individual') screen?.unverified.add(code)
     }
-    return parseIncome(entry?.row, { market, template: entry?.industry, warnings, company })
+    return parseIncome(entry?.row, {
+      market, template: entry?.industry, warnings, company,
+      onConflict: () => cache.delete(`${BASE_URL[market]}/${entry?.dataset}`),
+    })
   }
 }
 

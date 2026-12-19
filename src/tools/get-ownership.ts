@@ -308,8 +308,10 @@ export const getOwnershipTool: Tool<Input> = {
         .map((target) => ({ market: target, row: loaded.foreign[target]?.rows.get(entry.code) }))
         .find((hit) => hit.row)
       const foreign = found?.row?.ownership ?? null
+      const conflict = entry.markets.map((target) => loaded.foreign[target]?.conflicts.get(entry.code)).find(Boolean)
+      if (conflict) warnings.push(conflict)
       const distributionLoaded = loaded.distributions !== null
-      const foreignLoaded = entry.markets.every((target) => loaded.foreign[target])
+      const foreignLoaded = !conflict && entry.markets.every((target) => loaded.foreign[target])
 
       if (!distribution && !foreign) {
         unresolved.push({

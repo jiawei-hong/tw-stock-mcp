@@ -173,7 +173,14 @@ export const getDayTradingTool: Tool<Input> = {
     }
 
     const coverage: FlowCoverage[] = []
-    for (const [market, day] of days) recordFlowDay(coverage, market, 'dayTrading', date, day !== null)
+    for (const [market, day] of days) {
+      const entry = recordFlowDay(coverage, market, 'dayTrading', date, day !== null && !day.detailIssue)
+      if (day?.detailIssue) notes.push(`${entry.dataset}: ${day.detailIssue}`)
+      if (day?.summaryIssue) {
+        entry.missing_summary_dates = [date]
+        notes.push(`${entry.dataset}: ${day.summaryIssue}`)
+      }
+    }
 
     /** Adds each stock's total volume, one full-market request per exchange that has rows. */
     const withVolumes = async (rows: DayTradeRow[]): Promise<StockDayTrade[]> => {

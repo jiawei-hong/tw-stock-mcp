@@ -20,21 +20,93 @@ const dailyQuotes = (date: string, rows: unknown[][]) => ({
 })
 
 it.each([
-  ['0', 0],
+  ['0', null],
   ['1,001', 1001],
   ['--', null],
   ['-1', null],
   ['0.5', null],
   ['9,007,199,254,740,992', null],
 ] as const)('keeps only nonnegative safe share counts in both markets and their daily bars (%s)', (raw, expected) => {
-  const twse = ['2330', '台積電', raw, '1', '100', '100', '100', '100', '100', '', '0']
+  const trades = raw === '0' ? '0' : '1'
+  const twse = ['2330', '台積電', raw, trades, '100', '100', '100', '100', '100', '', '0']
   const tpex = [...row6488]
   tpex[8] = raw
+  tpex[10] = trades
   const quotes = [
     ...parseTwseDaily({ stat: 'OK', tables: [{ title: '每日收盤行情', fields: quoteFields.tse, data: [twse] }] })!.quotes,
     ...parseTpexDaily(dailyQuotes('20251124', [tpex]))!,
   ]
   expect([...toDayBars(quotes).values()].map((bar) => bar.volume)).toEqual([expected, expected])
+})
+
+it.each([['0', '1'], ['1,001', '2,898'], ['1', '0'], ['1', '0.5'], ['1', '--'], ['1', '9,007,199,254,740,992'], ['-1', '1'], ['--', '1']])(
+  'withholds unverified daily volume in both markets (%s shares, %s trades)', (shares, trades) => {
+    const tse = ['2330', '台積電', shares, trades, '100', '100', '100', '100', '100', '', '0']
+    const otc = [...row6488]
+    otc[8] = shares
+    otc[10] = trades
+    const twse = { stat: 'OK', date: '20251124', tables: [{ title: '每日收盤行情', fields: quoteFields.tse, data: [tse] }] }
+    const tpex = dailyQuotes('20251124', [otc])
+    expect(parseTwseDaily(twse)?.quotes[0].volume).toBeNull()
+    expect(parseTpexDaily(tpex)?.[0].volume).toBeNull()
+    expect(dailyQuotePolicy('tse', '2025-11-24')?.complete?.(twse)).toBe(false)
+    expect(dailyQuotePolicy('otc', '2025-11-24')?.complete?.(tpex)).toBe(false)
+  }
+)
+
+it.each(['成交股數單位為元', '成交金額單位：股', '成交筆數單位為張', '單位：元、百股'])(
+  'refuses incompatible daily field units in a report hint (%s)', (hints) => {
+    const report = { ...dailyQuotes('20251124', [row6488]), hints }
+    expect(() => parseTpexDaily(report, '2025-11-24')).toThrow(/unit.*2025-11-24/i)
+    expect(dailyQuotePolicy('otc', '2025-11-24')?.complete?.(report)).toBe(false)
+  }
+)
+
+it('distinguishes a non-traded reference from actual intraday prices and turnover', () => {
+  const priced = [...row6488]
+  priced[8] = priced[9] = priced[10] = '0'
+  const reference = ['8299', '群聯', '10', '0', '---', '---', '---', '10', '0', '0', '0']
+  const report = dailyQuotes('20251124', [priced, reference, untraded])
+  expect(parseTpexDaily(report)).toMatchObject([
+    { code: '6488', volume: null, turnover: null }, { code: '8299', volume: 0, turnover: 0 },
+  ])
+  expect(dailyQuotePolicy('otc', '2025-11-24')?.complete?.(report)).toBe(false)
+  report.tables[0].data.shift()
+  expect(dailyQuotePolicy('otc', '2025-11-24')?.complete?.(report)).toBe(true)
+})
+
+it.each(['\u200b', '\u200c', '\u200d'])('recognizes invisible spacing only in labels and leaves broken amounts unusable %#', (control) => {
+  const report = dailyQuotes('20251124', [[...row6488]])
+  const table = report.tables[0]
+  table.fields = [...FIELDS]
+  table.fields[9] = '成交金&#x200B;額(元)'
+  table.data[0][9] = '591,72' + control + '5,236'
+  expect(parseTpexDaily(report, '2025-11-24')).toMatchObject([{ code: '6488', turnover: null }])
+  expect(dailyQuotePolicy('otc', '2025-11-24')?.complete?.(report)).toBe(false)
+  table.data[0][9] = '591,725,236'
+  expect(parseTpexDaily(report, '2025-11-24')).toMatchObject([{ code: '6488', turnover: 591725236 }])
+})
+
+it('keeps the exact share unit when the title also explains shares per lot', () => {
+  const report = dailyQuotes('20251124', [row6488])
+  Object.assign(report.tables[0], { title: '上櫃股票行情（成交股數單位：股（每張1,000股））' })
+  expect(parseTpexDaily(report, '2025-11-24')).toMatchObject([{ volume: 1618565, turnover: 591725236 }])
+  expect(dailyQuotePolicy('otc', '2025-11-24')?.complete?.(report)).toBe(true)
+})
+
+it('keeps explicit base units separate from quantities and bid lot sizes', () => {
+  const report = dailyQuotes('20251124', [row6488])
+  Object.assign(report.tables[0], { hints: ['成交股數單位為股', '成交金額單位為元', '最後買量單位為張，每張1,000股'] })
+  expect(parseTpexDaily(report, '2025-11-24')).toMatchObject([{ volume: 1618565, turnover: 591725236 }])
+})
+
+it('keeps a minus sign as evidence when TWSE repeats the change direction column', () => {
+  const fields = [...quoteFields.tse, '漲跌(+/-)']
+  const row = ['2330', '台積電', '1000', '1', '100000', '100', '100', '100', '100', '-', '1', '+']
+  const input = { stat: 'OK', date: '20261218', tables: [{ title: '每日收盤行情', fields, data: [row] }] }
+  expect(() => parseTwseDaily(input, '2026-12-18')).toThrow(/2026-12-18.*2330.*漲跌/)
+  row[11] = '<p>-</p>'
+  expect(parseTwseDaily(input, '2026-12-18')?.quotes).toMatchObject([{ code: '2330', change: -1 }])
 })
 
 describe('TPEx daily quotes', () => {

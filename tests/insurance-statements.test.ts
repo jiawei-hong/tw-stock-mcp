@@ -20,11 +20,11 @@ const statements = [
 ] as const
 const symbols = statements.map(([code]) => code)
 const row = (values: readonly unknown[]) => '<tr><td>' + values.join('</td><td>') + '</td></tr>'
-const report = (code: string, quarter: readonly number[], ytd: readonly number[]) =>
+const report = (code: string, quarter: readonly number[], ytd: readonly number[], labels = columns) =>
   `<h2>個別綜合損益表</h2><a href='?CO_ID=${code}&SYEAR=2026&SSEASON=3&REPORT_ID=A'>XBRL</a><table>單位：新台幣仟元` +
   row(['會計項目', '115年第3季', '114年第3季', '115年01月01日至115年09月30日', '114年01月01日至114年09月30日']) +
   row(['', '金額', '%', '金額', '%', '金額', '%', '金額', '%']) +
-  quarter.map((value, index) => row([columns[index], value, '', '', '', ytd[index], '', '', ''])).join('') + '</table>'
+  quarter.map((value, index) => row([labels[index], value, '', '', '', ytd[index], '', '', ''])).join('') + '</table>'
 
 function replay(edit = (html: string) => html, override: Record<string, string> = {}) {
   return stubFetch({
@@ -63,7 +63,7 @@ beforeEach(() => {
   resetDailyQuotesCache()
   resetStatementHistoryCache()
   vi.useFakeTimers({ toFake: ['Date'] })
-  vi.setSystemTime(new Date('2026-12-19T04:27:54Z'))
+  vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
 })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
@@ -158,6 +158,165 @@ it.each(['美元仟元', '新台幣元', '', 'wrong company', 'wrong season', 'c
   repaired = true
   expect((await read(true)).companies).toMatchObject([{ income_statement: { operating_margin_percent: 23.01 } }])
   expect(calls.filter((url) => url.pathname.endsWith('t164sb04'))).toHaveLength(3)
+})
+
+describe.each([
+  ['mixed currency', '新台幣仟元', '新台幣仟元／美元仟元', 'currency'],
+  ['mixed currency split by break', '新台幣仟元', '新台幣仟元<br>／美元仟元', 'currency'],
+  ['currency in separate cells', '<table>', '<table><tr><th>幣別</th><td>美元</td></tr>', 'currency'],
+  ['two company codes', '<table>', '<table><tr><th>公司代號：2816／2832</th></tr>', 'company code'],
+  ['wrong quarter without prefix', '<table>', '<table><tr><th>115年第2季</th></tr>', 'period'],
+  ['Chinese quarter', '<table>', '<table><tr><th>115年第二季</th></tr>', 'period'],
+  ['quarter on the next row', '<table>', '<table><tr><th>115年</th></tr><tr><th>第2季</th></tr>', 'period'],
+  ['quarter in separate divs', '<table>', '<table><tr><th><div>115年</div></th></tr><tr><th><div>第2季</div></th></tr>', 'period'],
+  ['quarter in separate headings', '<table>', '<table><tr><th><h4>115年</h4></th></tr><tr><th><h4>第2季</h4></th></tr>', 'period'],
+  ['quarter in separate links', '<table>', '<table><tr><th><a>115年</a></th></tr><tr><th><a>第2季</a></th></tr>', 'period'],
+  ['quarter with a zero-width separator', '<table>', '<table><tr><th><div>115年</div></th></tr><tr><th><div>第&ZeroWidthSpace;2季</div></th></tr>', 'period'],
+  ['quarter in wrapped cells', '<table>', '<table><tr><th><p>１１５年</p></th><td><div>第<span>二</span>季</div></td></tr>', 'period'],
+  ['wide quarter in a separate cell', '<table>', '<table><tr><th>２０２６年</th></tr><tr><th>第</th><td>２季</td></tr>', 'period'],
+  ['Chinese quarter in a separate row', '<table>', '<table><tr><th>１１５年</th></tr><tr><th>第四季</th></tr>', 'period'],
+  ['quarter across several rows', '<table>', '<table><tr><th>115</th></tr><tr><th>年第</th></tr><tr><th>二季</th></tr>', 'period'],
+  ['period split by break', '<table>', '<table><tr><th>115年<br>第2季</th></tr>', 'period'],
+  ['company split by break', '<table>', '<table><tr><th>公司<br>代號：2832</th></tr>', 'company code'],
+  ['currency split by break', '<table>', '<table><tr><th>幣<br>別</th><td>美元</td></tr>', 'currency'],
+  ['period split with references', '<table>', '<table><tr><th>１１５年<br />&#x7b2c;２&#23395;</th></tr>', 'period'],
+  ['mixed currency in a separate line', '<table>', '<table><tr><th>幣別：新台幣／美元</th></tr>', 'currency'],
+  ['other company', '<table>', '<table><tr><th>公司代號：2832</th></tr>', 'company code'],
+  ['other company in a linked title', '>XBRL</a>', '>公司代號：2832</a>', 'company code'],
+  ['other company before the table', '<table>', '<table class="noBorder"><tr><th>公司代號：2832</th></tr></table><table>', 'company code'],
+] as const)('%s in a single filing', (_, before, after, field) => {
+  it.each(['only bad', 'correct amounts', 'bad first', 'bad last'])('isolates the bad table and retries after correction, %s', async (variant) => {
+    let corrected = false
+    const { calls } = replay((h) => {
+      if (corrected || !h.includes('CO_ID=2816')) return h
+      const original = structuredClone(h)
+      expect(original.split('11113509')).toHaveLength(2)
+      expect(original.split(before)).toHaveLength(2)
+      const changed = original.replace('11113509', '1527731')
+      const bad = (variant === 'correct amounts' ? h : changed).replace(before, after)
+      return variant === 'bad first' ? bad + h : variant === 'bad last' ? h + bad : bad
+    })
+    const usable = variant === 'bad first' || variant === 'bad last'
+    const read = (include_quality?: boolean, reported_eps = 'none') => withQuality(getFundamentalsTool).run({
+      symbols: ['2816'], include: ['history'], quarters: 1, reported_eps, ...(include_quality !== undefined && { include_quality }),
+    }, context)
+    const result = await read()
+    expect((await read(true)).companies).toEqual(result.companies)
+    const margins = { operating_margin_percent: usable ? 23.01 : null, net_margin_percent: usable ? 20.36 : null }
+    expect(result.companies).toMatchObject([{ income_statement: margins, history: [{ operating_margin_percent: usable ? 16.20 : null }] }])
+    const warning = expect.stringMatching(new RegExp('2816.*2026 Q3.*t164sb04.*' + field))
+    if (!usable) expect(result.warnings).toContainEqual(warning)
+    const overview = await getStockOverviewTool.run({ symbol: '2816' }, context)
+    expect(overview.fundamentals).toMatchObject({ income_statement: margins })
+    const compared = await compareStocksTool.run({ symbols: ['2816', '2851'] }, context)
+    expect(compared.stocks).toContainEqual(expect.objectContaining({ code: '2816', ...margins }))
+    const screen = await screenStocksTool.run({ market: 'tse', min_operating_margin: 160 }, context)
+    expect(screen.matched).toBe(0)
+    if (!usable) for (const warnings of [overview.warnings, compared.warnings, screen.notes]) expect(warnings).toContainEqual(warning)
+    expect(screen.statement_coverage).toMatchObject([{ insurance: { candidates: 5, verified: usable ? 5 : 4, failed: usable ? 0 : 1 } }])
+    corrected = true
+    const correctedResult = await read(true)
+    expect(correctedResult.warnings).not.toContainEqual(warning)
+    expect((await read(false)).companies).toEqual(correctedResult.companies)
+    const valid = await read(true, 'latest')
+    expect(valid.companies).toMatchObject([{ income_statement: { operating_margin_percent: 23.01, net_margin_percent: 20.36, eps: 10.12 },
+      history: [{ operating_margin_percent: 16.20, eps_basic_reported: 2.27 }] }])
+    const filings = () => calls.filter((url) => url.pathname.endsWith('t164sb04')).length
+    const count = filings()
+    expect(count).toBe(usable ? 5 : 12)
+    expect((await read(false, 'latest')).companies).toEqual(valid.companies)
+    expect(filings()).toBe(count)
+  })
+})
+
+it.each([
+  [true, '115年<br>第2季', 'OpenAPI'],
+  [false, '115年<br>第2季', 'OpenAPI'],
+  [true, '115年第二季', 'duplicate'],
+  [false, '115年</th></tr><tr><th>第2季', 'duplicate'],
+  [true, '<div>115年</div></th></tr><tr><th><div>第2季</div>', 'merged'],
+  [false, '<div>115年</div></th></tr><tr><th><div>第二季</div>', 'merged'],
+  [true, '<h4>115年</h4></th></tr><tr><th><h4>第2季</h4>', 'trailing space'],
+  [false, '<h4>115年</h4></th></tr><tr><th><h4>第2季</h4>', 'trailing space'],
+] as const)('isolates 2633 and 2816 in a combined screen, reversed quality=%s, title=%s, conflict=%s', async (reverse, title, conflict) => {
+  let bad = true
+  const duplicate = conflict !== 'OpenAPI'
+  const { calls, fetchMock } = replay((html) => {
+    if (!bad || !html.includes('CO_ID=2816')) return html
+    return structuredClone(html).replace('11113509', '1527731').replace('<table>', `<table><tr><th>${title}</th></tr>`)
+  })
+  const fetch = fetchMock.getMockImplementation()!
+  fetchMock.mockImplementation(async (url, init) => {
+    const response = await fetch(url, init)
+    const path = new URL(String(url))
+    if (path.pathname.endsWith('MI_INDEX') && path.searchParams.get('date') === '20261218') {
+      const quotes = structuredClone(await response.json())
+      quotes.tables[0].data.push(['2633', '台灣高鐵', ...quotes.tables[0].data[0].slice(2)])
+      return Response.json(quotes)
+    }
+    if (path.pathname.endsWith('t187ap06_L_ci')) return Response.json([{
+      出表日期: '1151219', 年度: '115', 季別: '3', 公司代號: '2633', 營業收入: '41780743', '本期淨利（淨損）': '5301822',
+      '營業利益（損失）': bad && !duplicate ? '161350230' : '16135023', '基本每股盈餘（元）': '0.94',
+    }])
+    const form = new URLSearchParams(String(init?.body))
+    if (!path.pathname.endsWith('t164sb04') || form.get('co_id') !== '2633' || form.get('year') !== '115' || form.get('season') !== '03') return response
+    const label = duplicate ? '營業利益&NonBreakingSpace;(損失)' + (conflict === 'trailing space' ? '&ZeroWidthSpace;' : '') : '營業利益(損失)'
+    const html = report('2633', [13968649, 4962858, 1547576, 0.27], [41780743, 16135023, 5301822, 0.94],
+      ['營業收入合計', bad ? label : '營業利益（損失）', '本期淨利（淨損）', '基本每股盈餘'])
+    const extra = row(['營業利益（損失）', 4962858, '', '', '', 161350230, '', '', ''])
+    const merged = conflict === 'merged' || conflict === 'trailing space'
+    const edited = merged ? html.replace('16135023</td><td></td><td></td><td></td>', '16135023</td><td></td><td colspan="2"></td>') : html
+    return new Response(bad && duplicate ? edited.replace('</table>', extra + '</table>') : html)
+  })
+  const flags = reverse ? [true, false, false, true] : [undefined, true, true, false]
+  for (const [index, include_quality] of flags.entries()) {
+    bad = index < 2
+    const before = calls.length
+    const result = await withQuality(screenStocksTool).run({
+      market: 'tse', min_operating_margin: 160, limit: 10, ...(include_quality !== undefined && { include_quality }),
+    }, context)
+    expect(result.results).toEqual([])
+    expect(result.matched).toBe(0)
+    expect(result.statement_coverage).toMatchObject([{
+      individual: { verified: 1 }, insurance: { candidates: 5, verified: bad ? 4 : 5, failed: bad ? 1 : 0 },
+      eligible: bad ? 5 - Number(duplicate) : 6,
+    }])
+    for (const message of [/2633.*operating income.*conflict.*t164sb04/, /2816.*t164sb04.*period/]) {
+      expect((result.notes as string[]).some((line) => message.test(line))).toBe(bad)
+    }
+    const count = (suffix: string) => calls.slice(before).filter((url) => url.pathname.endsWith(suffix)).length
+    expect(count('t164sb04')).toBe([6, duplicate ? 2 : 1, duplicate ? 2 : 1, 0][index])
+    expect(count('t187ap06_L_ci')).toBe([1, 1, 1, 0][index])
+    expect(count('t187ap06_L_ins')).toBe([1, 0, 0, 0][index])
+  }
+  const positive = await screenStocksTool.run({ market: 'tse', min_operating_margin: 23, limit: 10 }, context)
+  expect(positive.results).toEqual(expect.arrayContaining([
+    expect.objectContaining({ code: '2633', operating_margin: 38.62, statement_source: expect.objectContaining({ operating_income_dataset: 't164sb04' }) }),
+    expect.objectContaining({ code: '2816', operating_margin: 23.01, statement_source: expect.objectContaining({ revenue_dataset: 't164sb04' }) }),
+  ]))
+})
+
+it.each(['', '<br>註：此附註提及美元及公司代號：2832。'])('supports external units and local company identifiers with unrelated footnotes %s', async (note) => {
+  replay((h) => h.replace('<table>單位：新台幣仟元', '<div>單位：新臺幣千元' + note + '</div><table>' +
+    '<tr><th>公司代號：２８１６</th></tr><tr><th>幣別：新臺幣</th></tr><tr><td>註：公司代號：2832 的比較數字以美元仟元表示。</td></tr>'))
+  const { companies } = await getFundamentalsTool.run({ symbols: ['2816'] }, context)
+  expect(companies).toMatchObject([{ income_statement: { operating_margin_percent: 23.01, net_margin_percent: 20.36 } }])
+})
+
+it.each([
+  '<table><tr><th>115年</th></tr><tr><th>第三季</th></tr>',
+  '<table><tr><th>註：115年第二季</th></tr>',
+  '<table><tr><th>附註（1）：比較基期為115年第2季</th></tr>',
+  '<table><tr><th><div>115年</div></th></tr><tr><th><p>第３季</p></th></tr><tr><th>註：<div>115年第二季</div></th></tr>',
+  '<table><tr><th><div>115年</div></th></tr><tr><th>註：<div>第二季</div></th></tr>',
+  '<div>註：115年第二季</div><table><tr><th><div>公司代號：2816</div><div>115年第三季</div></th></tr>',
+  '<table class="noBorder"><tr><th>115年</th></tr></table><table><tr><th>第2季</th></tr>',
+  '<table class="noBorder"><tr><th>115年</th></tr></table><table class="noBorder"><tr><th>第二季</th></tr></table><table>',
+])('keeps comparative columns, notes and separate tables outside the current quarter title, %s', async (heading) => {
+  replay((h) => h.replace('<table>', heading).replace('115年第3季', '１１５年第三季'))
+  const result = await getFundamentalsTool.run({ symbols: ['2816'], include: ['history'], quarters: 1 }, context)
+  expect(result.companies).toMatchObject([{ income_statement: { operating_margin_percent: 23.01 },
+    history: [{ operating_margin_percent: 16.20, eps_basic_reported: 2.27 }] }])
 })
 
 it('uses the individual insurance revenue as the margin denominator across all four consumers', async () => {

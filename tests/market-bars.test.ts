@@ -3,13 +3,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { loadTwseDaily, resetDailyQuotesCache } from '../src/core/daily-quotes.js'
-import { CACHE_DIR_ENV, resetDiskCache } from '../src/core/disk-cache.js'
+import { CACHE_DIR_ENV, getDiskCache, resetDiskCache } from '../src/core/disk-cache.js'
 import { loadDayBars, resetMarketBarsCache } from '../src/core/market-bars.js'
 import { quoteFields, stubFetch } from './fixtures.js'
 
 describe('loadDayBars', () => {
   // MI_INDEX quotes: volume 2, high 6, low 7, close 8.
-  const quote = (code: string, high: string, low: string, close: string) => [code, code, '1,000', '10', '1,000', '10.00', high, low, close, '+', '0.00', '', '', '', '', '']
+  const quote = (code: string, high: string, low: string, close: string) => [code, code, '1,000', '10', String(Number(close) * 1000), close, high, low, close, '+', '0.00', '', '', '', '', '']
   const market = {
     'www.twse.com.tw': (url: URL) =>
       url.searchParams.get('date') === '20261113'
@@ -50,6 +50,19 @@ describe('loadDayBars', () => {
     await loadTwseDaily('2026-11-13')
     restart()
     expect(await loadDayBars('tse', '2026-11-13')).toEqual(bars)
+    expect(calls).toHaveLength(1)
+  })
+
+  it.each([undefined, 2, 3, 4, 5, 6])('rechecks bars predating daily count and unit validation, version %s', async (version) => {
+    const date = '2026-11-13'
+    await getDiskCache()!.write(`tw-stock-mcp:daily-bars:tse:${date}`, { mode: 'immutable', date, complete: () => true }, {
+      version, date, rows: [['2330', 20, 21, 19, 1000]],
+    })
+    restart()
+    const { calls } = stubFetch(market)
+    expect(await loadDayBars('tse', date)).toEqual(bars)
+    restart()
+    expect(await loadDayBars('tse', date)).toEqual(bars)
     expect(calls).toHaveLength(1)
   })
 

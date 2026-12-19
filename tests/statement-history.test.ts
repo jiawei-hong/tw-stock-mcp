@@ -73,7 +73,7 @@ afterEach(() => {
 })
 
 describe('MOPS statement pages', () => {
-  it.each(['predecessor', 'unprojected duplicate'])('rechecks older cached summary pages with invalid %s evidence', async (problem) => {
+  it.each(['predecessor', 'unprojected duplicate', 'duplicate EPS', 'EPS aliases'])('rechecks older cached summary pages with invalid %s evidence', async (problem) => {
     const dir = await mkdtemp(join(tmpdir(), 'tw-mops-'))
     try {
       vi.stubEnv(CACHE_DIR_ENV, dir)
@@ -82,8 +82,10 @@ describe('MOPS statement pages', () => {
       const body = new URLSearchParams(statementForm('tse', q)).toString()
       const headers = ['公司代號', '營業收入', '本期淨利（淨損）', '淨利（淨損）歸屬於非控制權益', '淨利（淨損）歸屬於共同控制下前手權益', '營業費用']
       const row = ['2330', '3898726974', '2042923054', '-100', '817042', '500']
-      const good = table(headers, [row])
-      const bad = problem === 'predecessor' ? good.replace('817042', '--') : good + good.replace('500', '700')
+      const good = table([...headers, '基本每股盈餘（元）'], [[...row, '78.75']])
+      const bad = problem === 'predecessor' ? good.replace('817042', '--') : problem === 'unprojected duplicate'
+        ? good + good.replace('500', '700')
+        : table([...headers, problem === 'EPS aliases' ? '基本每股盈餘' : '基本每股盈餘（元）', '基本每股盈餘（元）'], [[...row, '78.75', '9.99']])
       const cache = new DiskCache({ dir })
       const url = statementUrl('income')
       const legacy = { mode: 'immutable', date: '2025 Q3', complete: () => true } as const

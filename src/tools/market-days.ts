@@ -91,7 +91,7 @@ export async function loadMarketDays(request: MarketDaysRequest, { signal, progr
   const loadBars = async (entry: Market, day: string): Promise<DayBars | null> => {
     // Warrants are not in the cut-down bars.
     if (day < fullSince && !warrants) return loadDayBars(entry, day, signal, 'throw')
-    const dayQuotes = entry === 'otc' ? await loadTpexDaily(day, signal, 'throw') : (await loadTwseDaily(day, signal, 'throw', warrants))?.quotes
+    const dayQuotes = entry === 'otc' ? await loadTpexDaily(day, signal, 'throw', warrants) : (await loadTwseDaily(day, signal, 'throw', warrants))?.quotes
     return dayQuotes ? toDayBars(dayQuotes) : null
   }
   // The other exchange's bars for the same days load alongside, each started once the primary market has shown the day traded.

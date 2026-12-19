@@ -593,9 +593,7 @@ export const getHistoryTool: Tool<Input> = {
             if (!transferOf(resolution.code) && (!resolution.name || searchKey(row.name) !== searchKey(resolution.name))) {
               throw new Error('The daily security name does not match the directory')
             }
-            if (row.close !== bar.close || row.volume === null || row.turnover === null) {
-              throw new Error('Inconsistent close or missing daily amounts')
-            }
+            if (!row.volume || row.close !== bar.close) throw new Error('Inconsistent daily close')
           })
           if (!quote) throw new Error('Empty daily report')
           bars[i] = { ...bar, volume: quote.volume, turnover: quote.turnover, trades: quote.trades }

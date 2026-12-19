@@ -4,6 +4,7 @@ import { resetInstitutionalCache } from '../src/core/institutional.js'
 import { getMarketIndexTool, sample } from '../src/tools/get-market-index.js'
 import { getMarketMoversTool } from '../src/tools/get-market-movers.js'
 import { getMarketOverviewTool } from '../src/tools/get-market-overview.js'
+import { withQuality } from '../src/tools/quality.js'
 import { quoteFields, stubFetch } from './fixtures.js'
 
 const RED_PLUS = '<p style= color:red>+</p>'
@@ -195,10 +196,10 @@ describe('market tools', () => {
   })
 
   it('omits unknown amounts from the requested ranking or filter and keeps published zeroes', async () => {
-    const unknownVolume = tpexQuote('6488', '630', '+8', '0')
-    unknownVolume[8] = '--'
-    const unknownTurnover = tpexQuote('8299', '1055', '+10', '--')
-    unknownTurnover[8] = '0'
+    const unknownVolume = tpexQuote('6488', '630', '0', '0')
+    unknownVolume.splice(4, 7, '---', '---', '---', '630', '--', '0', '0')
+    const unknownTurnover = tpexQuote('8299', '1055', '0', '--')
+    unknownTurnover.splice(4, 7, '---', '---', '---', '1055', '0', '--', '0')
     const report = tpexResponse()
     report.tables[0].data = [unknownVolume, unknownTurnover]
     stubFetch({ 'www.tpex.org.tw': () => report })
@@ -297,8 +298,25 @@ describe('market tools', () => {
     expect((await getMarketOverviewTool.run(args, context)).institutional).toMatchObject({ total_net: 0 })
   })
 
-  it.each(['115年12月18日（期間：115年12月1日至17日）', '115年12月18日（註1：115年12月17日修正）'])(
-    'keeps the BFI82U date separate from footnotes and ranges in the overview for %s', async (valid) => {
+  it.each([
+    ['（附註：未含盤後）115 年 12 月 17 日', '115年12月18日（期間：115年12月1日至17日）'],
+    ['（附註：未含盤後）115 年 12 月 17 日', '115年12月18日（註1：115年12月17日修正）'],
+    ['115年12月17日 - 3 項', '115年12月18日（註1、115年12月17日修正）'],
+    ['「附註：未含盤後」115 年 12 月 17 日', '115年12月18日（註1、115年12月17日修正）'],
+    ['〈附註：未含盤後〉資料日：115年12月17日', '115年12月18日（註１．115年12月17日修正）'],
+    ['115年12月17日 - 3 日合計', '115年12月18日（註１．115年12月17日修正）'],
+    ['附註：未含盤後、資料日期：115年12月17日', '115年12月18日（註１．115年12月17日修正）'],
+    ['附註：未含盤後、資料日期為115年12月17日', '115年12月18日（註１．115年12月17日修正）'],
+    ['附註：未含盤後、資料日期係115年12月17日', '115年12月18日（註１．115年12月17日修正）'],
+    ['附註：未含盤後、資料日期=115年12月17日', '115年12月18日（註１．115年12月17日修正）'],
+    ['附註：未含盤後、資料日期 115年12月17日', '115年12月18日（註１．115年12月17日修正）'],
+    ['（附註：未含盤後、資料日期係115年12月17日）', '115年12月18日（註１．115年12月17日修正）'],
+    ['（附註：未含盤後、資料日期=115年12月17日）', '115年12月18日（註１．115年12月17日修正）'],
+    ['（附註：未含盤後、資料日期＝115年12月17日）', '115年12月18日（註１．115年12月17日修正）'],
+    ['（附註：未含盤後、資料日期 民國115年12月17日）', '115年12月18日（附註：資料日期 民國115年12月17日修正）'],
+    ['（附註：未含盤後、資料日期（民國）115年12月17日）', '115年12月18日（附註：資料日期（民國）115年12月1日至17日）'],
+  ])(
+    'keeps the BFI82U date separate from footnotes and ranges in the overview for %s then %s', async (wrong, valid) => {
       vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
       const data = [
         ['自營商(自行買賣)', '11,710,520,799', '8,772,269,976', '2,938,250,823'],
@@ -308,16 +326,20 @@ describe('market tools', () => {
         ['外資自營商', '100', '0', '100'],
         ['合計', '579,499,181,199', '558,029,443,099', '21,469,738,100'],
       ]
-      let title = '三大法人買賣金額統計表（附註：未含盤後）115 年 12 月 17 日'
-      stubFetch({
+      let title = '三大法人買賣金額統計表' + wrong
+      const { calls } = stubFetch({
         'www.twse.com.tw': (url) => url.pathname.endsWith('BFI82U')
           ? { stat: 'OK', date: '20261218', title, data } : twseResponse('20261218'),
         'openapi.taifex.com.tw': () => [usdRow('20261218', '33.105')],
       })
-      const args = { date: '2026-12-18' }
-      expect((await getMarketOverviewTool.run(args, context)).institutional).toBeNull()
+      const tool = withQuality(getMarketOverviewTool)
+      const run = (include_quality: boolean) => tool.run({ date: '2026-12-18', include_quality }, context)
+      for (const quality of [false, true]) expect((await run(quality)).institutional).toBeNull()
       title = '三大法人買賣金額統計表' + valid
-      expect((await getMarketOverviewTool.run(args, context)).institutional).toMatchObject({ total_net: 21_469_738_100, foreign_dealer_net: 100 })
+      for (const quality of [true, false]) {
+        expect((await run(quality)).institutional).toMatchObject({ total_net: 21_469_738_100, foreign_dealer_net: 100 })
+      }
+      expect(calls.filter((url) => url.searchParams.has('dayDate'))).toHaveLength(3)
     }
   )
 

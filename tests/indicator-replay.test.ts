@@ -31,7 +31,7 @@ function twse(url: URL, missingHigh?: string, series = bars) {
   const session = bars.find(([iso]) => iso.replaceAll('-', '') === day)
   if (!session) return noData
   const [iso, high, low, close, volume] = session
-  const data = [['2330', '台積電', String(volume), '', '', '', iso === missingHigh ? '--' : String(high), String(low), String(close), '', '']]
+  const data = [['2330', '台積電', String(volume), '1', '', '', iso === missingHigh ? '--' : String(high), String(low), String(close), '', '']]
   return { stat: 'OK', date: day, tables: [{ title: '每日收盤行情', fields: quoteFields.tse, data }] }
 }
 
@@ -159,7 +159,7 @@ it('explains why 6488 has two different five-day volume ratios on 2026-12-15', a
         return { stat: 'ok', code: '6488', tables: [{ data }] }
       }
       const data = rows.filter(([dd]) => day === '2026/12/' + dd).map(([, close, , volume]) =>
-        ['6488', '環球晶', close, '', '', '', '', '', volume, '', ''])
+        ['6488', '環球晶', close, '', '', '', '', '', volume, '', '1'])
       return { stat: 'ok', date: day.replaceAll('/', ''), tables: [{ fields: quoteFields.otc, data }] }
     },
   })

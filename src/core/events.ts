@@ -1,5 +1,7 @@
 import { requestJson } from './http.js'
 import { type Market, marketDate, strictNumber, taipeiToday } from './market.js'
+import { calendarDate } from './report-date.js'
+import { normalizeReportText } from './report-text.js'
 
 /**
  * Corporate and market events from the TWSE / TPEx OpenAPI.
@@ -68,36 +70,93 @@ const positive = (value: string) => {
   return number === null || number === 0 ? null : number
 }
 
-function tradingStatus(name: string, description: string) {
-  if (/開始交易|最後交易|^開市$/.test(name)) return 'open'
-  const firstSentence = description.split('。')[0]
-  const text = name + firstSentence
-  if (/僅辦理結算交割|僅交割/.test(text)) return 'settlement_only'
-  if (/休市|無交易|放假|補假|例假/.test(text)) return 'closed'
+function referenceDate(match: RegExpMatchArray, date: string, defaultYear: string) {
+  const [raw, year, month, day] = match
+  if (month) return marketDate((year ?? defaultYear) + month.padStart(2, '0') + day.padStart(2, '0'))
+  if (/^(?:本日|今日|當日)/.test(raw)) return date
+  return new Date(Date.parse(date) + 86_400_000).toISOString().slice(0, 10)
+}
+
+function sameDayDescription(description: string, date: string) {
+  let relevant = true
+  let previous: string | null = null
+  let yearSpecified = false
+  let start = 0
+  let text = ''
+  for (const match of description.matchAll(calendarDate)) {
+    const between = description.slice(start, match.index)
+    const range = previous !== null && /^(?:(?:起,?)?至|到|[-~–—])$/.test(between)
+    const linked = range || (previous !== null && /^(?:及|與|和|暨|、|,|以及)$/.test(between))
+    if (!linked) {
+      if (relevant) text += between
+      relevant = false
+      yearSpecified = false
+    }
+    const year = (linked && previous ? previous : date).slice(0, 4)
+    let current = referenceDate(match, date, year)
+    if (range && previous && current) {
+      if (!match[1] && match[2] && current.slice(5, 7) < previous.slice(5, 7)) {
+        if (!yearSpecified && date <= current) relevant = true
+        current = referenceDate(match, date, String(Number(year) + 1))
+      }
+      if (current && previous <= date && date <= current) relevant = true
+    }
+    if (match[1]) yearSpecified = true
+    if (current === date) relevant = true
+    previous = current
+    start = match.index + match[0].length
+  }
+  return relevant ? text + description.slice(start) : text
+}
+
+function tradingStatus(name: string, description: string, date: string) {
+  const label = normalizeReportText(name).replace(/\s/g, '')
+  const opening = /開始交易|最後交易|正常交易|照常交易|^(?:本日|今日|當日)?開市/
+  const normalized = normalizeReportText(description).replace(/\s/g, '')
+  const detail = opening.test(label) ? sameDayDescription(normalized, date) : normalized.split('。')[0]
+  const open = opening.test(label) || opening.test(detail) || detail === '交易'
+  const text = label + detail
+  const settlement = /僅辦理結算交割|僅交割/.test(text)
+  const closed = settlement || /休市|停市|(?:無|不|未|暫停|停止)(?:交易|開市)|放假|補假|例假/.test(text)
+  if (open && closed) return 'conflict'
+  if (open) return 'open'
+  if (settlement) return 'settlement_only'
+  if (closed) return 'closed'
   return 'unknown'
 }
 
 export function parseHolidays(rows: Row[], conflicts = new Set<string>()): MarketEvent[] {
-  const opening = new Map<string, boolean>()
-  const events = rows.flatMap((row): MarketEvent[] => {
+  const byDate = new Map<string, MarketEvent[]>()
+  for (const row of rows) {
     const date = marketDate(str(row, 'Date'))
-    if (!date) return []
+    if (!date) continue
     const name = str(row, 'Name')
     const description = str(row, 'Description').replace(/<br\s*\/?>\s*/gi, ' ')
-    const status = tradingStatus(name, description)
+    if (!name && !description.trim()) continue
+    const status = tradingStatus(name, description, date)
+    if (status === 'conflict') conflicts.add(date)
     const marketOpen = status === 'unknown' ? null : status === 'open'
-    if (marketOpen !== null) {
-      if (opening.has(date) && opening.get(date) !== marketOpen) conflicts.add(date)
-      opening.set(date, marketOpen)
-    }
-    return [{ kind: 'holiday', date, end_date: null, code: null, name, market: null, details: { description, market_open: marketOpen, trading_status: status } }]
-  })
-  for (const event of events) {
-    if (!conflicts.has(event.date)) continue
-    event.details.market_open = null
-    event.details.trading_status = 'unknown'
+    const day = byDate.get(date) ?? []
+    day.push({ kind: 'holiday', date, end_date: null, code: null, name, market: null, details: { description, market_open: marketOpen, trading_status: status } })
+    byDate.set(date, day)
   }
-  return events
+  for (const [date, day] of byDate) {
+    if (day.length > 1) {
+      const openings = day.map((event) => event.details.market_open)
+      if (openings.includes(true) && openings.includes(false)) conflicts.add(date)
+      day.sort((left, right) =>
+        Number(right.details.trading_status === 'conflict') - Number(left.details.trading_status === 'conflict') ||
+        left.name.localeCompare(right.name) ||
+        String(left.details.description).localeCompare(String(right.details.description))
+      )
+    }
+    if (!conflicts.has(date)) continue
+    for (const event of day) {
+      event.details.market_open = null
+      event.details.trading_status = 'unknown'
+    }
+  }
+  return [...byDate.values()].flat()
 }
 
 export function parseDividends(rows: Row[], market: Market): MarketEvent[] {

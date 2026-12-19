@@ -582,6 +582,11 @@ export const screenStocksTool: Tool<Input> = {
       }]
     })
 
+    for (const field of ['volume', 'turnover'] as const) {
+      if (!uses(field)) continue
+      const missing = rows.filter((row) => row[field] === null).length
+      if (missing) notes.push(`Excluded ${missing} quote${missing === 1 ? '' : 's'} with missing or unverified ${field}.`)
+    }
     const passes = (row: Row) =>
       (Object.entries(filters) as [Metric, { min?: number; max?: number }][]).every(([metric, bound]) => {
         const value = row[metric]
