@@ -1,7 +1,8 @@
 import { currentStreak, resetInstitutionalCache } from '../src/core/institutional.js'
+import { resetDailyQuotesCache } from '../src/core/daily-quotes.js'
 import { resetSecurityCache } from '../src/core/securities.js'
 import { getInstitutionalTool } from '../src/tools/get-institutional.js'
-import { stubFetch } from './fixtures.js'
+import { quoteFields, stubFetch } from './fixtures.js'
 
 // The pause between days only spaces out real requests; skip it in tests.
 vi.mock('node:timers/promises', () => ({ setTimeout: () => Promise.resolve() }))
@@ -47,11 +48,12 @@ function exchanges(day: (date: string) => Day | null) {
     'www.twse.com.tw': (url) => {
       const raw = url.searchParams.get('date') ?? ''
       const rows = day(`${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6)}`)
-      return rows ? { stat: 'OK', data: [filler, ...rows.tse] } : NO_DATA
+      return rows ? { stat: 'OK', date: raw, total: rows.tse.length + 1, data: [filler, ...rows.tse] } : NO_DATA
     },
     'www.tpex.org.tw': (url) => {
       const [year, month, date] = (url.searchParams.get('d') ?? '').split('/')
-      return { stat: 'ok', tables: [{ data: day(`${Number(year) + 1911}-${month}-${date}`)?.otc ?? [] }] }
+      const data = day(`${Number(year) + 1911}-${month}-${date}`)?.otc ?? []
+      return { stat: 'ok', date: `${Number(year) + 1911}${month}${date}`, tables: [{ data, totalCount: data.length }] }
     },
   })
 }
@@ -85,6 +87,7 @@ describe('get_institutional_trading with streak', () => {
 
   beforeEach(() => {
     resetInstitutionalCache()
+    resetDailyQuotesCache()
     resetSecurityCache()
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-11-15T04:00:00Z')) // Sunday in Taipei
@@ -108,7 +111,7 @@ describe('get_institutional_trading with streak', () => {
     '2026-11-11': null,
     '2026-11-10': { tse: [t86Row('2330', { foreign: 1000, trust: 0 })], otc: [tpexRow('6488', { trust: 50 })] },
     // 6488 is missing from TPEx's table: no institutional trades, which ends its trust streak.
-    '2026-11-09': { tse: [t86Row('2330', { foreign: -500 })], otc: [] },
+    '2026-11-09': { tse: [t86Row('2330', { foreign: -500 })], otc: [tpexRow('8299', { trust: 1 })] },
   }
 
   it('reports each group\'s current streak across a holiday, sharing requests between stocks', async () => {
@@ -137,6 +140,40 @@ describe('get_institutional_trading with streak', () => {
     expect(t86Dates(calls)).toEqual(['20261113', '20261112', '20261111', '20261110', '20261109'])
     expect(tpexDates(calls)).toEqual(['115/11/13', '115/11/12', '115/11/10', '115/11/09'])
     expect(result.notes).toContainEqual(expect.stringContaining('Weekends and holidays are skipped; a day with zero net ends a streak'))
+  })
+
+  it('does not invent a zero, rank a partial period or extend a streak across a missing TPEx table', async () => {
+    exchanges((date) => date === '2026-11-12' ? { tse: [], otc: [] } : week[date])
+    const result = await getInstitutionalTool.run({ symbols: ['2330', '6488'], days: 2 }, context)
+    expect(result.stocks).toMatchObject([{ code: '2330' }])
+    expect(result.unresolved).toMatchObject([{ input: '6488', reason: expect.stringMatching(/TPEx.*2026-11-12/) }])
+    expect(result.notes).toContainEqual(expect.stringMatching(/TPEx.*2026-11-12/))
+    const rank = await getInstitutionalTool.run({ market: 'otc', days: 2 }, context)
+    expect(rank.top_buyers).toEqual([])
+    expect(rank.top_sellers).toEqual([])
+    const streak = await getInstitutionalTool.run({ symbols: ['6488'], streak: true }, context)
+    expect(streak.stocks).toMatchObject([{ code: '6488', streaks: { trust: { days: 1, at_least: true } } }])
+    expect(streak.notes).toContainEqual(expect.stringMatching(/TPEx.*2026-11-12/))
+    expect(streak.coverage).toMatchObject([
+      { market: 'tse', dataset: 'T86', dates: ['2026-11-13'], missing_dates: [] },
+      { market: 'otc', dataset: '3itrade_hedge_result', dates: ['2026-11-13'], missing_dates: ['2026-11-12'] },
+    ])
+    expect(getInstitutionalTool.outputSchema?.properties).toHaveProperty('coverage.items.properties.missing_dates')
+  })
+
+  it('refuses to jump across a missing TWSE report when quotes confirm the market opened', async () => {
+    stubFetch({
+      'www.twse.com.tw': (url) => {
+        const date = url.searchParams.get('date')
+        if (url.pathname.endsWith('/T86')) return date === '20261112' ? NO_DATA : { stat: 'OK', date, total: 1, data: [filler] }
+        return { stat: 'OK', date, tables: [{
+          fields: quoteFields.tse, title: '每日收盤行情(全部)',
+          data: [['1101', '台泥', '1000', '1', '10000', '10', '10', '10', '10', '+', '0']],
+        }] }
+      },
+    })
+    await expect(getInstitutionalTool.run({ market: 'tse', symbols: ['1101'], streak: true }, context))
+      .rejects.toThrow(/TWSE traded on 2026-11-12/)
   })
 
   it('only loads the markets whose stocks still have an open streak', async () => {

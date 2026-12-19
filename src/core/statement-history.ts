@@ -1,6 +1,12 @@
+import { isDeepStrictEqual } from 'node:util'
+
+import {
+  cachedCompanyIncome, cells, cellText, type CompanyIncome, loadCompanyIncome, MOPS_STATEMENT_BASE, parseCompanyIncome, QUARTER_END, type Quarter,
+  quarterLabel, resetCompanyIncomeCache, statementForm, statementPacer, type ReportScope,
+} from './company-income.js'
 import type { CachePolicy } from './disk-cache.js'
-import { type BalanceSheet, type IncomeStatement, parseBalanceSheet, parseIncome } from './fundamentals.js'
-import { RequestPacer, requestText } from './http.js'
+import { type BalanceSheet, incomeAttribution, type IncomeStatement, needsIndividualIncome, parseBalanceSheet, parseIncome } from './fundamentals.js'
+import { requestText } from './http.js'
 import { type Market, strictNumber, taipeiToday } from './market.js'
 import { describeShareChanges, loadShareChanges, type ShareChange } from './share-changes.js'
 
@@ -18,20 +24,21 @@ import { describeShareChanges, loadShareChanges, type ShareChange } from './shar
  * to date. A quarter nobody has filed answers 查詢無資料.
  */
 
-export const MOPS_STATEMENT_BASE = 'https://mopsov.twse.com.tw/mops/web'
+export { MOPS_STATEMENT_BASE, type Quarter, quarterLabel, statementForm }
+export { configureStatementPageGap } from './company-income.js'
 const REPORTS = { income: 'ajax_t163sb04', balance: 'ajax_t163sb05', cash_flow: 'ajax_t163sb20' } as const
 export type Report = keyof typeof REPORTS
-const BOARD: Record<Market, string> = { tse: 'sii', otc: 'otc' }
 
 /** The columns kept from each report; the pages have up to 60. */
 const COLUMNS: Record<Report, readonly string[]> = {
   income: [
-    '營業收入', '收益', '收入', '利息淨收益', '利息以外淨損益', '利息以外淨收益', '營業毛利（毛損）淨額', '營業毛利（毛損）',
+    '營業收入', '收益', '收入', '利息淨收益', '利息以外淨損益', '利息以外淨收益', '淨收益', '營業毛利（毛損）淨額', '營業毛利（毛損）',
     '營業利益（損失）', '營業利益', '淨利（淨損）歸屬於母公司業主', '淨利（損）歸屬於母公司業主', '本期淨利（淨損）',
-    '基本每股盈餘（元）', '基本每股盈餘',
+    '基本每股盈餘（元）', '基本每股盈餘', '保險收入', '保險服務結果', '本期稅後淨利（淨損）',
+    '淨利（淨損）歸屬於非控制權益', '淨利（損）歸屬於非控制權益', '淨利（淨損）歸屬於共同控制下前手權益', '淨利（損）歸屬於共同控制下前手權益',
   ],
   balance: [
-    '資產總計', '資產總額', '負債總計', '負債總額', '權益總計', '權益總額', '歸屬於母公司業主之權益合計',
+    '資產總計', '資產總額', '負債總計', '負債總額', '權益總計', '權益總額', '股本', '歸屬於母公司業主之權益合計',
     '歸屬於母公司業主權益合計', '歸屬於母公司業主之權益', '非控制權益', '流動資產', '流動負債', '每股參考淨值',
   ],
   cash_flow: [
@@ -39,19 +46,9 @@ const COLUMNS: Record<Report, readonly string[]> = {
   ],
 }
 
-/** Pause after a page that came from the network; these queries are heavier than static pages. */
-let pageGapMs = 500
-
-/** Changes the pause (tests: tests/setup.ts drops it for stubbed fetch). */
-export function configureStatementPageGap(gapMs = 500): void {
-  pageGapMs = gapMs
-}
 const TTL_MS = 6 * 60 * 60_000
 /** A quarter is kept on disk once it ended this many months ago, well past its filing deadline. */
 const FINAL_AFTER_MONTHS = 6
-
-export type Quarter = { year: number; season: number }
-export const quarterLabel = ({ year, season }: Quarter) => `${year} Q${season}`
 
 export const previousQuarter = ({ year, season }: Quarter): Quarter =>
   season === 1 ? { year: year - 1, season: 4 } : { year, season: season - 1 }
@@ -63,50 +60,63 @@ export function latestEndedQuarter(today = taipeiToday()): Quarter {
   return season === 0 ? { year: year - 1, season: 4 } : { year, season }
 }
 
-const QUARTER_END = ['03-31', '06-30', '09-30', '12-31']
 const FILING_DEADLINE = ['05-15', '08-14', '11-14', '03-31']
 export const quarterEnd = ({ year, season }: Quarter) => `${year}-${QUARTER_END[season - 1]}`
 const filingDeadline = ({ year, season }: Quarter) => `${season === 4 ? year + 1 : year}-${FILING_DEADLINE[season - 1]}`
 
 type Row = Record<string, string>
-export type StatementPage = { published: boolean; rows: Map<string, Row> }
-
-const cellText = (html: string) =>
-  html
-    .replace(/<[^>]*>/g, '')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-
-/** Cells by their opening tags, since a closing tag does not always match. */
-const cells = (row: string) => row.split(/<t[hd]\b[^>]*>/i).slice(1).map(cellText)
+export type StatementPage = { published: boolean; rows: Map<string, Row>; conflicts?: Set<string>; epsConflicts?: Set<string> }
 
 export function parseStatementPage(html: string, report: Report, quarter: Quarter): StatementPage {
   const wanted = new Set(COLUMNS[report])
   const rows = new Map<string, Row>()
+  const conflicts = new Set<string>()
+  const originals = new Map<string, { names: string[]; values: string[] }>()
+  const fields = (names: string[], values: string[]) =>
+    names.map((name, i) => [name, values[i]]).sort(([a], [b]) => a.localeCompare(b))
   let headers = 0
   for (const table of html.split(/<table\b/i)) {
     let names: string[] | null = null
     for (const markup of table.split(/<\/tr>/i)) {
       const values = cells(markup)
-      if (values[0] === '公司代號') {
+      if (values.includes('公司代號')) {
         names = values
         headers += 1
         continue
       }
-      if (!names || values.length !== names.length || !/^[0-9]{4}[0-9A-Z]{0,2}$/.test(values[0])) continue
+      if (!names || values.length !== names.length) continue
+      const code = values[names.indexOf('公司代號')]
+      if (!/^[0-9]{4}[0-9A-Z]{0,2}$/.test(code) || conflicts.has(code)) continue
+      const prior = originals.get(code)
+      if (prior) {
+        if (!isDeepStrictEqual(fields(prior.names, prior.values), fields(names, values))) {
+          rows.delete(code)
+          conflicts.add(code)
+        }
+        continue
+      }
+      originals.set(code, { names, values })
       const row: Row = { 年度: String(quarter.year - 1911), 季別: String(quarter.season) }
       names.forEach((name, index) => {
-        if (wanted.has(name) && values[index] !== '--' && values[index] !== '') row[name] = values[index]
+        if (wanted.has(name) && (name.endsWith('共同控制下前手權益') || values[index] !== '--' && values[index] !== '')) row[name] = values[index]
       })
-      rows.set(values[0], row)
+      rows.set(code, row)
     }
   }
-  if (rows.size) return { published: true, rows }
+  if (rows.size || conflicts.size) return { published: true, rows, conflicts }
   if (html.includes('查詢無資料')) return { published: false, rows }
   // Anything else is a refusal (too many queries) or a new layout, not an empty quarter.
   const problem = headers ? 'has headers but no rows it can read' : `answered: ${cellText(html).slice(0, 80)}`
   throw new Error(`MOPS ${report} page for ${quarterLabel(quarter)} ${problem}`)
+}
+
+function consistentPage(page: StatementPage, report: Report) {
+  if (page.conflicts?.size) return false
+  if (report === 'income') for (const row of page.rows.values()) {
+    const { incomplete, conflict } = incomeAttribution(row)
+    if (incomplete || conflict) return false
+  }
+  return true
 }
 
 function cachePolicy(report: Report, quarter: Quarter, today: string): CachePolicy | undefined {
@@ -119,7 +129,8 @@ function cachePolicy(report: Report, quarter: Quarter, today: string): CachePoli
     complete: (data) => {
       if (typeof data !== 'string') return false
       try {
-        return parseStatementPage(data, report, quarter).rows.size > 0
+        const page = parseStatementPage(data, report, quarter)
+        return page.rows.size > 0 && consistentPage(page, report)
       } catch {
         return false
       }
@@ -131,13 +142,7 @@ const cache = new Map<string, { expiresAt: number; page: Promise<StatementPage> 
 
 export function resetStatementHistoryCache(): void {
   cache.clear()
-}
-
-export function statementForm(market: Market, quarter: Quarter): Record<string, string> {
-  return {
-    encodeURIComponent: '1', step: '1', firstin: '1', off: '1',
-    TYPEK: BOARD[market], year: String(quarter.year - 1911), season: `0${quarter.season}`,
-  }
+  resetCompanyIncomeCache()
 }
 
 export const statementUrl = (report: Report) => `${MOPS_STATEMENT_BASE}/${REPORTS[report]}`
@@ -159,21 +164,38 @@ export function loadStatementPage(
     timeoutMs: 60_000,
   }).then((html) => parseStatementPage(html, report, quarter))
   cache.set(key, { expiresAt: Date.now() + TTL_MS, page })
-  page.catch(() => cache.delete(key))
+  page.then((value) => { if (!consistentPage(value, report)) cache.delete(key) }, () => cache.delete(key))
   return page
+}
+
+export function parseReportedEps(html: string, code: string, quarter: Quarter) {
+  const report = parseCompanyIncome(html, code, quarter)
+  if (!report || report.quarter.basic === null || report.ytd.basic === null) return null
+  return { basic: report.quarter.basic, diluted: report.quarter.diluted, ytd: report.ytd.basic }
 }
 
 /** One quarter of one company. Flows are for the quarter alone, balances at its end. All TWD. */
 export type QuarterFigures = {
   period: string
+  report_scope: ReportScope | null
+  revenue_source: 't163sb04' | 't164sb04' | null
+  net_income_source: 't163sb04' | 't164sb04' | null
+  net_income_method: IncomeStatement['source']['net_income_method']
+  insurance_service_result: number | null
   revenue: number | null
   gross_profit: number | null
   operating_income: number | null
   net_income: number | null
   eps: number | null
+  eps_basic_reported: number | null
+  eps_diluted_reported: number | null
+  eps_estimated: number | null
+  eps_method: 'reported' | 'ytd_difference' | 'unavailable'
+  eps_source: 't163sb04' | 't164sb04' | null
   eps_year_to_date: number | null
   gross_margin_percent: number | null
   operating_margin_percent: number | null
+  operating_margin_ytd_percent: number | null
   net_margin_percent: number | null
   total_assets: number | null
   total_liabilities: number | null
@@ -208,33 +230,70 @@ function figures(
   quarter: Quarter,
   current: Loaded,
   earlier: Loaded | undefined,
-  basisChanged: boolean
+  basisChanged: boolean,
+  warnings: string[],
+  company: CompanyIncome | null,
+  previousCompany?: CompanyIncome | null
 ): QuarterFigures | null {
-  const income = parseIncome(current.income?.rows.get(code))
-  const balance: BalanceSheet | null = parseBalanceSheet(current.balance?.rows.get(code), income)
+  const income = parseIncome(current.income?.rows.get(code), { mops: true, code, warnings, company })
+  const balance: BalanceSheet | null = parseBalanceSheet(current.balance?.rows.get(code), income, warnings, code)
   const cash = current.cash_flow?.rows.get(code)
   if (!income && !balance && !cash) return null
-  const before: IncomeStatement | null = parseIncome(earlier?.income?.rows.get(code))
+  const before = parseIncome(earlier?.income?.rows.get(code), { mops: true, code, company: previousCompany })
   const cashBefore = earlier?.cash_flow?.rows.get(code)
+  const scope = income?.source.report_scope ?? company?.scope ?? null
+  const priorScope = before?.source.report_scope ?? previousCompany?.scope
+  const scopeChanged = quarter.season > 1 && scope && priorScope && scope !== priorScope
+  const templateChanged = quarter.season > 1 && income && before &&
+    income.source.revenue_fields.join() !== before.source.revenue_fields.join()
+  if (scopeChanged) warnings.push(`${code}: ${quarterLabel(quarter)} reporting scope changed. Cumulative figures were not subtracted.`)
+  if (templateChanged) warnings.push(`${code}: ${quarterLabel(quarter)} changed statement template. Cumulative figures were not subtracted.`)
+  const incompatible = scopeChanged || templateChanged
   const flow = (key: 'revenue' | 'gross_profit' | 'operating_income' | 'net_income') =>
-    alone(quarter, income?.[key] ?? null, before?.[key] ?? null)
-  const cashFlow = (name: string) => alone(quarter, thousands(cash, name), thousands(cashBefore, name))
-  const revenue = flow('revenue')
+    incompatible ? null : alone(quarter, income?.[key] ?? null, before?.[key] ?? null)
+  const cashFlow = (name: string) => incompatible ? null : alone(quarter, thousands(cash, name), thousands(cashBefore, name))
+  const insurer = income?.source.revenue_dataset === 't164sb04' && income.source.revenue_fields.includes('保險收入') &&
+    quarter.season !== 4 ? company?.quarter : null
+  const amount = (value: number | null) => value === null ? null : value * 1000
+  const individual = income?.source.net_income_method === 'individual' && company && quarter.season !== 4 ? company : null
+  const reportedRevenue = individual && individual.ytd.operatingRevenue !== null &&
+    amount(individual.ytd.operatingRevenue) === income?.revenue && individual.quarter.operatingRevenue !== null
+  const revenue = insurer ? amount(insurer.revenue) : reportedRevenue ? amount(individual.quarter.operatingRevenue) : flow('revenue')
   const gross = flow('gross_profit')
-  const operating = flow('operating_income')
-  const net = flow('net_income')
-  const eps = alone(quarter, income?.eps ?? null, before?.eps ?? null)
+  const operating = insurer ? amount(insurer.operating) : flow('operating_income')
+  const net = individual ? amount(individual.quarter.net) : flow('net_income')
+  const capital = thousands(current.balance?.rows.get(code), '股本')
+  const priorCapital = thousands(earlier?.balance?.rows.get(code), '股本')
+  const capitalChanged = quarter.season > 1 && capital !== null && priorCapital !== null && capital !== priorCapital
+  if (capitalChanged) warnings.push(`${code}: ${quarterLabel(quarter)} share capital changed. No EPS estimate was made.`)
+  const reported = quarter.season === 1 ? income?.eps ?? null : null
+  let estimate = quarter.season === 1 || basisChanged || capitalChanged || incompatible || income?.eps == null || before?.eps == null
+    ? null : round(income.eps - before.eps)
+  if (estimate !== null && before && epsConflict(earlier?.income, code, previousQuarter(quarter), previousCompany, before.eps, priorScope)) {
+    estimate = null
+    warnings.push(`${code}: ${before.period} company t164sb04 and summary t163sb04 YTD EPS conflict invalidates the ${quarterLabel(quarter)} estimate.`)
+  }
   return {
     period: quarterLabel(quarter),
+    report_scope: scope,
+    net_income_method: net !== null && income ? income.source.net_income_method : 'unresolved',
+    net_income_source: net === null ? null : individual ? 't164sb04' : 't163sb04',
+    revenue_source: revenue === null ? null : insurer || reportedRevenue ? 't164sb04' : 't163sb04',
+    insurance_service_result: insurer ? amount(insurer.service) : null,
     revenue,
     gross_profit: gross,
     operating_income: operating,
     net_income: net,
-    // Year-to-date EPS on two share bases cannot be subtracted.
-    eps: eps === null || (basisChanged && quarter.season > 1) ? null : round(eps),
+    eps: reported ?? estimate,
+    eps_basic_reported: reported,
+    eps_diluted_reported: null,
+    eps_estimated: estimate,
+    eps_method: reported !== null ? 'reported' : estimate !== null ? 'ytd_difference' : 'unavailable',
+    eps_source: reported !== null || estimate !== null ? 't163sb04' : null,
     eps_year_to_date: income?.eps ?? null,
     gross_margin_percent: percent(gross, revenue),
     operating_margin_percent: percent(operating, revenue),
+    operating_margin_ytd_percent: income?.operating_margin_percent ?? null,
     net_margin_percent: percent(net, revenue),
     total_assets: balance?.total_assets ?? null,
     total_liabilities: balance?.total_liabilities ?? null,
@@ -252,8 +311,32 @@ function figures(
 
 export type StatementHistoryOptions = {
   signal?: AbortSignal
+  reportedEps?: 'latest' | 'all' | 'none'
   /** Called after each page, with pages done and the expected total. */
   onStep?: (done: number, total: number) => void
+}
+
+function invalidateEstimate(entry: QuarterFigures) {
+  entry.eps_estimated = null
+  if (entry.eps_basic_reported !== null) return
+  entry.eps = null
+  entry.eps_source = null
+  entry.eps_method = 'unavailable'
+}
+
+function epsConflict(
+  page: StatementPage | undefined, code: string, quarter: Quarter, filing: CompanyIncome | null | undefined,
+  summary: number | null, scope?: ReportScope | null
+) {
+  if (!page) return false
+  if (filing && filing.scope === scope && filing.ytd.basic !== null) {
+    const ytd = filing.ytd.basic
+    if (summary !== null && summary !== ytd || quarter.season === 1 && filing.quarter.basic !== null && filing.quarter.basic !== ytd) {
+      page.epsConflicts ??= new Set<string>()
+      page.epsConflicts.add(code)
+    } else if (summary === ytd) page.epsConflicts?.delete(code)
+  }
+  return page.epsConflicts?.has(code) ?? false
 }
 
 /**
@@ -267,16 +350,18 @@ export async function loadStatementHistory(
   count: number,
   options: StatementHistoryOptions = {}
 ): Promise<{ results: Map<string, QuarterFigures[]>; warnings: string[] }> {
-  const { signal, onStep } = options
+  const { signal, onStep, reportedEps = 'latest' } = options
   const warnings: string[] = []
   const exchange = market === 'tse' ? 'TWSE' : 'TPEx'
-  const pacer = new RequestPacer(pageGapMs)
+  const pacer = statementPacer()
   let done = 0
-  // One extra quarter of income and cash flow, to take the oldest quarter apart.
-  let total = count * 3 + 2
+  let total = count * 3 + 3 + (reportedEps === 'none' ? 0 : codes.length * (reportedEps === 'all' ? count : 1))
   const load = async (report: Report, quarter: Quarter) => {
     await pacer.beforeStep(signal)
     const page = await loadStatementPage(report, market, quarter, { signal, onNetwork: pacer.onNetwork })
+    for (const code of page.conflicts ?? []) {
+      if (codes.includes(code)) warnings.push(`${code}: ${quarterLabel(quarter)} MOPS ${report} templates conflict. Values withheld.`)
+    }
     done += 1
     onStep?.(Math.min(done, total), total)
     return page
@@ -312,6 +397,7 @@ export async function loadStatementHistory(
       const pages = keep(quarter)
       pages.income = await load('income', quarter)
       pages.cash_flow = await load('cash_flow', quarter)
+      pages.balance = await load('balance', quarter)
     }
   } catch (error) {
     signal?.throwIfAborted()
@@ -320,10 +406,12 @@ export async function loadStatementHistory(
 
   const complete = quarters.filter((quarter) => loaded.has(quarterLabel(quarter)))
   let changes = new Map<string, ShareChange[]>()
+  let changesUnavailable = false
   if (complete.length) {
     changes = await loadShareChanges(market, quarterEnd(previousQuarter(complete.at(-1)!)), signal).catch((error: unknown) => {
       signal?.throwIfAborted()
-      warnings.push(`${exchange} split and capital reduction tables unavailable, so single-quarter EPS across a share change would be wrong: ${error instanceof Error ? error.message : String(error)}`)
+      changesUnavailable = true
+      warnings.push(`${exchange} split and capital reduction tables unavailable. EPS estimates are omitted: ${error instanceof Error ? error.message : String(error)}`)
       return new Map<string, ShareChange[]>()
     })
   }
@@ -332,12 +420,53 @@ export async function loadStatementHistory(
   for (const code of codes) {
     const list: QuarterFigures[] = []
     const mixed: ShareChange[] = []
-    for (const quarter of complete) {
+    const filings = new Map<string, CompanyIncome | null>()
+    const available = complete.filter((quarter) => Object.values(loaded.get(quarterLabel(quarter))!).some((page) => page.rows.has(code)))
+    const wantsEps = (quarter: Quarter) => quarter.season < 4 &&
+      (reportedEps === 'all' || (reportedEps === 'latest' && quarter === available[0]))
+    for (const quarter of available) {
+      const current = loaded.get(quarterLabel(quarter))!
+      const insurance = current.income?.rows.get(code)?.保險服務結果 !== undefined
+      const cached = cachedCompanyIncome(code, market, quarter)
+      if (cached || wantsEps(quarter) || insurance || needsIndividualIncome(current.income?.rows.get(code))) {
+        if (!cached) await pacer.beforeStep(signal)
+        try {
+          filings.set(quarterLabel(quarter), await (cached ?? loadCompanyIncome(code, market, quarter, pacer, signal)))
+        } catch (error) {
+          signal?.throwIfAborted()
+          warnings.push(`${code}: ${quarterLabel(quarter)} company income unavailable: ${error instanceof Error ? error.message : String(error)}`)
+        }
+        done += 1
+        onStep?.(Math.min(done, total), total)
+      }
+    }
+    for (const quarter of available) {
       const previous = previousQuarter(quarter)
       const between = (changes.get(code) ?? []).filter((change) => change.date > quarterEnd(previous) && change.date <= filingDeadline(quarter))
-      const entry = figures(code, quarter, loaded.get(quarterLabel(quarter))!, loaded.get(quarterLabel(previous)), between.length > 0)
+      const company = filings.get(quarterLabel(quarter)) ?? null
+      const earlier = loaded.get(quarterLabel(previous))
+      const prior = filings.get(quarterLabel(previous)) ?? (quarter.season > 1 && earlier
+        ? await cachedCompanyIncome(code, market, previous)?.catch(() => null) : null)
+      const current = loaded.get(quarterLabel(quarter))!
+      const entry = figures(code, quarter, current, earlier,
+        changesUnavailable || between.length > 0, warnings, company, prior)
       if (!entry) continue
-      if (quarter.season > 1) mixed.push(...between)
+      if (epsConflict(current.income, code, quarter, company, entry.eps_year_to_date, entry.report_scope)) {
+        warnings.push(`${code}: ${entry.period} company t164sb04 and summary t163sb04 YTD EPS conflict. Single-quarter EPS is unknown.`)
+        entry.eps_basic_reported = null
+        entry.eps_year_to_date = null
+        invalidateEstimate(entry)
+      } else if (company && company.scope !== entry.report_scope) {
+        warnings.push(`${code}: ${entry.period} company and summary report scopes differ. Reported EPS withheld.`)
+      } else if (company && company.ytd.basic !== null && wantsEps(quarter) && company.quarter.basic !== null) {
+        entry.eps = company.quarter.basic
+        entry.eps_basic_reported = company.quarter.basic
+        entry.eps_diluted_reported = company.quarter.diluted
+        entry.eps_year_to_date = company.ytd.basic
+        entry.eps_source = 't164sb04'
+        entry.eps_method = 'reported'
+      }
+      if (quarter.season > 1 && entry.eps === null) mixed.push(...between)
       list.push(entry)
     }
     results.set(code, list)

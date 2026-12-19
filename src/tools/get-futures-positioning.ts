@@ -1,17 +1,23 @@
 import {
+  type CompanionConflict,
+  type Csv,
+  type Download,
   GROUPS,
   type Group,
   loadDownload,
-  parseInstitutionalFutures,
+  loadFuturesWindow,
   parseInstitutionalOptions,
   parseLargeTraders,
   parseNearMonthQuotes,
   parsePutCallRatios,
   type Position,
+  TAIEX_FUTURES,
+  taiexFuturesNetOi,
 } from '../core/futures.js'
 import { loadSeries } from '../core/history.js'
 import { indexMonthly } from '../core/index-history.js'
 import { isIsoDate, taipeiToday } from '../core/market.js'
+import { isWeekend } from '../core/trading-day.js'
 import { type Tool, ToolError } from '../mcp/server.js'
 
 type Input = { date?: string; days?: number; all_contracts?: boolean }
@@ -19,12 +25,14 @@ type Input = { date?: string; days?: number; all_contracts?: boolean }
 const MAX_DAYS = 60
 /** TAIFEX answers "DateTime error" for dates more than about three years back. */
 const MAX_YEARS_BACK = 3
-/** The TAIEX futures and what one lot is worth in TX lots (TAIFEX reports TX as TX+MTX/4+TMF/20). */
-const TAIEX_FUTURES: readonly { name: string; code: string; tx_lots: number }[] = [
-  { name: '臺股期貨', code: 'TX', tx_lots: 1 },
-  { name: '小型臺指期貨', code: 'MTX', tx_lots: 1 / 4 },
-  { name: '微型臺指期貨', code: 'TMF', tx_lots: 1 / 20 },
-]
+const SOURCE_DATASETS = {
+  futures: 'TAIFEX/futContractsDateDown',
+  options: 'TAIFEX/callsAndPutsDateDown',
+  put_call_ratio: 'TAIFEX/pcRatioDown',
+  tx_futures: 'TAIFEX/futDataDown',
+  large_traders: 'TAIFEX/largeTraderFutDown',
+  taiex: 'TWSE/MI_5MINS_HIST',
+}
 const DEFAULT_CONTRACTS: readonly { name: string; code: string }[] = [
   ...TAIEX_FUTURES,
   { name: '電子期貨', code: 'TE' },
@@ -38,27 +46,6 @@ function shift(date: string, days: number): string {
 }
 
 const round = (value: number, digits = 2) => Math.round(value * 10 ** digits) / 10 ** digits
-
-type NetOi = { tx_equivalent_lots: number | null; value: number | null }
-
-/**
- * Net open interest over TX, MTX and TMF in TX lots, and its value in TWD. A
- * contract missing from the day entirely did not trade then (TMF started on
- * 2024-07-29) and counts as nothing; one listed without this group's row is a gap.
- */
-export function taiexFuturesNetOi(contracts: Map<string, Partial<Record<Group, Position>>>, group: Group): NetOi {
-  let lots = 0
-  let value = 0
-  for (const future of TAIEX_FUTURES) {
-    const groups = contracts.get(future.name)
-    if (!groups && future.code !== 'TX') continue
-    const entry = groups?.[group]
-    if (!entry || entry.net_oi === null || entry.net_oi_value === null) return { tx_equivalent_lots: null, value: null }
-    lots += entry.net_oi * future.tx_lots
-    value += entry.net_oi_value
-  }
-  return { tx_equivalent_lots: round(lots), value }
-}
 
 const positionSchema = {
   type: 'object',
@@ -101,10 +88,10 @@ export const getFuturesPositioningTool: Tool<Input> = {
   description: [
     'How institutions are positioned in Taiwan index futures and options (期貨籌碼), from TAIFEX end-of-day data:',
     'three institutional groups\' (三大法人) open interest and trading in TAIEX futures (臺股期貨 TX, 小型臺指 MTX, 微型臺指 TMF), electronics (TE) and finance (TF) futures,',
-    'their combined TAIEX-futures net position in TX lots (TX + MTX/4 + TMF/20, the usual 「外資台指期淨未平倉」) with its change from the previous trading day,',
+    'their combined TAIEX-futures net position in TX lots (TX + MTX/4 + TMF/20, the usual 「外資台指期淨未平倉」) with its change from the previous observation unless position_gaps shows intervening trading,',
     'their TAIEX options (臺指選擇權 TXO) call and put positions, the TXO put/call ratios, the near-month TX futures price and its gap to the TAIEX close (basis; positive is a premium, 正價差), and the open interest of the top 5 and top 10 large traders in TX.',
     'Positions are in lots (口) and TWD; options values are premiums. With `days` over 1, `series` adds one row per trading day for trends.',
-    'TAIFEX publishes the day\'s figures after 15:00 Taipei; before that the latest day is the previous trading day. Data goes back about three years.',
+    'TAIFEX publishes figures after 15:00 Taipei and retains about three years. The default end date may move back by up to 14 calendar days. See requested_date, date, fallback_reason and source_dates. Explicit dates are strict.',
   ].join(' '),
   inputSchema: {
     type: 'object',
@@ -119,6 +106,31 @@ export const getFuturesPositioningTool: Tool<Input> = {
     type: 'object',
     properties: {
       date: { type: 'string', description: 'YYYY-MM-DD trading day of the figures' },
+      requested_date: { type: 'string', description: 'Requested end date, defaulting to today in Taipei' },
+      fallback_reason: { type: ['string', 'null'], enum: ['date_rejected', 'not_published', null] },
+      trading_days: { type: 'integer', description: 'Number of trading days returned' },
+      change_from: { type: ['string', 'null'], description: 'Previous observation used to compute change_lots' },
+      previous_observation: { type: ['string', 'null'], description: 'Prior available day in the institutional futures report, even across a gap' },
+      position_gaps: {
+        type: 'array',
+        description: 'Dates with TX or TXO trading evidence but no institutional futures report, including possible earlier gaps in a short window. Conflicting records are flagged in warnings.',
+        items: {
+          type: 'object',
+          properties: { date: { type: 'string' }, sources: { type: 'array', items: { type: 'string' } } },
+          required: ['date', 'sources'],
+        },
+      },
+      source_datasets: {
+        type: 'object',
+        properties: Object.fromEntries(Object.keys(SOURCE_DATASETS).map((key) => [key, { type: 'string' }])),
+      },
+      source_dates: {
+        type: 'object',
+        description: 'Dates used in the latest observation. Null when a dataset has no matching entry.',
+        properties: Object.fromEntries(
+          Object.keys(SOURCE_DATASETS).map((key) => [key, { type: ['string', 'null'] }])
+        ),
+      },
       futures: {
         type: 'array',
         items: {
@@ -132,14 +144,14 @@ export const getFuturesPositioningTool: Tool<Input> = {
       },
       taiex_futures_net_oi: {
         type: 'object',
-        description: 'Net open interest over TX, MTX and TMF per group, in TX lots, with the change from the previous trading day',
+        description: 'Net open interest per group in TX lots (TX + MTX/4 + TMF/20 since 2024-07-29). Missing applicable contracts make totals and affected changes unknown.',
         properties: Object.fromEntries(
           GROUPS.map((group) => [group, {
             type: 'object',
             properties: {
               tx_equivalent_lots: { type: ['number', 'null'] },
               value: { type: ['number', 'null'], description: 'TWD' },
-              change_lots: { type: ['number', 'null'], description: 'From the previous trading day' },
+              change_lots: { type: ['number', 'null'], description: 'From change_from. Null across observed gaps or incomplete positions.' },
             },
           }])
         ),
@@ -224,33 +236,42 @@ export const getFuturesPositioningTool: Tool<Input> = {
     if (start < oldest) start = oldest
 
     const warnings: string[] = []
-    const optional = async <T>(label: string, load: Promise<T>): Promise<T | null> => {
-      try {
-        return await load
-      } catch (error) {
-        warnings.push(`${label} unavailable: ${error instanceof Error ? error.message : String(error)}`)
-        return null
-      }
-    }
-
-    const [futuresCsv, optionsCsv, ratioCsv, quoteCsv] = await Promise.all([
-      loadDownload('futContractsDateDown', start, end, signal).catch((error: unknown) => {
-        throw new ToolError(`TAIFEX institutional futures positions unavailable: ${error instanceof Error ? error.message : String(error)}`)
-      }),
-      optional('TXO institutional positions', loadDownload('callsAndPutsDateDown', start, end, signal)),
-      optional('TXO put/call ratio', loadDownload('pcRatioDown', start, end, signal)),
-      optional('TX futures quotes', loadDownload('futDataDown', start, end, signal)),
-    ])
-    const futures = futuresCsv ? parseInstitutionalFutures(futuresCsv) : new Map()
-    const dates = [...futures.keys()].filter((day) => day <= end).sort()
-    if (!dates.length) throw new ToolError(`TAIFEX has no futures data from ${start} to ${end} (a holiday period, or not yet published).`)
-    const latest = dates.at(-1)!
-    if (date && latest !== date) warnings.push(`${date} was not a trading day with TAIFEX data; showing ${latest}.`)
+    const { futures, dates, latest, reason } = await loadFuturesWindow(start, end, date !== undefined, signal, days).catch((error: unknown) => {
+      signal.throwIfAborted()
+      throw new ToolError(`TAIFEX institutional futures positions unavailable: ${error instanceof Error ? error.message : String(error)}`)
+    })
+    if (reason) warnings.push(`TAIFEX ${reason === 'date_rejected' ? 'refused' : 'has no published figures for'} ${end}. Showing ${latest}.`)
     const shown = dates.slice(-days)
     const previous = dates.at(-2)
 
-    const [largeCsv, taiex] = await Promise.all([
-      optional('TX large-trader positions', loadDownload('largeTraderFutDown', latest, latest, signal)),
+    const optionalWarnings = new Map<string, string>()
+    const optional = async <T>(label: string, load: Promise<Map<string, T> | null>) => {
+      optionalWarnings.set(label, '')
+      try {
+        const data = await load
+        const entry = data?.get(latest)
+        if (entry == null || (Array.isArray(entry) && !entry.length)) {
+          const last = data && [...data.keys()].sort().at(-1)
+          optionalWarnings.set(label, `${label} has no data for ${latest}.${last ? ` Last row dated ${last}.` : ''}`)
+        }
+        return data
+      } catch (error) {
+        signal.throwIfAborted()
+        optionalWarnings.set(label, `${label} unavailable: ${error instanceof Error ? error.message : String(error)}`)
+        return null
+      }
+    }
+    const download = async <T>(name: Download, parse: (csv: Csv) => Map<string, T>, from = start) => {
+      const csv = await loadDownload(name, from, latest, signal)
+      return csv ? parse(csv) : null
+    }
+    const optionConflicts: CompanionConflict[] = []
+    const ratioConflicts: CompanionConflict[] = []
+    const [options, ratios, quotes, large, taiex] = await Promise.all([
+      optional('TXO institutional positions', download('callsAndPutsDateDown', (csv) => parseInstitutionalOptions(csv, optionConflicts))),
+      optional('TXO put/call ratio', download('pcRatioDown', (csv) => parsePutCallRatios(csv, ratioConflicts))),
+      optional('TX futures quotes', download('futDataDown', parseNearMonthQuotes)),
+      optional('TX large-trader positions', download('largeTraderFutDown', parseLargeTraders, latest)),
       optional(
         'TAIEX closes',
         loadSeries(indexMonthly('TAIEX'), [...new Set(shown.map((day) => day.slice(0, 7)))], signal).then(
@@ -259,10 +280,35 @@ export const getFuturesPositioningTool: Tool<Input> = {
       ),
     ])
 
-    const options = optionsCsv ? parseInstitutionalOptions(optionsCsv) : null
-    const ratios = ratioCsv ? parsePutCallRatios(ratioCsv) : null
-    const quotes = quoteCsv ? parseNearMonthQuotes(quoteCsv) : null
-    const large = largeCsv ? parseLargeTraders(largeCsv) : null
+    warnings.push(...[...optionalWarnings.values()].filter(Boolean))
+    const evidence = new Map<string, string[]>()
+    const earliest = shown.length < days ? start : shown.length > 1 ? shown[0] : previous ?? start
+    const record = (day: string, source: string) => {
+      if (day < earliest || day >= latest || futures.has(day) || isWeekend(day)) return
+      const sources = evidence.get(day) ?? []
+      if (!sources.includes(source)) evidence.set(day, [...sources, source])
+    }
+    for (const [source, conflicts] of [[SOURCE_DATASETS.options, optionConflicts], [SOURCE_DATASETS.put_call_ratio, ratioConflicts]] as const) {
+      for (const conflict of conflicts) {
+        warnings.push(`${source} ${conflict.message}. Conflicting data withheld.`)
+        if (conflict.traded) record(conflict.date, source)
+      }
+    }
+    for (const [day, quote] of quotes ?? []) {
+      if ((quote.regular.volume ?? 0) > 0) record(day, SOURCE_DATASETS.tx_futures)
+    }
+    for (const [day, ratio] of ratios ?? []) {
+      if ((ratio.put_volume ?? 0) + (ratio.call_volume ?? 0) > 0) record(day, SOURCE_DATASETS.put_call_ratio)
+    }
+    for (const [day, groups] of options ?? []) {
+      if (Object.values(groups).some((group) => [group.call, group.put].some((side) =>
+        (side?.long_traded ?? 0) + (side?.short_traded ?? 0) > 0))) record(day, SOURCE_DATASETS.options)
+    }
+    const positionGaps = [...evidence.keys()].sort().map((date) => ({ date, sources: evidence.get(date)! }))
+    const changeFrom = previous && !positionGaps.some(({ date }) => date > previous) ? previous : null
+    for (const gap of positionGaps) {
+      warnings.push(`Possible missing institutional futures positions on ${gap.date}. Trading indicated by ${gap.sources.join(', ')}. Changes across gaps are withheld.`)
+    }
     const contractsOn = (day: string) => futures.get(day) ?? new Map<string, Partial<Record<Group, Position>>>()
 
     const listed = all_contracts
@@ -273,10 +319,12 @@ export const getFuturesPositioningTool: Tool<Input> = {
       return groups ? [{ contract: name, code, groups }] : []
     })
 
+    const gaps = new Set<string>()
+    const netOn = (day: string, group: Group) => taiexFuturesNetOi(contractsOn(day), group, day, gaps)
     const netOi = Object.fromEntries(
       GROUPS.map((group) => {
-        const now = taiexFuturesNetOi(contractsOn(latest), group)
-        const before = previous ? taiexFuturesNetOi(contractsOn(previous), group) : null
+        const now = netOn(latest, group)
+        const before = changeFrom ? netOn(changeFrom, group) : null
         const change = now.tx_equivalent_lots !== null && before?.tx_equivalent_lots != null ? round(now.tx_equivalent_lots - before.tx_equivalent_lots) : null
         return [group, { ...now, change_lots: change }]
       })
@@ -288,10 +336,24 @@ export const getFuturesPositioningTool: Tool<Input> = {
     const txFutures = quote
       ? { ...quote.regular, taiex_close: closeOn(latest), basis: basisOf(quote.regular.close, closeOn(latest)), after_hours: quote.after_hours }
       : null
-    if (quotes && !quote) warnings.push(`No TX futures quote for ${latest}.`)
 
     const result: Record<string, unknown> = {
       date: latest,
+      requested_date: end,
+      fallback_reason: reason,
+      trading_days: shown.length,
+      change_from: changeFrom,
+      previous_observation: previous ?? null,
+      position_gaps: positionGaps,
+      source_datasets: SOURCE_DATASETS,
+      source_dates: {
+        futures: latest,
+        options: options?.has(latest) ? latest : null,
+        put_call_ratio: ratios?.has(latest) ? latest : null,
+        tx_futures: quote ? latest : null,
+        large_traders: large?.get(latest)?.length ? latest : null,
+        taiex: closeOn(latest) !== null ? latest : null,
+      },
       futures: futuresOut,
       taiex_futures_net_oi: netOi,
       options: options?.get(latest) ? { contract: '臺指選擇權', groups: options.get(latest) } : null,
@@ -306,7 +368,7 @@ export const getFuturesPositioningTool: Tool<Input> = {
         const quoteOn = quotes?.get(day)?.regular.close ?? null
         return {
           date: day,
-          taiex_futures_net_oi_lots: Object.fromEntries(GROUPS.map((group) => [group, taiexFuturesNetOi(contractsOn(day), group).tx_equivalent_lots])),
+          taiex_futures_net_oi_lots: Object.fromEntries(GROUPS.map((group) => [group, netOn(day, group).tx_equivalent_lots])),
           options_net_oi_value: Object.fromEntries(
             GROUPS.map((group) => {
               const entry = options?.get(day)?.[group]
@@ -320,6 +382,7 @@ export const getFuturesPositioningTool: Tool<Input> = {
         }
       })
     }
+    warnings.push(...gaps)
     return result
   },
 }

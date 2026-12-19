@@ -34,6 +34,11 @@ describe('alignment', () => {
 })
 
 describe('analyseDaily', () => {
+  it('measures bias against the unrounded mean before displaying the MA to four places', () => {
+    const result = analyseDaily(series([...Array(11).fill(19), ...Array(49).fill(20)]))
+    expect(result.moving_averages).toContainEqual({ period: 60, value: 19.8167, bias_percent: 0.93, direction: null })
+  })
+
   it('describes a steady rise', () => {
     const result = analyseDaily(series(rising(260)))
     // The last close is 359; an N-day average of a line lags it by (N - 1) / 2.
@@ -80,6 +85,17 @@ describe('analyseDaily', () => {
     const bars = series(rising(60))
     expect(analyseDaily(bars, bars.at(-10)!.date).volume).toEqual({ latest: 1000, ratio_5d: 1, average_20d: null, obv_change_20d: null, obv_change_20d_percent: null })
     expect(analyseDaily(bars, bars.at(-3)!.date).volume.ratio_5d).toBeNull()
+  })
+
+  it('keeps close-based indicators and omits incomplete daily and weekly ranges', () => {
+    const bars = series(rising(200))
+    bars.at(-1)!.low = null
+    const kd = { k: null, d: null, last_cross: null }
+    expect(analyseDaily(bars)).toMatchObject({
+      rsi: 100, kd, macd: { macd: 7 }, levels: [],
+      dmi: { plus_di: null, minus_di: null, adx: null }, atr: { value: null, percent: null },
+    })
+    expect(analyseWeekly(bars)).toMatchObject({ rsi: 100, kd })
   })
 })
 

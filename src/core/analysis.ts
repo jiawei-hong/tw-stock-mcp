@@ -27,8 +27,8 @@ export type Summary = {
   /** last_close - reference_close */
   change: number
   change_percent: number
-  high: { price: number; date: string }
-  low: { price: number; date: string }
+  high: { price: number; date: string } | null
+  low: { price: number; date: string } | null
   average_daily_volume: number | null
   total_turnover: number | null
 }
@@ -132,13 +132,13 @@ export function summarise(bars: readonly DailyBar[], start: string): Summary | n
   if (!inWindow.length) return null
   const first = inWindow[0]
   const last = inWindow[inWindow.length - 1]
-  let high = { price: -Infinity, date: '' }
-  let low = { price: Infinity, date: '' }
+  let high: Summary['high'] = { price: -Infinity, date: '' }
+  let low: Summary['low'] = { price: Infinity, date: '' }
   for (const bar of inWindow) {
-    const barHigh = bar.high ?? bar.close
-    const barLow = bar.low ?? bar.close
-    if (barHigh > high.price) high = { price: barHigh, date: bar.date }
-    if (barLow < low.price) low = { price: barLow, date: bar.date }
+    if (bar.high === null) high = null
+    else if (high && bar.high > high.price) high = { price: bar.high, date: bar.date }
+    if (bar.low === null) low = null
+    else if (low && bar.low < low.price) low = { price: bar.low, date: bar.date }
   }
   const volumes = inWindow.map((bar) => bar.volume)
   const totalVolume = sum(volumes)

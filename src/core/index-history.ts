@@ -103,5 +103,6 @@ export function indexMonthly(id: IndexId): MonthlySource {
     url: (month) => indexHistoryUrl(id, month),
     parse: (data, month) => parseIndexHistory(data, month, id),
     derivesChange: id !== 'TPEX',
+    closeOnly: CLOSE_ONLY_INDICES.includes(id),
   }
 }

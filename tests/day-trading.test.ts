@@ -6,7 +6,7 @@ import {
 } from '../src/core/day-trading.js'
 import { resetSecurityCache } from '../src/core/securities.js'
 import { getDayTradingTool } from '../src/tools/get-day-trading.js'
-import { stubFetch, tdccRecords } from './fixtures.js'
+import { quoteFields, stubFetch, tdccRecords } from './fixtures.js'
 
 // Real rows from TWSE TWTB4U and TPEx intraday_trading_stat_result for 2026-11-24: shares and TWD.
 const twseTotals = ['2,339,964,000', '17.72', '121,167,698,830', '28.01', '121,294,153,740', '28.04']
@@ -73,12 +73,13 @@ const tpexResponse = (date: string, rows = tpexRows) => ({
 })
 const miIndex = (rows: string[][]) => ({
   stat: 'OK',
-  tables: [{ title: '115年11月24日 每日收盤行情(全部(不含權證、牛熊證、可展延牛熊證))', data: rows }],
+  date: '20261124',
+  tables: [{ fields: quoteFields.tse, title: '115年11月24日 每日收盤行情(全部(不含權證、牛熊證、可展延牛熊證))', data: rows }],
 })
 const tpexQuotesResponse = (date: string, rows = tpexQuotes) => ({
   date,
   stat: 'ok',
-  tables: [{ title: '上櫃股票行情', data: rows }],
+  tables: [{ fields: quoteFields.otc, title: '上櫃股票行情', data: rows }],
 })
 
 /** The day a request asks for, as YYYYMMDD. */
@@ -92,6 +93,19 @@ const askedDate = (url: URL) => {
 }
 
 describe('parseDayTrading', () => {
+  it('keeps reported zero day trades and rejects missing cells or an undated report', () => {
+    const twse = ['2330', '台積電', '', '11,881,000', '25,293,315,000', '25,297,620,000']
+    const tpex = ['8299', '群聯', ' ', '2,132,000', '3,223,315,000', '3,228,135,000']
+    expect(parseDayTrading(twseResponse('20261218', [twseRows[0], twse]), 'tse')?.rows.map((row) => row.volume)).toEqual([0, 11_881_000])
+    expect(parseDayTrading(tpexResponse('20261218', [tpex]), 'otc')?.rows[0].volume).toBe(2_132_000)
+    for (const value of ['--', '', 'bad', '-1']) {
+      const row = Object.assign([...twse], { 3: value })
+      expect(() => parseDayTrading(twseResponse('20261218', [row]), 'tse')).toThrow(/2330/)
+    }
+    expect(() => parseDayTrading(twseResponse('20261218', [twse.slice(0, -1)]), 'tse')).toThrow(/2330/)
+    expect(() => parseDayTrading(tpexResponse('', [tpex]), 'otc', '2026-12-18')).toThrow(/date/)
+  })
+
   it('reads TWSE rows and totals in shares and TWD', () => {
     const day = parseDayTrading(twseResponse('20261124'), 'tse', '2026-11-24')!
     expect(day.rows.find((row) => row.code === '2603')).toEqual({
@@ -246,6 +260,12 @@ describe('get_day_trading', () => {
     const result = await getDayTradingTool.run({ date: '2026-11-24', symbols: ['6488'] }, context)
     expect(result.stocks).toMatchObject([{ code: '6488', volume: 1_000, total_volume: null, volume_percent: null }])
     expect(result.notes).toContainEqual(expect.stringContaining('TPEx total volumes could not be loaded'))
+    expect(result.coverage).toMatchObject([
+      { market: 'tse', dataset: 'TWTB4U', dates: ['2026-11-24'] },
+      { market: 'otc', dataset: 'intraday_trading_stat_result', dates: ['2026-11-24'] },
+      { market: 'otc', dataset: 'dailyQuotes', dates: [], missing_dates: ['2026-11-24'] },
+    ])
+    expect(getDayTradingTool.outputSchema?.properties).toHaveProperty('coverage.items.properties.dataset')
   })
 
   it('lets TPEx decide the day when only otc is asked for', async () => {

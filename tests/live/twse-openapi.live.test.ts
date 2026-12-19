@@ -62,16 +62,22 @@ describe('openapi.twse.com.tw', () => {
       '累計營業收入-當月累計營收', '累計營業收入-前期比較增減(%)', '備註',
     ])).toEqual([])
     expect(rows.filter((row) => !/^\d{5}$/.test(String(row['資料年月']))).slice(0, 3), 'rows without an ROC 資料年月').toEqual([])
-    const tsmc = parseRevenue(rows.find((row) => row['公司代號'] === '2330'))
+    const tsmc = parseRevenue(rows.find((row) => row['公司代號'] === '2330'), 'tse')
     expect(tsmc?.month, '2330 month').toMatch(/^\d{4}-\d{2}$/)
     expect(tsmc?.revenue, '2330 revenue').toBeGreaterThan(0)
     expect(tsmc?.yoy_percent, '2330 YoY').not.toBeNull()
+    expect(tsmc?.growth.recomputed.yoy_percent, '2330 YoY from amounts').not.toBeNull()
   })
 
   test.each(INDUSTRIES)('opendata/t187ap06_L_%s (income statements)', async (industry) => {
     const rows = await load(`opendata/t187ap06_L_${industry}`)
     expect(statementProblems(rows, 'income', industry, true)).toEqual([])
     if (industry === 'ci') expect(parseIncome(rows.find((row) => row['公司代號'] === '2330'))?.revenue, '2330 revenue').toBeGreaterThan(0)
+    if (industry === 'fh') {
+      for (const row of rows.filter((row) => row['公司代號'])) {
+        expect(parseIncome(row, { template: industry })?.source.revenue_method, String(row['公司代號'])).toBe('reconciled')
+      }
+    }
   })
 
   test.each(INDUSTRIES)('opendata/t187ap07_L_%s (balance sheets)', async (industry) => {

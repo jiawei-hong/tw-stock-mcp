@@ -3,7 +3,7 @@ import { resetFundamentalsCache } from '../src/core/fundamentals.js'
 import { resetInstitutionalCache } from '../src/core/institutional.js'
 import { resetMarginCache } from '../src/core/margin.js'
 import { screenStocksTool } from '../src/tools/screen-stocks.js'
-import { stubFetch } from './fixtures.js'
+import { quoteFields, stubFetch } from './fixtures.js'
 
 const context = { signal: new AbortController().signal }
 const fmt = (value: number) => value.toLocaleString('en-US')
@@ -31,12 +31,12 @@ const tpexQuotes = [
 // (24 columns: foreign 10, trust 13, dealer 22, total 23), in shares.
 const t86Row = (code: string, name: string, foreign: number, trust: number, dealer: number) => {
   const row = Array<string>(19).fill('0')
-  Object.assign(row, { 0: code, 1: name, 4: fmt(foreign), 10: fmt(trust), 11: fmt(dealer), 18: fmt(foreign + trust + dealer) })
+  Object.assign(row, { 0: code, 1: name, 4: fmt(foreign), 10: fmt(trust), 11: fmt(dealer), 14: fmt(dealer), 18: fmt(foreign + trust + dealer) })
   return row
 }
 const tpexInstiRow = (code: string, name: string, foreign: number, trust: number, dealer: number) => {
   const row = Array<string>(24).fill('0')
-  Object.assign(row, { 0: code, 1: name, 10: fmt(foreign), 13: fmt(trust), 22: fmt(dealer), 23: fmt(foreign + trust + dealer) })
+  Object.assign(row, { 0: code, 1: name, 10: fmt(foreign), 13: fmt(trust), 16: fmt(dealer), 22: fmt(dealer), 23: fmt(foreign + trust + dealer) })
   return row
 }
 // 1102 and 5314 had no institutional trades, so the exchanges leave them out.
@@ -54,11 +54,15 @@ type Balances = [previous: number, balance: number]
 const twseMarginRow = (code: string, name: string, [marginPrevious, margin]: Balances, [shortPrevious, short]: Balances) => {
   const row = Array<string>(16).fill('0')
   Object.assign(row, { 0: code, 1: name, 5: fmt(marginPrevious), 6: fmt(margin), 11: fmt(shortPrevious), 12: fmt(short), 15: ' ' })
+  row[margin > marginPrevious ? 2 : 3] = fmt(Math.abs(margin - marginPrevious))
+  row[short > shortPrevious ? 9 : 8] = fmt(Math.abs(short - shortPrevious))
   return row
 }
 const tpexMarginRow = (code: string, name: string, [marginPrevious, margin]: Balances, [shortPrevious, short]: Balances) => {
   const row = Array<string>(20).fill('0')
   Object.assign(row, { 0: code, 1: name, 2: fmt(marginPrevious), 6: fmt(margin), 10: fmt(shortPrevious), 14: fmt(short), 19: '' })
+  row[margin > marginPrevious ? 3 : 4] = fmt(Math.abs(margin - marginPrevious))
+  row[short > shortPrevious ? 11 : 12] = fmt(Math.abs(short - shortPrevious))
   return row
 }
 // 1102 and 5314 are not eligible for margin trading, so they are not listed.
@@ -76,10 +80,10 @@ type Dataset = 'twseQuotes' | 'tpexQuotes' | 't86' | 'tpexInsti' | 'twseMargin' 
 
 /** Published data for any asked day (YYYYMMDD); tests override a dataset to make it missing or failing. */
 const published: Record<Dataset, (date: string) => unknown> = {
-  twseQuotes: () => ({ stat: 'OK', tables: [{ title: '每日收盤行情(全部(不含權證、牛熊證))', data: twseQuotes }] }),
-  tpexQuotes: (date) => ({ stat: 'ok', date, tables: [{ data: tpexQuotes }] }),
-  t86: (date) => ({ stat: 'OK', date, data: t86Rows }),
-  tpexInsti: () => ({ stat: 'ok', tables: [{ data: tpexInstiRows }] }),
+  twseQuotes: (date) => ({ stat: 'OK', date, tables: [{ fields: quoteFields.tse, title: '每日收盤行情(全部(不含權證、牛熊證))', data: twseQuotes }] }),
+  tpexQuotes: (date) => ({ stat: 'ok', date, tables: [{ fields: quoteFields.otc, data: tpexQuotes }] }),
+  t86: (date) => ({ stat: 'OK', date, total: t86Rows.length, data: t86Rows }),
+  tpexInsti: (date) => ({ stat: 'ok', date, tables: [{ data: tpexInstiRows, totalCount: tpexInstiRows.length }] }),
   twseMargin: (date) => ({
     stat: 'OK',
     date,
@@ -239,6 +243,27 @@ describe('screen_stocks flow loading', () => {
 })
 
 describe('screen_stocks missing flow data', () => {
+  it('does not match an unknown foreign net as zero or join yesterday’s report to today’s quotes', async () => {
+    respond.t86 = (date) => ({ stat: 'OK', date, total: 1, data: [Object.assign([...t86Rows[0]], { 4: '--' })] })
+    await expect(screenStocksTool.run({ market: 'tse', min_foreign_net: 0 }, context)).rejects.toThrow(/2330/)
+    respond.t86 = () => published.t86('20261124')
+    await expect(screenStocksTool.run({ market: 'tse', min_foreign_net: 0 }, context)).rejects.toThrow(/20261124/)
+  })
+
+  it('moves prices and flows together when only TWSE has published closing quotes', async () => {
+    respond.tpexQuotes = (date) => date === '20261125' ? { stat: 'ok', tables: [{ data: [] }] } : published.tpexQuotes(date)
+    respond.t86 = (date) => date === '20261125'
+      ? { stat: 'OK', date, total: 1, data: [t86Row('2330', '台積電', 0, -100_000, 0)] }
+      : published.t86(date)
+    const input = { sort_by: 'trust_net' as const }
+    const result = await screenStocksTool.run(input, context)
+    expect(result).toMatchObject({ date: '2026-11-24', matched: 6 })
+    expect(result.notes).toContainEqual(expect.stringMatching(/TPEx.*2026-11-25.*2026-11-24/))
+    expect(column(result, 'trust_net').slice(0, 2)).toEqual([['2330', 3_000_000], ['6488', 2_000_000]])
+    await expect(screenStocksTool.run({ ...input, date: '2026-11-25' }, context)).rejects.toThrow(/TPEx.*2026-11-25/)
+    expect(await screenStocksTool.run({ ...input, market: 'tse' }, context)).toMatchObject({ date: '2026-11-25', matched: 4 })
+  })
+
   it('without date, moves back to the latest day whose margin data is published', async () => {
     respond.twseMargin = (date) => (date === '20261125' ? NO_DATA : published.twseMargin(date))
 

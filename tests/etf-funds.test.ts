@@ -4,7 +4,7 @@ import { addTpexEtfList, type EtfProfile, parseTwseFunds, resetEtfFundCache, tra
 import { resetSecurityCache } from '../src/core/securities.js'
 import type { ShareChange } from '../src/core/share-changes.js'
 import { getFundamentalsTool } from '../src/tools/get-fundamentals.js'
-import { stubFetch } from './fixtures.js'
+import { quoteFields, stubFetch } from './fixtures.js'
 
 const fund = (code: string, extra: Record<string, string> = {}) => ({
   基金代號: code,
@@ -97,7 +97,7 @@ describe('get_fundamentals for ETFs', () => {
           : { stat: 'OK', fields: exFields, data: [] }
       }
       return url.searchParams.get('date') === '20261211'
-        ? { stat: 'OK', date: '20261211', tables: [{ title: '每日收盤行情(全部)', data: [quote('0056', '40.00')] }] }
+        ? { stat: 'OK', date: '20261211', tables: [{ fields: quoteFields.tse, title: '每日收盤行情(全部)', data: [quote('0056', '40.00')] }] }
         : { stat: '很抱歉，沒有符合條件的資料!' }
     },
     'www.tpex.org.tw': (url: URL) => {
@@ -105,7 +105,7 @@ describe('get_fundamentals for ETFs', () => {
         return tpexList(url.searchParams.get('type')!, url.searchParams.get('type') === 'bond' ? [['00679B', '元大美債20年', '106/01/17']] : [])
       }
       if (url.pathname.endsWith('/dailyQuotes')) {
-        return { stat: 'ok', date: '20261211', tables: [{ title: '上櫃股票行情', data: [['00679B', '元大美債20年', '25.00', '0.00', '25.00', '25.00', '25.00', '25.00', '1,000', '25,000', '10']] }] }
+        return { stat: 'ok', date: '20261211', tables: [{ fields: quoteFields.otc, title: '上櫃股票行情', data: [['00679B', '元大美債20年', '25.00', '0.00', '25.00', '25.00', '25.00', '25.00', '1,000', '25,000', '10']] }] }
       }
       return { stat: 'ok', tables: [{ fields: [], data: [] }] }
     },
@@ -131,6 +131,7 @@ describe('get_fundamentals for ETFs', () => {
     expect(companies.map((company) => [company.code, company.market, company.valuation])).toEqual([['0056', 'tse', null], ['00679B', 'otc', null]])
     expect(companies[0].etf).toMatchObject({
       tracked_index: '臺灣高股息指數', close: 40, close_date: '2026-12-11',
+      currency: 'TWD', lot_size: 1000,
       distributions: [{ date: '2026-07-21', per_unit: 2 }], trailing_yield_percent: 5,
     })
     expect(companies[1].etf).toMatchObject({ fund_type: 'bond', tracked_index: null, distributions: [], trailing_yield_percent: 0 })

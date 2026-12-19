@@ -7,6 +7,7 @@ import {
 } from '../src/core/institutional.js'
 import { resetSecurityCache } from '../src/core/securities.js'
 import { getInstitutionalTool } from '../src/tools/get-institutional.js'
+import { withQuality } from '../src/tools/quality.js'
 import { stubFetch, tdccRecords } from './fixtures.js'
 
 // The pause between days only spaces out real requests; skip it in tests.
@@ -26,6 +27,7 @@ const twseRow = (code: string, name: string, total: number) => {
   const row = [...twse2330]
   row[0] = code
   row[1] = name
+  row[10] = (total + 2_618_070 - 415_614).toLocaleString('en-US')
   row[18] = total.toLocaleString('en-US')
   return row
 }
@@ -36,6 +38,14 @@ const summaryRows = [
   ['外資及陸資(不含外資自營商)', '378,483,644,345', '349,646,958,294', '28,836,686,051'],
   ['外資自營商', '0', '0', '0'],
   ['合計', '459,096,864,028', '413,828,531,531', '45,268,332,497'],
+]
+const summary1218 = [
+  ['自營商(自行買賣)', '11,710,520,799', '8,772,269,976', '2,938,250,823'],
+  ['自營商(避險)', '2,444,210,480', '3,601,108,875', '-1,156,898,395'],
+  ['投信', '77,017,785,288', '78,100,257,823', '-1,082,472,535'],
+  ['外資及陸資(不含外資自營商)', '488,326,664,632', '467,555,806,425', '20,770,858,207'],
+  ['外資自營商', '0', '0', '0'],
+  ['合計', '579,499,181,199', '558,029,443,099', '21,469,738,100'],
 ]
 const NO_DATA = { stat: '很抱歉，沒有符合條件的資料!' }
 const doubled = (rows: string[][]) =>
@@ -48,6 +58,27 @@ const askedDate = (url: URL, latest: string) =>
     : url.searchParams.get('date')
 
 describe('parseInstitutional', () => {
+  const date = '2026-12-18'
+  const tse = ['2330', '台積電', '45,334,258', '38,854,141', '6,480,117', '0', '0', '0', '310,000', '3,098,631', '-2,788,631',
+    '881,056', '1,157,513', '659,500', '498,013', '503,740', '120,697', '383,043', '4,572,542']
+  const otc = ['8299', '群聯', '1,374,275', '1,760,942', '-386,667', '0', '0', '0', '1,374,275', '1,760,942', '-386,667',
+    '428,000', '11,000', '417,000', '9,200', '33,504', '-24,304', '79,239', '196,916', '-117,677', '88,439', '230,420', '-141,981', '-111,648']
+
+  it('reconciles the two exchanges and rejects missing and conflicting fields without inventing zeros', () => {
+    const report = { stat: 'OK', date: '20261218', data: [tse], total: 1 }
+    expect(parseInstitutional(report, 'tse', date)).toMatchObject([{ foreign_net: 6_480_117, total_net: 4_572_542 }])
+    expect(parseInstitutional({ stat: 'ok', date: '20261218', tables: [{ data: [otc], totalCount: 1 }] }, 'otc', date))
+      .toMatchObject([{ total_net: -111_648 }])
+    for (const value of ['', '--', undefined, 'bad', '0']) {
+      const row = Object.assign([...tse], { 4: value })
+      expect(() => parseInstitutional({ ...report, data: [row] }, 'tse', date)).toThrow(/2330/)
+    }
+    expect(() => parseInstitutional({ ...report, data: [tse.slice(0, -1)] }, 'tse', date)).toThrow(/2330/)
+    expect(() => parseInstitutional({ ...report, total: 2 }, 'tse', date)).toThrow(/Incomplete/)
+    expect(() => parseInstitutional({ ...report, date: undefined }, 'tse', date)).toThrow(/date/)
+    expect(() => parseInstitutional(report, 'tse', '2026-12-17')).toThrow(/20261218/)
+  })
+
   it('maps the TWSE layout so the groups add up to the total', () => {
     const [row] = parseInstitutional({ stat: 'OK', data: [twse2330] }, 'tse')!
     expect(row).toEqual({
@@ -130,9 +161,9 @@ describe('get_institutional_trading', () => {
       'www.twse.com.tw': (url) => {
         if (askedDate(url, '20261113') !== '20261113') return NO_DATA
         if (url.pathname.endsWith('BFI82U')) return { stat: 'OK', date: '20261113', data: summaryRows }
-        return { stat: 'OK', data: [twse2330, twseRow('2317', '鴻海', -5_000_000), twseRow('00878', '國泰永續高股息', 9_000_000)] }
+        return { stat: 'OK', date: '20261113', total: 3, data: [twse2330, twseRow('2317', '鴻海', -5_000_000), twseRow('00878', '國泰永續高股息', 9_000_000)] }
       },
-      'www.tpex.org.tw': () => ({ stat: 'ok', tables: [{ data: [tpex6488] }] }),
+      'www.tpex.org.tw': () => ({ stat: 'ok', date: '20261113', tables: [{ data: [tpex6488], totalCount: 1 }] }),
     })
 
   it('falls back to the latest trading day and looks up symbols on both markets', async () => {
@@ -148,6 +179,72 @@ describe('get_institutional_trading', () => {
       unresolved: [{ input: '9999' }],
       notes: ['Latest available trading day: 2026-11-13.'],
     })
+  })
+
+  it.each([
+    ['five equal categories and an all-zero total', { data: [...summary1218.slice(0, 5).map(([label]) => [label, '99', '0', '99']), ['合計', '0', '0', '0']] }],
+    ['wrong gross totals with a correct net', { data: [...summary1218.slice(0, 5), ['合計', '579,499,181,200', '558,029,443,100', '21,469,738,100']] }],
+    ['duplicate category', { data: [...summary1218, summary1218[0]] }],
+    ['missing category', { data: summary1218.filter((_, index) => index !== 4) }],
+    ['conflicting title', { title: '115年12月17日 三大法人買賣金額統計表' }],
+    ['dotted ROC title', { title: '115.12.17 三大法人買賣金額統計表' }],
+    ['spaced ROC title', { title: '115 年 12 月 17 日 三大法人買賣金額統計表' }],
+    ['Gregorian dashed title', { title: '2026 - 12 - 17 三大法人買賣金額統計表' }],
+    ['spaced table title', { tables: [{ title: '三大法人買賣金額統計表 115 / 12 / 17', data: summary1218 }] }],
+    ['conflicting subtable date', { tables: [{ date: '20261217', data: summary1218 }] }],
+  ] as const)('isolates BFI82U with %s and retries on a corrected report', async (_, patch) => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const valid = { stat: 'OK', date: '20261218', title: '115年12月18日 三大法人買賣金額統計表', data: summary1218 }
+    let bad = true
+    stubFetch({
+      'www.twse.com.tw': (url) => url.pathname.endsWith('BFI82U')
+        ? bad ? { ...valid, ...patch } : valid
+        : { stat: 'OK', date: '20261218', total: 1, data: [twse2330] },
+    })
+    const args = { market: 'tse', date: '2026-12-18' } as const
+    const rejected = await getInstitutionalTool.run(args, context)
+    expect(rejected.market_summary).toBeNull()
+    expect(rejected.notes).toContainEqual(expect.stringMatching(/BFI82U.*2026-12-18/))
+    expect(rejected.coverage).toContainEqual(expect.objectContaining({ dataset: 'BFI82U', missing_dates: ['2026-12-18'] }))
+    bad = false
+    const corrected = await getInstitutionalTool.run(args, context)
+    expect(corrected.market_summary).toMatchObject({ total: { buy: 579_499_181_199, sell: 558_029_443_099, net: 21_469_738_100 } })
+  })
+
+  it.each(['115年12月18日（期間：115年12月1日至17日）', '115年12月18日（註1：115年12月17日修正）'])(
+    'rechecks the date outside a note and accepts the corrected summary %s', async (corrected) => {
+      vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+      let tail = '（附註：未含盤後）115 年 12 月 17 日'
+      const { calls } = stubFetch({
+        'www.twse.com.tw': (url) => url.pathname.endsWith('BFI82U')
+          ? { stat: 'OK', date: '20261218', title: '三大法人買賣金額統計表' + tail, data: tail === corrected ? summary1218 : summaryRows }
+          : { stat: 'OK', date: '20261218', total: 1, data: [twse2330] },
+      })
+      const tool = withQuality(getInstitutionalTool)
+      const run = (include_quality: boolean) => tool.run({ market: 'tse', date: '2026-12-18', include_quality }, context)
+      for (const quality of [false, true]) {
+        const result = await run(quality)
+        expect(result.market_summary).toBeNull()
+        expect(result.notes).toContainEqual(expect.stringMatching(/BFI82U.*2026-12-18/))
+      }
+      tail = corrected
+      for (const quality of [true, false]) expect((await run(quality)).market_summary).toMatchObject({ total: { net: 21_469_738_100 } })
+      expect(calls.filter((url) => url.searchParams.get('dayDate') === '20261218')).toHaveLength(3)
+    }
+  )
+
+  it('withholds period totals when one BFI82U day fails reconciliation', async () => {
+    stubFetch({
+      'www.twse.com.tw': (url) => {
+        const date = askedDate(url, '20261113')
+        if (!url.pathname.endsWith('BFI82U')) return { stat: 'OK', date, total: 1, data: [twse2330] }
+        return { stat: 'OK', date, data: date === '20261113' ? summaryRows : [...summaryRows.slice(0, 5), ['合計', '0', '0', '0']] }
+      },
+    })
+    const result = await getInstitutionalTool.run({ market: 'tse', days: 2 }, context)
+    expect(result.market_summary).toBeNull()
+    expect(result.coverage).toContainEqual(expect.objectContaining({ dataset: 'BFI82U', dates: ['2026-11-13'], missing_dates: ['2026-11-12'] }))
+    expect(result.top_buyers).toMatchObject([{ code: '2330', total_net: 1_487_226 }])
   })
 
   it('ranks top buyers and sellers and includes the market summary', async () => {
@@ -211,8 +308,8 @@ describe('get_institutional_trading over several days', () => {
           if (date === '20261111') return { stat: 'OK', date, data: doubled(summaryRows) }
           return NO_DATA
         }
-        if (date === '20261113') return { stat: 'OK', data: [twse2330, twseRow('2317', '鴻海', -5_000_000)] }
-        if (date === '20261111') return { stat: 'OK', data: [twseRow('2330', '台積電', 1_000_000)] }
+        if (date === '20261113') return { stat: 'OK', date, total: 2, data: [twse2330, twseRow('2317', '鴻海', -5_000_000)] }
+        if (date === '20261111') return { stat: 'OK', date, total: 1, data: [twseRow('2330', '台積電', 1_000_000)] }
         return NO_DATA
       },
       'www.tpex.org.tw': () => ({ stat: 'ok', tables: [{ data: [] }] }),
@@ -246,6 +343,11 @@ describe('get_institutional_trading over several days', () => {
     expect((result.top_sellers as { code: string }[])[0]).toMatchObject({ code: '2317' })
     // 11-13 plus 11-11, which is twice 11-13: each day's own summary, not the latest day counted twice.
     expect(result.market_summary).toMatchObject({ total: { net: 45_268_332_497 * 3 } })
+    expect(result.coverage).toMatchObject([
+      { market: 'tse', dataset: 'T86', dates: ['2026-11-11', '2026-11-13'], missing_dates: [] },
+      { market: 'otc', dataset: '3itrade_hedge_result', dates: [], missing_dates: ['2026-11-11', '2026-11-13'] },
+      { market: 'tse', dataset: 'BFI82U', original_unit: 'TWD', dates: ['2026-11-11', '2026-11-13'] },
+    ])
   })
 
   it('keeps the single-day shape without a daily breakdown', async () => {
@@ -279,7 +381,7 @@ describe('get_institutional_trading with start', () => {
       'www.twse.com.tw': (url) => {
         const date = url.searchParams.get('date') ?? ''
         if (date === '20261112' || url.pathname.endsWith('BFI82U')) return NO_DATA
-        return { stat: 'OK', data: [twseRow('2330', '台積電', 100)] }
+        return { stat: 'OK', date, total: 1, data: [twseRow('2330', '台積電', 100)] }
       },
       'www.tpex.org.tw': () => ({ stat: 'ok', tables: [{ data: [] }] }),
     })

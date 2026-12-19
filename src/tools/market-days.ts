@@ -1,11 +1,13 @@
 import { adjustmentsBetween, type PriceAdjustment, shareAdjustmentsBetween } from '../core/adjust.js'
-import { type DailyQuote, loadTpexDaily, loadTwseDaily } from '../core/daily-quotes.js'
+import { type DailyQuote, InvalidQuoteReport, loadTpexDaily, loadTwseDaily } from '../core/daily-quotes.js'
 import { type ExDividend, loadExDividendYears } from '../core/dividends.js'
 import type { Market } from '../core/market.js'
+import { listedMarket } from '../core/listings.js'
 import { type DayBars, loadDayBars, toDayBars } from '../core/market-bars.js'
 import { loadShareChanges, type ShareChange, shareChangeFailureNote } from '../core/share-changes.js'
 import { previousTradingDays } from '../core/trading-day.js'
 import { type ToolContext, ToolError } from '../mcp/server.js'
+import { checkMarketOverlap } from './quote-day.js'
 
 /** Calendar days back within which the full quotes other tools load too are used; older days are cut down. */
 const FULL_QUOTES_DAYS = 31
@@ -75,24 +77,27 @@ export async function loadMarketDays(request: MarketDaysRequest, { signal, progr
    * gives its own failures a cause, and those are final.
    */
   const shared = async <T>(load: () => Promise<T>): Promise<T> => {
-    try {
-      return await load()
-    } catch (error) {
-      signal.throwIfAborted()
-      if (error instanceof Error && error.cause !== undefined) throw error
-      return load()
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await load()
+      } catch (error) {
+        signal.throwIfAborted()
+        if (error instanceof InvalidQuoteReport) throw new ToolError(error.message)
+        if (attempt > 0 || (error instanceof Error && error.cause !== undefined)) throw error
+      }
     }
   }
   /** One market's bars for one day: from the full quotes other tools share, or cut down for older days. */
   const loadBars = async (entry: Market, day: string): Promise<DayBars | null> => {
     // Warrants are not in the cut-down bars.
-    if (day < fullSince && !warrants) return loadDayBars(entry, day, signal)
-    const dayQuotes = entry === 'otc' ? await loadTpexDaily(day, signal) : (await loadTwseDaily(day, signal))?.quotes
+    if (day < fullSince && !warrants) return loadDayBars(entry, day, signal, 'throw')
+    const dayQuotes = entry === 'otc' ? await loadTpexDaily(day, signal, 'throw') : (await loadTwseDaily(day, signal, 'throw', warrants))?.quotes
     return dayQuotes ? toDayBars(dayQuotes) : null
   }
   // The other exchange's bars for the same days load alongside, each started once the primary market has shown the day traded.
   const others = new Map<string, Promise<DayBars | null>>()
   const missing: { day: string; reason: string }[] = []
+  let invalidReport: ToolError | undefined
   let othersReady = 1
   const startOther = (day: string) => {
     // Never rejects: the walk below may throw first, and nothing would be waiting for this.
@@ -100,6 +105,10 @@ export async function loadMarketDays(request: MarketDaysRequest, { signal, progr
       if (!data) missing.push({ day, reason: 'no quotes published' })
       return data
     }).catch((error: unknown) => {
+      if (error instanceof ToolError) {
+        invalidReport ??= error
+        return null
+      }
       missing.push({ day, reason: errorText(error) })
       return null
     }).finally(() => {
@@ -114,6 +123,7 @@ export async function loadMarketDays(request: MarketDaysRequest, { signal, progr
   const load = async () => {
     const days = await previousTradingDays({ date: latest.date, data: toDayBars(latest.quotes) }, depth, async (day) => {
       const data = await shared(() => loadBars(primary, day))
+      if (invalidReport) throw invalidReport
       if (!data) return null
       walked += 1
       loaded += 1
@@ -123,6 +133,7 @@ export async function loadMarketDays(request: MarketDaysRequest, { signal, progr
     })
     await Promise.all(others.values())
     signal.throwIfAborted()
+    if (invalidReport) throw invalidReport
     // Splits, par value changes and capital reductions inside those days, so older prices compare; ex-days on request.
     const earliest = days.at(-1)!.date
     for (const entry of markets) {
@@ -142,8 +153,8 @@ export async function loadMarketDays(request: MarketDaysRequest, { signal, progr
         // A stock that moved between the exchanges has events on both.
         const list = [
           ...(adjustments.get(code) ?? []),
-          ...shareAdjustmentsBetween(changes.get(code) ?? [], earliest, latest.date),
-          ...adjustmentsBetween(exDays.get(code) ?? [], earliest, latest.date),
+          ...shareAdjustmentsBetween(changes.get(code) ?? [], earliest, latest.date).filter((a) => listedMarket(code, a.date, entry) === entry),
+          ...adjustmentsBetween(exDays.get(code) ?? [], earliest, latest.date).filter((a) => listedMarket(code, a.date, entry) === entry),
         ].sort((left, right) => left.date.localeCompare(right.date))
         if (list.length) adjustments.set(code, list)
       }
@@ -157,6 +168,7 @@ export async function loadMarketDays(request: MarketDaysRequest, { signal, progr
   const days: MarketDays['days'] = []
   for (const { date, data } of walk) {
     const other = await others.get(date)
+    if (other) checkMarketOverlap(date, data, other.keys())
     days.push({ date, bars: other ? [data, other] : [data] })
   }
   signal.throwIfAborted()

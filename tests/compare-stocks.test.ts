@@ -5,7 +5,7 @@ import { resetOwnershipCache } from '../src/core/ownership.js'
 import { monthsBefore, tradingDayOnOrBefore } from '../src/core/price-returns.js'
 import { resetSecurityCache } from '../src/core/securities.js'
 import { compareStocksTool } from '../src/tools/compare-stocks.js'
-import { shareTable, splitTable, stubFetch, tdccRecords } from './fixtures.js'
+import { quoteFields, shareTable, splitTable, stubFetch, tdccRecords } from './fixtures.js'
 
 const context = { signal: new AbortController().signal }
 const NO_DATA = { stat: '很抱歉，沒有符合條件的資料!' }
@@ -25,7 +25,7 @@ const twseDaily = (date: string, closes: Record<string, string>) => ({
   tables: [
     { title: `${date} 價格指數(臺灣證券交易所)`, data: [] },
     {
-      title: `${date} 每日收盤行情(全部(不含權證、牛熊證、可展延牛熊證))`,
+      fields: quoteFields.tse, title: `${date} 每日收盤行情(全部(不含權證、牛熊證、可展延牛熊證))`,
       data: Object.entries(closes).map(([code, close]) => twseQuote(code, NAMES[code] ?? code, close)),
     },
   ],
@@ -212,6 +212,27 @@ const total = (close: number, start: number, exDays: [number, number][]) =>
   Math.round((close / (start * exDays.reduce((product, [reference, before]) => product * (reference / before), 1)) - 1) * 10_000) / 100
 
 describe('compare_stocks', () => {
+  it('uses the former exchange only for verified pre-transfer starts and the matching dividend dates', async () => {
+    routes({
+      directory: () => [...directory, { 證券代號: '8908', 證券名稱: '欣雄', 市場別: '上市', 證券狀態: '正常' }],
+      twseDaily(url) {
+        const date = url.searchParams.get('date')!
+        if (!TWSE_CLOSES[date]) return NO_DATA
+        return twseDaily(date, { ...TWSE_CLOSES[date], '8908': date === '20261125' ? '44' : date === '20261023' ? '40' : '500' })
+      },
+      tpexDaily(url) {
+        const date = url.searchParams.get('date')!.replaceAll('/', '')
+        return tpexDaily(date, [tpexRow('8908', date === '20260824' ? '50' : '20')])
+      },
+    })
+    const result = await compareStocksTool.run({ symbols: ['8908', '2330'] }, context)
+    expect((result.stocks as unknown[])[0]).toMatchObject({
+      currency: 'TWD', return_1m_percent: 10, return_3m_percent: -12, total_return_3m_percent: -12, return_1y_percent: 120,
+    })
+    const restricted = await compareStocksTool.run({ symbols: ['8908', '2330'], market: 'tse' }, context)
+    expect((restricted.stocks as unknown[])[0]).toMatchObject({ return_1m_percent: 10, return_3m_percent: null })
+  })
+
   it('restates price and total returns across a split, and says so', async () => {
     // A 1:4 split on 2026-10-01: after the 3M and 1Y starts, before the 1M start.
     routes({
@@ -236,7 +257,7 @@ describe('compare_stocks', () => {
 
     expect(result.stocks).toEqual([
       {
-        code: '2330', name: '台積電', market: 'tse', close: 1500,
+        code: '2330', name: '台積電', market: 'tse', close: 1500, currency: 'TWD', lot_size: 1000,
         return_1m_percent: 7.14, return_3m_percent: 25, return_1y_percent: 50,
         // The September dividend falls in the 3M and 1Y windows, June's in 1Y only.
         total_return_1m_percent: 7.14,
@@ -244,6 +265,7 @@ describe('compare_stocks', () => {
         total_return_1y_percent: total(1500, 1000, [[2377.99, 2385], [2248.99, 2255]]),
         pe_ratio: 23.92, pb_ratio: 8.71, dividend_yield_percent: 1.47, revenue_yoy_percent: 59.71, revenue_month: '2026-10',
         gross_margin_percent: 66.79, operating_margin_percent: 59.05, net_margin_percent: 52.38, margins_period: '2026 Q3',
+        statement_source: expect.objectContaining({ net_income_method: 'reported_parent', revenue_fields: ['營業收入'] }),
         foreign_ownership_percent: 67.75,
       },
       expect.objectContaining({
@@ -251,11 +273,12 @@ describe('compare_stocks', () => {
         revenue_month: '2026-09', gross_margin_percent: 6, operating_margin_percent: 3, net_margin_percent: 2.5, margins_period: '2026 Q2',
       }),
       {
-        code: '6488', name: '環球晶', market: 'otc', close: 477,
+        code: '6488', name: '環球晶', market: 'otc', close: 477, currency: 'TWD', lot_size: 1000,
         return_1m_percent: 6, return_3m_percent: 19.25, return_1y_percent: 59,
         total_return_1m_percent: 6, total_return_3m_percent: 19.25, total_return_1y_percent: total(477, 300, [[1474.3, 1480]]),
         pe_ratio: 35.47, pb_ratio: 2.28, dividend_yield_percent: 1.22, revenue_yoy_percent: -5.5, revenue_month: '2026-10',
         gross_margin_percent: 30, operating_margin_percent: 20, net_margin_percent: 15, margins_period: '2026 Q3',
+        statement_source: expect.objectContaining({ net_income_method: 'reported_parent', revenue_fields: ['營業收入'] }),
         foreign_ownership_percent: 30.83,
       },
       expect.objectContaining({
@@ -314,15 +337,17 @@ describe('compare_stocks', () => {
     // No per-stock history, no 10 MB TDCC distribution, one directory request.
     expect(calls.some((url) => /STOCK_DAY|tradingStock|\/1-5$/.test(url.pathname))).toBe(false)
     expect(calls.filter((url) => url.hostname === 'openapi.tdcc.com.tw')).toHaveLength(1)
-    // Directory 1, closes 5 + 5, TWSE fundamentals 4 (valuation, revenue, ci and basi income), TPEx 3, foreign ownership 2,
-    // ex-dividend tables for 2025 and 2026 on each market 4.
-    expect(calls).toHaveLength(24)
+    for (const board of ['L', 'O']) {
+      const templates = calls.filter((url) => url.pathname.includes(`t187ap06_${board}_`)).map((url) => url.pathname.split('_').at(-1))
+      expect(templates.sort()).toEqual(['basi', 'bd', 'ci', 'fh', 'ins', 'mim'])
+    }
+    expect(calls).toHaveLength(33)
     expect(calls.filter((url) => url.pathname.endsWith('/TWT49U')).map((url) => `${url.searchParams.get('startDate')}-${url.searchParams.get('endDate')}`)).toEqual([
       '20250101-20251231', '20260101-20261125',
     ])
   })
 
-  it('costs the same however many stocks are compared, and skips markets nobody asked for', async () => {
+  it('shares income templates across companies and skips markets nobody asked for', async () => {
     const { calls } = routes()
     await compareStocksTool.run({ symbols: ['2330', '2317'] }, context)
     const two = calls.length
@@ -335,8 +360,7 @@ describe('compare_stocks', () => {
     await compareStocksTool.run({ symbols: ['2330', '2317', '0050', '2801'] }, context)
 
     expect(calls.some((url) => url.hostname === 'www.tpex.org.tw')).toBe(false)
-    // 2801 adds only the bank income statement template.
-    expect(calls.length).toBe(two + 1)
+    expect(calls.length).toBe(two)
   })
 
   it('reports a null return when a stock did not trade on a start date or at all', async () => {

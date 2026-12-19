@@ -40,6 +40,11 @@ export const tdccRecords = [
 
 type Route = (url: URL, init?: RequestInit) => unknown
 
+export const quoteFields = {
+  tse: ['證券代號', '證券名稱', '成交股數', '成交筆數', '成交金額', '開盤價', '最高價', '最低價', '收盤價', '漲跌(+/-)', '漲跌價差'],
+  otc: ['代號', '名稱', '收盤', '漲跌', '開盤', '最高', '最低', '均價', '成交股數', '成交金額(元)', '成交筆數'],
+}
+
 /** The split, capital reduction or par value table a URL asks for, e.g. "TWTCAU". */
 export function shareTable(url: URL): string | null {
   const name = url.pathname.split('/').at(-1)!

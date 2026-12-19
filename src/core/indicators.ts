@@ -262,7 +262,11 @@ export function lastCross(
   let cross: { type: 'golden' | 'death'; index: number } | null = null
   fast.forEach((value, index) => {
     const other = slow[index]
-    if (value === null || other === null) return
+    if (value === null || other === null) {
+      side = 0
+      cross = null
+      return
+    }
     const now = Math.sign(value - other)
     if (now === 0) return
     if (side !== 0 && now !== side) cross = { type: now > 0 ? 'golden' : 'death', index }
@@ -271,26 +275,42 @@ export function lastCross(
   return cross
 }
 
-/**
- * The requested indicators at every daily bar, keyed in `INDICATORS` order with
- * default parameters. Only KD, ATR and DMI substitute closes for missing highs
- * or lows. Pass dated bars when a share change affects the volume windows.
- */
+function onRanges<T>(
+  bars: readonly PriceBar[],
+  compute: (highs: number[], lows: number[], closes: number[]) => T[],
+  missing: T
+): T[] {
+  const result: T[] = []
+  let start = 0
+  for (let end = 0; end <= bars.length; end++) {
+    if (end < bars.length && bars[end].high !== null && bars[end].low !== null) continue
+    if (start < end) {
+      const run = bars.slice(start, end)
+      result.push(...compute(run.map((bar) => bar.high!), run.map((bar) => bar.low!), run.map((bar) => bar.close)))
+    }
+    if (end < bars.length) result.push(missing)
+    start = end + 1
+  }
+  return result
+}
+
+export const kdSeries = (bars: readonly PriceBar[]) => onRanges(bars, kd, { k: null, d: null })
+export const atrSeries = (bars: readonly PriceBar[]) => onRanges(bars, atr, null)
+export const dmiSeries = (bars: readonly PriceBar[]) => onRanges(bars, dmi, { plus_di: null, minus_di: null, adx: null })
+
 export function indicatorSeries(
   bars: readonly PriceBar[],
   names: readonly Indicator[],
   shareChangeDates: readonly string[] = []
 ): IndicatorValues[] {
   const closes = bars.map((bar) => bar.close)
-  const highs = bars.map((bar) => bar.high ?? bar.close)
-  const lows = bars.map((bar) => bar.low ?? bar.close)
   const compute: Record<(typeof BASE_INDICATORS)[number], () => readonly unknown[]> = {
     rsi: () => rsi(closes),
     macd: () => macd(closes),
-    kd: () => kd(highs, lows, closes),
+    kd: () => kdSeries(bars),
     bollinger: () => bollinger(closes),
-    atr: () => atr(highs, lows, closes),
-    dmi: () => dmi(highs, lows, closes),
+    atr: () => atrSeries(bars),
+    dmi: () => dmiSeries(bars),
     obv: () => obv(closes, bars.map((bar) => bar.volume)),
   }
   const columns = BASE_INDICATORS.filter((name) => names.includes(name)).map((name) => [name, compute[name]()] as const)

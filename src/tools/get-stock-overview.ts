@@ -1,10 +1,10 @@
-import { adjustPrices } from '../core/adjust.js'
+import { adjustDaily } from '../core/adjusted-bars.js'
 import { summarise } from '../core/analysis.js'
 import { loadAnnouncements } from '../core/announcements.js'
 import { loadEtfSummaries } from '../core/etf-funds.js'
 import { GOVERNANCE_KINDS, GOVERNANCE_LOOKBACK_DAYS, loadEvents } from '../core/events.js'
 import { loadFundamentals } from '../core/fundamentals.js'
-import { loadBarsWithReference, rangeWindow } from '../core/history.js'
+import { historySource, loadSeriesWithReference, rangeWindow, tpexHistoryNote } from '../core/history.js'
 import { loadInstitutional } from '../core/institutional.js'
 import { loadMargin } from '../core/margin.js'
 import { type Market, taipeiToday } from '../core/market.js'
@@ -13,7 +13,8 @@ import { loadProfiles } from '../core/profile.js'
 import { fetchQuotes } from '../core/quotes.js'
 import { resolveSecurity } from '../core/resolve.js'
 import { classifySecurity } from '../core/securities.js'
-import { laterChangeNote, loadShareChanges, shareChangeFailureNote, shareChangeNote } from '../core/share-changes.js'
+import { laterChangeNote, shareChangeFailureNote, shareChangeNote } from '../core/share-changes.js'
+import { tradingUnitProperties, tradingUnits } from '../core/trading-units.js'
 import { findTradingDay } from '../core/trading-day.js'
 import { type Tool, ToolError } from '../mcp/server.js'
 import { etfSchema } from './etf-schema.js'
@@ -55,6 +56,7 @@ export const getStockOverviewTool: Tool<Input> = {
     type: 'object',
     properties: {
       code: { type: 'string' },
+      ...tradingUnitProperties,
       name: { type: ['string', 'null'] },
       market: { type: ['string', 'null'], enum: ['tse', 'otc', null] },
       profile: {
@@ -73,7 +75,7 @@ export const getStockOverviewTool: Tool<Input> = {
       price_summary_1m: {
         type: ['object', 'null'],
         description:
-          'Same shape as get_history summary for a rolling month ending today (not month-to-date; use get_history with start for that). change is from reference_close; average_daily_volume is in shares, total_turnover in TWD. Prices are restated for splits, par value changes and capital reductions (warnings says so), not for dividends.',
+          'Rolling month through today, measured from reference_close. Average volume is in shares or units, total turnover in trading currency. Prices are restated for share changes only.',
       },
       fundamentals: { type: ['object', 'null'], description: 'Same shape as a get_fundamentals company' },
       etf: etfSchema,
@@ -210,20 +212,23 @@ export const getStockOverviewTool: Tool<Input> = {
       section('Price summary', async () => {
         if (!market) throw new Error('market unknown')
         const window = rangeWindow('1m')
-        const bars = await loadBarsWithReference(code, market, window, signal)
+        const listing = historySource(code, market, window, requestedMarket)
+        const bars = await loadSeriesWithReference(listing.source, window, signal)
+        const coverage = listing.coverage(bars)
+        if (coverage.gaps.size) throw new Error([...coverage.gaps].join('. '))
+        if (coverage.partial_history) throw new Error('Selected market does not cover the full window across a listing transfer')
         if (!bars.length) return summarise(bars, window.start)
-        const changes = await loadShareChanges(market, bars[0].date, signal).then(
-          (all) => all.get(code) ?? [],
-          (error: unknown) => {
-            warnings.push(`Price summary: ${shareChangeFailureNote(message(error))}`)
-            return []
-          }
-        )
-        const adjusted = adjustPrices(bars, [], changes)
+        const adjusted = await adjustDaily(code, market, bars, false, signal)
+        if (adjusted.failures.shares) warnings.push(`Price summary: ${shareChangeFailureNote(adjusted.failures.shares)}`)
         if (adjusted.adjustments.length) warnings.push(`Price summary: ${shareChangeNote(adjusted.adjustments)}`)
-        const later = changes.filter((change) => change.date > bars.at(-1)!.date)
-        if (later.length) warnings.push(`Price summary: ${laterChangeNote(later)}`)
-        return summarise(adjusted.bars, window.start)
+        if (adjusted.later.length) warnings.push(`Price summary: ${laterChangeNote(adjusted.later)}`)
+        const summary = summarise(adjusted.bars, window.start)
+        if (summary && coverage.markets.includes('otc')) warnings.push(tpexHistoryNote(code))
+        if (summary && coverage.recovered_sessions) {
+          warnings.push(`Recovered prices and full-day amounts from ${coverage.recovered_sessions.map(({ dataset, date }) => `${dataset} on ${date}`).join(', ')}.`)
+        }
+        if (summary && (!summary.high || !summary.low)) warnings.push('Price summary has missing intraday prices. The affected high or low is null.')
+        return summary
       }),
       section('Fundamentals', async () => {
         if (!market) throw new Error('market unknown')
@@ -242,15 +247,16 @@ export const getStockOverviewTool: Tool<Input> = {
         return row ? { date: found.date, ...row } : null
       }),
       section('Events', async () => {
+        const from = shift(today, -14)
+        const to = shift(today, 45)
         const result = await loadEvents(
           ['dividend', 'disposition', 'attention', 'halt', 'disposition_watch', 'altered_trading', 'margin_suspension', 'day_trade_suspension', 'shareholder_meeting', 'insider_transfer', ...GOVERNANCE_KINDS],
           market ? [market] : ['tse', 'otc'],
-          signal
+          signal,
+          { from, to, latestOnly: true }
         )
         warnings.push(...result.warnings.map((warning) => `Events: ${warning}`))
-        const from = shift(today, -14)
         const governanceFrom = shift(today, -GOVERNANCE_LOOKBACK_DAYS)
-        const to = shift(today, 45)
         eventsCoverage = result.coverage
         return result.events
           .filter((event) => event.code === code && event.date <= to && (event.end_date ?? event.date) >= (GOVERNANCE_KINDS.includes(event.kind) ? governanceFrom : from))
@@ -277,6 +283,7 @@ export const getStockOverviewTool: Tool<Input> = {
     return {
       code,
       name: resolution.name ?? quote?.name ?? fundamentals?.name ?? null,
+      ...tradingUnits(code, today),
       market,
       profile: extra.profile,
       quote,
@@ -289,7 +296,7 @@ export const getStockOverviewTool: Tool<Input> = {
       events: events ?? [],
       events_coverage: eventsCoverage,
       announcements,
-      warnings,
+      warnings: warnings.sort(),
     }
   },
 }

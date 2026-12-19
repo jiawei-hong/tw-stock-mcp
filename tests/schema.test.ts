@@ -1,4 +1,31 @@
 import { type JsonSchema, validate } from '../src/mcp/schema.js'
+import { tools } from '../src/tools/index.js'
+import { resetSecurityCache } from '../src/core/securities.js'
+import { stubFetch, tdccRecords } from './fixtures.js'
+
+it('offers opt-in provenance on all 22 tools and distinguishes retrieval from a memory hit', async () => {
+  expect(tools).toHaveLength(22)
+  for (const tool of tools) {
+    expect(tool.inputSchema.properties?.include_quality).toMatchObject({ type: 'boolean' })
+    expect(tool.outputSchema).toMatchObject({ properties: { quality: { type: 'object' } } })
+  }
+  const search = tools.find((tool) => tool.name === 'search_security')!
+  const context = { signal: new AbortController().signal }
+  resetSecurityCache()
+  stubFetch({ 'openapi.tdcc.com.tw': () => tdccRecords })
+  try {
+    const args = { query: '2330', include_quality: true }
+    expect(await search.run(args, context)).toMatchObject({ quality: {
+      query_date: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+      sources: [{ provider: 'openapi.tdcc.com.tw', dataset: '/v1/opendata/1-1', retrieved_at: expect.any(String) }],
+    } })
+    expect(await search.run(args, context)).toMatchObject({ quality: { sources: [], retrieval_note: expect.any(String) } })
+    expect(await search.run({ query: '2330' }, context)).not.toHaveProperty('quality')
+  } finally {
+    resetSecurityCache()
+    vi.unstubAllGlobals()
+  }
+})
 
 const schema: JsonSchema = {
   type: 'object',

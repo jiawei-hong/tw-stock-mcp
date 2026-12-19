@@ -15,6 +15,7 @@ import {
   stockMonthly,
 } from './history.js'
 import { isIsoDate, type Market, strictNumber, taipeiToday } from './market.js'
+import { tradingUnits } from './trading-units.js'
 import { laterChangeNote, loadShareChanges, type ShareChange, shareChangeFailureNote, shareChangeNote } from './share-changes.js'
 
 /**
@@ -222,19 +223,20 @@ function dayInYear(year: number, value: unknown): string | null {
 }
 
 /** Parses one year of TWSE FMSRFK or TPEx monthlyStock rows. Returns [] when the exchange has no data. */
-export function parseMonthlyStats(data: unknown, year: number, market: Market): PeriodStat[] {
-  // TWSE: TWD and shares. TPEx: thousands of TWD and lots.
+export function parseMonthlyStats(data: unknown, year: number, market: Market, code = ''): PeriodStat[] {
   const scale = market === 'otc' ? 1000 : 1
   return statsRows(data, 'monthly statistics').map((row) => {
     const month = amount(row[1])
     if (gregorianYear(row[0]) !== year || month === null || !Number.isInteger(month) || month < 1 || month > 12) {
       throw new Error('Monthly statistics have an unexpected period')
     }
+    const period = `${year}-${String(month).padStart(2, '0')}`
+    const lot = market === 'otc' ? tradingUnits(code, periodBounds(period)[1]).lot_size : 1
     return {
-      period: `${year}-${String(month).padStart(2, '0')}`,
+      period,
       high: amount(row[2]),
       low: amount(row[3]),
-      volume: scaled(row[7], scale),
+      volume: lot === null ? null : scaled(row[7], lot),
       turnover: scaled(row[6], scale),
       trades: amount(row[5]),
       turnover_rate: amount(row[8]),
@@ -243,22 +245,22 @@ export function parseMonthlyStats(data: unknown, year: number, market: Market): 
 }
 
 /** Parses TWSE FMNPTK or TPEx yearlyStock rows, oldest first. Returns [] when the exchange has no data. */
-export function parseYearlyStats(data: unknown, market: Market): PeriodStat[] {
+export function parseYearlyStats(data: unknown, market: Market, code = ''): PeriodStat[] {
   const otc = market === 'otc'
-  // TPEx: lots, thousands of TWD and thousands of trades, and a weighted average before the high.
   const scale = otc ? 1000 : 1
   const at = otc ? 5 : 4
   return statsRows(data, 'yearly statistics')
     .map((row) => {
       const year = gregorianYear(row[0])
       if (year === null) throw new Error('Yearly statistics have an unexpected year')
+      const lot = otc ? tradingUnits(code, year + '-12-31').lot_size : 1
       return {
         period: String(year),
         high: amount(row[at]),
         high_date: dayInYear(year, row[at + 1]),
         low: amount(row[at + 2]),
         low_date: dayInYear(year, row[at + 3]),
-        volume: scaled(row[1], scale),
+        volume: lot === null ? null : scaled(row[1], lot),
         turnover: scaled(row[2], scale),
         trades: scaled(row[3], scale),
       }
@@ -407,7 +409,7 @@ export async function loadStatisticsHistory(
       `${exchange} monthly statistics for ${code} in ${year}`,
       monthlyStatsUrl(code, year, market),
       year >= currentYear,
-      (data) => parseMonthlyStats(data, year, market),
+      (data) => parseMonthlyStats(data, year, market, code),
       signal
     )
 
@@ -422,7 +424,7 @@ export async function loadStatisticsHistory(
         `${exchange} yearly statistics for ${code}`,
         yearlyStatsUrl(code, market),
         market === 'otc',
-        (data) => parseYearlyStats(data, market),
+        (data) => parseYearlyStats(data, market, code),
         signal
       )
     )

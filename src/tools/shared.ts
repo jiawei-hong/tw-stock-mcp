@@ -13,7 +13,9 @@ export function describeOtherMarket(input: string, requested: Market, listings: 
 /** A tool error message that tells the agent exactly how to retry. */
 export function describeUnresolved(input: string, resolution: Extract<Resolution, { ok: false }>): string {
   if (resolution.reason === 'other_market') {
-    return describeOtherMarket(input, resolution.requested, resolution.suggestions)
+    const message = describeOtherMarket(input, resolution.requested, resolution.suggestions)
+    if (!resolution.name_matches) return message
+    return `${message} Exact codes take priority across markets. For a name match, use its own code: ${resolution.name_matches.map(describe).join(', ')}.`
   }
   const reason = {
     name_not_found: `"${input}" is not an exact security name.`,

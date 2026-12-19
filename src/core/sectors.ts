@@ -1,4 +1,7 @@
+import type { DailyActivity } from './daily-quotes.js'
+import { type Transfer, listedMarket, transferOf, verifyListingName } from './listings.js'
 import type { Market } from './market.js'
+import { classifySecurity } from './securities.js'
 
 /**
  * Industry (類股) performance over a few trading days, built from data the other
@@ -8,6 +11,43 @@ import type { Market } from './market.js'
  */
 
 export type Flows = { foreign: number; trust: number; dealer: number; total: number }
+
+type SectorSeries = { market: Market; transfer?: Transfer; rows: Map<string, DailyActivity> }
+
+export function sectorTransfer(code: string, markets: readonly Market[], dates: readonly string[]) {
+  const move = markets.length > 1 ? transferOf(code) : undefined
+  return move && move.date > dates.at(-1)! && move.date <= dates[0] ? move : undefined
+}
+
+export function sectorSeries(
+  markets: readonly Market[],
+  dates: readonly string[],
+  reports: ReadonlyMap<string, Partial<Record<Market, DailyActivity[]>>>
+) {
+  const latest = dates[0]
+  const series = new Map<string, SectorSeries>()
+  for (const date of dates) {
+    for (const venue of markets) {
+      for (const row of reports.get(date)?.[venue] ?? []) {
+        const { code } = row
+        if (classifySecurity(code, latest) !== 'stock') continue
+        let security = series.get(code)
+        if (!security) {
+          const transfer = sectorTransfer(code, markets, dates)
+          security = { market: transfer?.to ?? venue, transfer, rows: new Map() }
+          series.set(code, security)
+        }
+        const expected = security.transfer ? listedMarket(code, date, security.market) : security.market
+        if (venue !== expected || security.rows.has(date)) {
+          throw new Error(`Ambiguous sector membership for ${code} on ${date}. Cannot combine the two exchanges.`)
+        }
+        if (security.transfer) verifyListingName(code, row.name, date, venue)
+        security.rows.set(date, row)
+      }
+    }
+  }
+  return series
+}
 
 export type SectorStock = {
   code: string
@@ -21,9 +61,9 @@ export type SectorStock = {
   /** For market-cap weights; null when the ownership report does not list the stock. */
   issued_shares: number | null
   /** TWD over the window. */
-  turnover: number
+  turnover: number | null
   /** Net buying in TWD over the window: each day's net shares x that day's close. */
-  flows: Flows
+  flows: Flows | null
 }
 
 export type Mover = { code: string; name: string; market: Market; change_percent: number }
@@ -35,13 +75,12 @@ export type SectorRow = {
   advancers: number
   decliners: number
   unchanged: number
-  /** Market-cap weighted change, %, from the reference closes; null without issued shares. */
   weighted_change_percent: number | null
   median_change_percent: number | null
-  turnover: number
+  turnover: number | null
   /** Of the turnover of every stock covered, %. */
-  turnover_share_percent: number
-  institutional_net: Flows
+  turnover_share_percent: number | null
+  institutional_net: Flows | null
   leaders: Mover[]
   laggards: Mover[]
 }
@@ -69,8 +108,17 @@ function median(values: number[]): number | null {
 const changeOf = (stock: SectorStock) =>
   stock.close !== null && stock.reference_close ? (stock.close / stock.reference_close - 1) * 100 : null
 
+function turnoverOf(stocks: readonly SectorStock[]): number | null {
+  let total = 0
+  for (const stock of stocks) {
+    if (stock.turnover === null) return null
+    total += stock.turnover
+  }
+  return total
+}
+
 export function aggregateSectors(stocks: readonly SectorStock[]): { industries: SectorRow[]; totals: Omit<SectorRow, 'industry' | 'leaders' | 'laggards' | 'turnover_share_percent' | 'weighted_change_percent' | 'median_change_percent'> } {
-  const totalTurnover = stocks.reduce((sum, stock) => sum + stock.turnover, 0)
+  const totalTurnover = turnoverOf(stocks)
   const groups = new Map<string, SectorStock[]>()
   for (const stock of stocks) groups.set(stock.industry, [...(groups.get(stock.industry) ?? []), stock])
 
@@ -79,15 +127,21 @@ export function aggregateSectors(stocks: readonly SectorStock[]): { industries: 
       const change = changeOf(stock)
       return change === null ? [] : [{ stock, change }]
     })
-    const flows = zeroFlows()
-    for (const stock of members) addFlows(flows, stock.flows)
+    let flows: Flows | null = zeroFlows()
+    for (const stock of members) {
+      if (!stock.flows) {
+        flows = null
+        break
+      }
+      addFlows(flows, stock.flows)
+    }
     return {
       changes,
       stocks: changes.length,
       advancers: changes.filter((entry) => entry.change > 0).length,
       decliners: changes.filter((entry) => entry.change < 0).length,
       unchanged: changes.filter((entry) => entry.change === 0).length,
-      turnover: members.reduce((sum, stock) => sum + stock.turnover, 0),
+      turnover: turnoverOf(members),
       institutional_net: flows,
     }
   }
@@ -104,9 +158,9 @@ export function aggregateSectors(stocks: readonly SectorStock[]): { industries: 
     return {
       industry,
       ...counts,
-      weighted_change_percent: before > 0 ? round((now / before - 1) * 100) : null,
+      weighted_change_percent: before > 0 && weighted.length === changes.length ? round((now / before - 1) * 100) : null,
       median_change_percent: middle === null ? null : round(middle),
-      turnover_share_percent: totalTurnover > 0 ? round((counts.turnover / totalTurnover) * 100) : 0,
+      turnover_share_percent: totalTurnover && counts.turnover !== null ? round((counts.turnover / totalTurnover) * 100) : null,
       leaders: ranked.slice(0, MOVERS).map(mover),
       laggards: ranked.slice(-MOVERS).reverse().filter((entry) => entry.change < 0).map(mover),
     }
@@ -119,9 +173,9 @@ const SORT_VALUE: Record<SectorSort, (row: SectorRow) => number | null> = {
   weighted_change: (row) => row.weighted_change_percent ?? row.median_change_percent,
   median_change: (row) => row.median_change_percent,
   turnover: (row) => row.turnover,
-  institutional_net: (row) => row.institutional_net.total,
-  foreign_net: (row) => row.institutional_net.foreign,
-  trust_net: (row) => row.institutional_net.trust,
+  institutional_net: (row) => row.institutional_net?.total ?? null,
+  foreign_net: (row) => row.institutional_net?.foreign ?? null,
+  trust_net: (row) => row.institutional_net?.trust ?? null,
 }
 
 /** Highest first; rows without a value go last. */

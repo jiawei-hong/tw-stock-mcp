@@ -26,6 +26,7 @@ import { resetInstitutionalCache } from '../src/core/institutional.js'
 import { resetSecurityCache } from '../src/core/securities.js'
 import { getMarketEventsTool } from '../src/tools/get-market-events.js'
 import { getStockOverviewTool } from '../src/tools/get-stock-overview.js'
+import { tools } from '../src/tools/index.js'
 import { misRoute, misRow, stubFetch, tdccRecords } from './fixtures.js'
 
 // Real OpenAPI rows (2026-11-15), trimmed.
@@ -128,7 +129,201 @@ describe('get_market_events', () => {
     expect((result.events as { kind: string; code: string | null }[]).map((event) => [event.kind, event.code])).toEqual([
       ['disposition', '4542'], ['disposition', '2455'], ['halt', '1788'], ['dividend', '2330'],
     ])
-    expect(result.warnings).toEqual(['OTC attention data unavailable: Request failed for www.tpex.org.tw/openapi/v1/tpex_trading_warning_information after 1 attempt: HTTP 404'])
+    expect(result.warnings).toEqual([
+      expect.stringMatching(/holiday.*2027/),
+      expect.stringMatching(/TSE attention.*unpublished/),
+      'OTC attention data unavailable: Request failed for www.tpex.org.tw/openapi/v1/tpex_trading_warning_information after 1 attempt: HTTP 404',
+    ])
+  })
+
+  it('checks the same holiday coverage for implicit and explicit cross-year windows on cache hits', async () => {
+    vi.setSystemTime(new Date('2026-12-19T04:27:52Z'))
+    const tool = tools.find((entry) => entry.name === 'get_market_events')!
+    const input = { kinds: ['holiday'] }
+    const plain = await tool.run(input, context)
+    expect(plain).toMatchObject({
+      start: '2026-12-05', end: '2027-02-02',
+      coverage: [{ availability: 'partial', source: expect.stringContaining('holidaySchedule'), retrieved_at: '2026-12-19T04:27:52.000Z' }],
+      warnings: [expect.stringMatching(/2026.*2027/)],
+    })
+    vi.setSystemTime(new Date('2026-12-19T04:28:52Z'))
+    expect(await tool.run({ ...input, start: '2026-12-05', end: '2027-02-02', include_quality: true }, context)).toMatchObject(plain)
+  })
+
+  it('reports partial coverage for sparse multi-year rows without losing the later opening day', async () => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const tool = tools.find((entry) => entry.name === 'get_market_events')!
+    const request = { market: 'tse', kinds: ['holiday'], start: '2027-02-01', end: '2027-02-02' }
+    const rows = [
+      { Date: '1160201', Name: '開市', Description: '交易' },
+      { Date: '1150101', Name: '休市', Description: '休市' },
+    ]
+    for (const source of [rows, [...rows].reverse()]) {
+      resetEventsCache()
+      const { calls } = stubFetch({ 'openapi.twse.com.tw': () => source })
+      const result = await tool.run(request, context)
+      expect(result).toMatchObject({
+        total: 1, events: [{ date: '2027-02-01', details: { trading_status: 'open', market_open: true } }],
+        coverage: [{ availability: 'partial', from: '2026-01-01', to: '2027-02-01', records: 2 }],
+        warnings: [expect.stringMatching(/2026.*2027.*unknown/i)],
+      })
+      expect(await tool.run({ ...request, include_quality: true }, context)).toMatchObject(result)
+      expect(await tool.run({ ...request, start: '2026-01-01' }, context)).toMatchObject({
+        total: 2, coverage: [{ availability: 'partial' }],
+      })
+      expect(calls).toHaveLength(1)
+    }
+  })
+
+  it.each([false, true])('resolves conflicting calendar status before truncation and retries on repair (reverse %s)', async (reverse) => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const tool = tools.find((entry) => entry.name === 'get_market_events')!
+    const request = { market: 'tse', kinds: ['holiday'], start: '2027-02-01', end: '2027-02-02' }
+    const open = { Date: '1160201', Name: '開市', Description: '交易' }
+    const closed = { Date: '1160201', Name: '休市', Description: '休市' }
+    const settlement = { Date: '1160202', Name: '市場無交易，僅辦理結算交割作業。', Description: '' }
+    const rows = [open, closed, { ...closed, Date: '1150101' }]
+    let source = reverse ? rows.reverse() : rows
+    const { calls } = stubFetch({ 'openapi.twse.com.tw': () => source })
+    for (const limit of [1, 100]) {
+      const result = await tool.run({ ...request, limit, include_quality: limit === 1 }, context)
+      expect(result).toMatchObject({
+        total: 2, truncated: limit === 1, coverage: [{ availability: 'partial' }],
+        warnings: expect.arrayContaining([expect.stringMatching(/conflict.*2027-02-01/i)]),
+      })
+      for (const event of result.events as unknown[]) {
+        expect(event).toMatchObject({ date: '2027-02-01', details: { trading_status: 'unknown', market_open: null } })
+      }
+    }
+    source = [open, { ...settlement, Date: open.Date }]
+    expect(await tool.run(request, context)).toMatchObject({
+      coverage: [{ availability: 'partial' }], warnings: [expect.stringMatching(/conflict.*2027-02-01/i)],
+    })
+    source = [open, { ...open, Name: '農曆春節前最後交易日' }, settlement]
+    const valid = await tool.run(request, context)
+    expect(valid).toMatchObject({
+      total: 3, coverage: [{ availability: 'available' }], warnings: [],
+      events: [
+        { details: { trading_status: 'open', market_open: true } },
+        { details: { trading_status: 'open', market_open: true } },
+        { details: { trading_status: 'settlement_only', market_open: false } },
+      ],
+    })
+    expect(await tool.run({ ...request, include_quality: true }, context)).toMatchObject(valid)
+    expect(calls).toHaveLength(4)
+  })
+
+  it.each([
+    ['unpublished', [{ Name: '', Date: '', Description: '' }]],
+    ['confirmed_empty', []],
+  ] as const)('retries the %s holiday feed after one minute without implying annual coverage', async (availability, initial) => {
+    const now = Date.parse('2026-12-19T04:00:00Z')
+    vi.setSystemTime(now)
+    const tool = tools.find((entry) => entry.name === 'get_market_events')!
+    const input = { market: 'tse', kinds: ['holiday'], start: '2027-02-01', end: '2027-02-02' }
+    let source: unknown = initial
+    const { calls } = stubFetch({ 'openapi.twse.com.tw': () => source })
+    const first = await tool.run(input, context)
+    expect(first).toMatchObject({
+      total: 0, coverage: [{ availability, from: null, to: null, records: 0 }],
+      warnings: [expect.stringMatching(/holiday.*unknown.*60 seconds/i)],
+    })
+    source = [
+      { Date: '1160201', Name: '農曆春節前最後交易日', Description: '農曆春節前最後交易。<br>2月2日及2月3日市場無交易，僅辦理結算交割作業。' },
+      { Date: '1160202', Name: '市場無交易，僅辦理結算交割作業。', Description: '' },
+    ]
+    vi.setSystemTime(now + 59_999)
+    expect(await tool.run({ ...input, include_quality: true }, context)).toMatchObject(first)
+    expect(calls).toHaveLength(1)
+    vi.setSystemTime(now + 60_000)
+    const recovered = await tool.run(input, context)
+    expect(recovered).toMatchObject({
+      total: 2, coverage: [{ availability: 'available', retrieved_at: '2026-12-19T04:01:00.000Z' }], warnings: [],
+      events: [{ details: { trading_status: 'open' } }, { details: { trading_status: 'settlement_only' } }],
+    })
+    vi.setSystemTime(now + 1_859_999)
+    expect(await tool.run({ ...input, include_quality: true }, context)).toMatchObject(recovered)
+    expect(calls).toHaveLength(2)
+    vi.setSystemTime(now + 1_860_000)
+    expect(await tool.run(input, context)).toMatchObject({ coverage: [{ retrieved_at: '2026-12-19T04:31:00.000Z' }] })
+    expect(calls).toHaveLength(3)
+  })
+
+  it('distinguishes missing calendar years, partial overlap, blank rows and single-year publication', async () => {
+    const query = (start: string, end: string) => getMarketEventsTool.run({ kinds: ['holiday'], start, end }, context)
+    stubFetch({ 'openapi.twse.com.tw': () => [...holidays, { Name: '休市', Date: '1140101' }] })
+    for (const year of ['2024', '2026', '2028']) {
+      expect(await query(year + '-01-01', year + '-12-31')).toMatchObject({
+        total: 0, coverage: [{ availability: 'out_of_range' }], warnings: [expect.stringMatching(/2025.*2027/)],
+      })
+    }
+    expect(await query('2025-01-01', '2027-12-31')).toMatchObject({
+      total: 3, coverage: [{ availability: 'partial' }], warnings: [expect.stringMatching(/2025.*2027/)],
+    })
+    resetEventsCache()
+    stubFetch({ 'openapi.twse.com.tw': () => [{ Name: '', Date: '', Description: '' }] })
+    expect(await query('2027-01-01', '2027-12-31')).toMatchObject({
+      total: 0, coverage: [{ availability: 'unpublished', from: null, to: null }],
+    })
+    resetEventsCache()
+    const calendar = [
+      [ '1160101', '中華民國開國紀念日' ],
+      [ '1160104', '國曆新年開始交易日' ],
+      [ '1160201', '農曆春節前最後交易日' ],
+      [ '1160202', '市場無交易，僅辦理結算交割作業。' ],
+      [ '1160203', '市場無交易，僅辦理結算交割作業。' ],
+      [ '1160204', '農曆除夕及春節' ],
+      [ '1160205', '農曆除夕及春節' ],
+      [ '1160206', '農曆除夕及春節' ],
+      [ '1160207', '農曆除夕及春節' ],
+      [ '1160208', '農曆除夕及春節' ],
+      [ '1160209', '農曆除夕及春節' ],
+      [ '1160210', '農曆除夕及春節' ],
+      [ '1160211', '農曆春節後開始交易日' ],
+      [ '1160228', '和平紀念日' ],
+      [ '1160301', '和平紀念日' ],
+      [ '1160404', '兒童節及民族掃墓節' ],
+      [ '1160405', '兒童節及民族掃墓節' ],
+      [ '1160406', '兒童節及民族掃墓節' ],
+      [ '1160430', '勞動節' ],
+      [ '1160501', '勞動節' ],
+      [ '1160609', '端午節' ],
+      [ '1160915', '中秋節' ],
+      [ '1160928', '孔子誕辰紀念日/ 教師節' ],
+      [ '1161010', '國慶日' ],
+      [ '1161011', '國慶日' ],
+      [ '1161025', '臺灣光復暨金門古寧頭大捷紀念日' ],
+      [ '1161224', '行憲紀念日' ],
+      [ '1161225', '行憲紀念日' ],
+      [ '1161231', '117年中華民國開國紀念日' ],
+    ]
+    stubFetch({ 'openapi.twse.com.tw': () => calendar.map(([Date, Name]) => ({ Date, Name })) })
+    expect(await query('2027-01-01', '2027-12-31')).toMatchObject({
+      total: 29, coverage: [{ availability: 'available', from: '2027-01-01', to: '2027-12-31' }], warnings: [],
+    })
+    expect(await query('2026-12-05', '2027-02-02')).toMatchObject({ coverage: [{ availability: 'partial' }] })
+  })
+
+  it('distinguishes an expired latest feed from the previous trading day on a Saturday', async () => {
+    vi.setSystemTime(new Date('2026-12-19T04:27:52Z'))
+    stubFetch({
+      'openapi.twse.com.tw': () => [{ Code: '9103', Date: '1151101', TradingInfoForAttention: '合成測試' }],
+      'www.tpex.org.tw': () => [{ SecuritiesCompanyCode: '3081', Date: '1151218', TradingInformation: '測試' }],
+    })
+    const tool = tools.find((entry) => entry.name === 'get_market_events')!
+    const input = { kinds: ['attention'], market: 'tse' }
+    const plain = await tool.run(input, context)
+    expect(plain).toMatchObject({
+      total: 0,
+      coverage: [{ availability: 'out_of_range', from: '2026-11-01', to: '2026-11-01', source: expect.stringContaining('/v1/announcement/notice') }],
+      warnings: [expect.stringMatching(/only covers.*2026-11-01/)],
+    })
+    expect(await tool.run({ ...input, include_quality: true }, context)).toMatchObject(plain)
+    expect(await tool.run({ ...input, market: 'otc' }, context)).toMatchObject({
+      total: 1, events: [{ code: '3081', details: { reason: '測試' } }],
+      coverage: [{ availability: 'partial', from: '2026-12-18', to: '2026-12-18' }],
+      warnings: [expect.stringMatching(/only covers.*2026-12-18/)],
+    })
   })
 
   it('filters by symbol name and kind and widens the window', async () => {
@@ -152,18 +347,96 @@ describe('get_market_events', () => {
     const coverage = result.coverage as { kind: string; market: string; from: string | null; records: number; scope: string }[]
     expect(coverage).toEqual(
       expect.arrayContaining([
-        { kind: 'attention', market: 'tse', scope: 'Latest trading day only.', from: null, to: null, records: 0 },
+        expect.objectContaining({ kind: 'attention', market: 'tse', scope: 'Latest trading day only.', from: null, to: null, records: 0, availability: 'unpublished' }),
         expect.objectContaining({ kind: 'dividend', market: 'tse', from: '2026-12-04', to: '2026-12-04', records: 1 }),
         expect.objectContaining({ kind: 'dividend', market: 'otc', from: '2027-01-05', records: 1 }),
       ])
     )
-    // The failed TPEx attention source is a warning, not a coverage entry.
-    expect(coverage.some((entry) => entry.kind === 'attention' && entry.market === 'otc')).toBe(false)
-    expect(result.warnings).toHaveLength(1)
+    expect(coverage).toContainEqual(expect.objectContaining({ kind: 'attention', market: 'otc', availability: 'unavailable' }))
+    expect(result.warnings).toHaveLength(2)
+  })
+
+  it('loads the full dated TWSE notice set before filtering, preserving reasons and leading zeroes', async () => {
+    vi.setSystemTime(new Date('2026-12-19T03:38:58Z'))
+    const notices = [
+      ['059664', '緯穎中信63購01', '最近六個營業日累積收盤價漲幅達49.11%﹝第一款﹞。'],
+      ['079646', '亞翔永豐64購02', '漲幅達37.82%﹝第一款﹞。'],
+      ['1795', '美時', '漲幅達37.02%﹝第一款﹞。'],
+      ['2345', '智邦', "收盤價最高者<font color='#FF0000'>﹝第十一款﹞</font>。"],
+      ['2464', '盟立', '累積週轉率為57.16%'],
+      ['3029', '零壹', '總成交量比率64.91%'],
+      ['3533', '嘉澤', '價差達360.00元'],
+      ['3661', '世芯-KY', '價差達820.00元'],
+      ['6614', '資拓宏宇', '漲幅達45.19%'],
+      ['7750', '新代', '價差達385.00元'],
+      ['8033', '雷虎', '本益比為 401.56'],
+      ['8996', '高力', '本益比為76.66'],
+      ['9103', '美德醫療-DR', '臺灣存託憑證兩地收盤價溢價100.43%'],
+      ['911608', '明輝-DR', '臺灣存託憑證兩地收盤價溢價196.34%'],
+    ]
+    const { calls } = stubFetch({
+      'openapi.tdcc.com.tw': () => tdccRecords,
+      'www.twse.com.tw': () => ({
+        stat: 'OK', params: { startDate: '20261218', endDate: '20261218' }, total: 14,
+        fields: ['證券代號', '證券名稱', '注意交易資訊', '日期'], data: notices.map((row) => [...row, '115.12.18']),
+      }),
+      'openapi.twse.com.tw': () => [twseNoticePlaceholder],
+    })
+    const query = { market: 'tse' as const, kinds: ['attention' as const], start: '2026-12-18', end: '2026-12-18' }
+    const result = await getMarketEventsTool.run(query, context)
+    const coverage = [{ availability: 'available', records: 14, from: '2026-12-18', retrieved_at: '2026-12-19T03:38:58.000Z' }]
+    expect(result).toMatchObject({ total: 14, warnings: [], coverage })
+    expect(result.events).toMatchObject(notices.map(([code, name, reason]) => ({
+      code, name, date: '2026-12-18', details: { reason: code === '2345' ? '收盤價最高者﹝第十一款﹞。' : reason },
+    })))
+    vi.setSystemTime(new Date('2026-12-19T03:40:00Z'))
+    const filtered = await getMarketEventsTool.run({ ...query, symbols: ['059664', '9103'], limit: 1 }, context)
+    expect(filtered).toMatchObject({ total: 2, truncated: true, events: [{ code: '059664' }], coverage })
+    const urls = calls.filter((url) => url.pathname.endsWith('/notice'))
+    expect(urls.map((url) => url.href)).toEqual(['https://www.twse.com.tw/rwd/zh/announcement/notice?startDate=20261218&endDate=20261218&response=json'])
+  })
+
+  it('distinguishes a confirmed empty historical response from unavailable or wrong-date sources', async () => {
+    vi.setSystemTime(new Date('2026-12-19T03:38:58Z'))
+    const query = (date: string) => getMarketEventsTool.run({ market: 'tse', kinds: ['attention'], start: date, end: date }, context)
+    const empty = { stat: 'OK', total: 0, data: [], fields: ['證券代號', '注意交易資訊', '日期'], params: { startDate: '20261212', endDate: '20261212' } }
+    stubFetch({ 'www.twse.com.tw': () => empty, 'openapi.twse.com.tw': () => [twseNoticePlaceholder] })
+    expect(await query('2026-12-12')).toMatchObject({ total: 0, coverage: [{ availability: 'confirmed_empty' }], warnings: [] })
+    expect(await query('2026-12-18')).toMatchObject({ total: 0, coverage: [{ availability: 'unpublished' }], warnings: [expect.stringMatching(/date/), expect.stringMatching(/unpublished/)] })
+    resetEventsCache()
+    const down = () => new Response('down', { status: 404 })
+    stubFetch({ 'www.twse.com.tw': down, 'openapi.twse.com.tw': down })
+    expect(await query('2026-12-18')).toMatchObject({ total: 0, coverage: [{ availability: 'unavailable' }], warnings: [expect.stringContaining('404')] })
+    resetEventsCache()
+    stubFetch({ 'www.twse.com.tw': down, 'openapi.twse.com.tw': () => [{ Code: '9103', Date: '1151218', TradingInfoForAttention: '溢價' }] })
+    expect(await query('2026-12-18')).toMatchObject({ total: 1, coverage: [{ availability: 'available' }], warnings: [expect.stringContaining('404')] })
+    expect(await query('2026-12-17')).toMatchObject({ total: 0, coverage: [{ availability: 'out_of_range' }] })
   })
 
   it('rejects an inverted window', async () => {
     await expect(getMarketEventsTool.run({ start: '2026-12-01', end: '2026-11-01' }, context)).rejects.toThrow('is after end')
+  })
+
+  it('keeps the last trading day open when its note describes later settlement dates', async () => {
+    const entries = [
+      ...holidays,
+      { Date: '1160201', Name: '農曆春節前最後交易日', Description: '農曆春節前最後交易。<br>2月2日及2月3日市場無交易，僅辦理結算交割作業。<br>' },
+      ...['02', '03'].map((day) => ({ Date: '11602' + day, Name: '市場無交易，僅辦理結算交割作業。', Description: '' })),
+      ...['04', '05', '06', '07', '08', '09', '10'].map((day) => ({ Date: '11602' + day, Name: '農曆除夕及春節', Description: '依規定於2月4日至2月10日放假7日。' })),
+      { Date: '1160211', Name: '農曆春節後開始交易日', Description: '農曆春節後開始交易。' },
+    ]
+    const { calls } = stubFetch({ 'openapi.twse.com.tw': () => entries })
+    const result = await getMarketEventsTool.run({ kinds: ['holiday'], start: '2027-02-01', end: '2027-02-11' }, context)
+    expect((result.events as { details: unknown }[]).map((event) => event.details)).toMatchObject([
+      { market_open: true, trading_status: 'open' },
+      ...Array(2).fill({ market_open: false, trading_status: 'settlement_only' }),
+      ...Array(7).fill({ market_open: false, trading_status: 'closed' }),
+      { market_open: true, trading_status: 'open' },
+    ])
+    const earlier = await getMarketEventsTool.run({ kinds: ['holiday'], start: '2026-01-01', end: '2026-01-02' }, context)
+    expect(earlier).toMatchObject({ total: 0, coverage: [{ availability: 'out_of_range' }], warnings: [expect.stringContaining('2027')] })
+    expect(calls).toHaveLength(1)
+    expect(parseHolidays([{ Name: '待定', Date: '1160212' }])[0].details).toMatchObject({ market_open: null, trading_status: 'unknown' })
   })
 })
 

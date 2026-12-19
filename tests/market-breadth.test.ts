@@ -8,7 +8,7 @@ import { resetMarketBarsCache } from '../src/core/market-bars.js'
 import type { TechnicalBar } from '../src/core/technicals.js'
 import { type JsonSchema, validate } from '../src/mcp/schema.js'
 import { getMarketBreadthTool } from '../src/tools/get-market-breadth.js'
-import { shareTable, splitTable, stubFetch } from './fixtures.js'
+import { quoteFields, shareTable, splitTable, stubFetch } from './fixtures.js'
 
 /** `count` weekdays up to and including Thursday 2026-11-26, newest first. */
 const weekdays = (count: number) =>
@@ -125,8 +125,8 @@ describe('get_market_breadth', () => {
   const EX_FIELDS = ['資料日期', '股票代號', '股票名稱', '除權息前收盤價', '除權息參考價', '權值+息值', '權/息']
 
   /** 2330 rises 1 a day and 2303 falls; on TPEx 6488 falls. `tpexFrom` is how many of the latest days TPEx lacks. */
-  function routes(options: { tpexFrom?: number; indexFails?: boolean; exRows?: string[][]; tse?: (age: number) => unknown[][] } = {}) {
-    const { tpexFrom = 0, indexFails = false, exRows, tse = (age: number) => [twseQuote('2330', 1000 - age), twseQuote('2303', 400 + age)] } = options
+  function routes(options: { tpexFrom?: number; tpexMissing?: number[]; indexFails?: boolean; exRows?: string[][]; tse?: (age: number) => unknown[][] } = {}) {
+    const { tpexFrom = 0, tpexMissing = [], indexFails = false, exRows, tse = (age: number) => [twseQuote('2330', 1000 - age), twseQuote('2303', 400 + age)] } = options
     return {
       'www.twse.com.tw': (url: URL) => {
         const date = url.searchParams.get('date') ?? ''
@@ -137,16 +137,16 @@ describe('get_market_breadth', () => {
           return { stat: 'OK', data: days.map((day) => [roc(day), ...Array(4).fill(`${20_000 - DAYS.indexOf(day)}.00`)]) }
         }
         const age = DAYS.findIndex((day) => day.replaceAll('-', '') === date)
-        return age < 0 ? NO_DATA : { stat: 'OK', date, tables: [{ title: '每日收盤行情(全部)', data: tse(age) }] }
+        return age < 0 ? NO_DATA : { stat: 'OK', date, tables: [{ fields: quoteFields.tse, title: '每日收盤行情(全部)', data: tse(age) }] }
       },
       'www.tpex.org.tw': (url: URL) => {
-        if (url.pathname.endsWith('/mopsfin_t187ap03_O')) return [{ SecuritiesCompanyCode: '6488', SecuritiesIndustryCode: '24' }]
+        if (url.pathname.endsWith('/mopsfin_t187ap03_O')) return [{ Date: '1151125', SecuritiesCompanyCode: '6488', SecuritiesIndustryCode: '24' }]
         if (url.pathname.endsWith('/exDailyQ')) return { stat: 'ok', tables: [{ fields: [], data: [] }] }
         const date = url.searchParams.get('date')!.replaceAll('/', '')
         const age = DAYS.findIndex((day) => day.replaceAll('-', '') === date)
-        return { date, stat: 'ok', tables: [{ title: '上櫃股票行情', data: age < tpexFrom ? [] : [tpexQuote('6488', 500 + age)] }] }
+        return { date, stat: 'ok', tables: [{ fields: quoteFields.otc, title: '上櫃股票行情', data: age < tpexFrom || tpexMissing.includes(age) ? [] : [tpexQuote('6488', 500 + age)] }] }
       },
-      'openapi.twse.com.tw': (url: URL) => (url.pathname.endsWith('/t187ap03_L') ? [{ 公司代號: '2330', 產業別: '24' }, { 公司代號: '2303', 產業別: '15' }] : []),
+      'openapi.twse.com.tw': (url: URL) => (url.pathname.endsWith('/t187ap03_L') ? [{ 公司代號: '2330', 產業別: '24' }, { 公司代號: '2303', 產業別: '15' }].map((row) => ({ ...row, 出表日期: '1151125' })) : []),
     }
   }
 
@@ -193,6 +193,34 @@ describe('get_market_breadth', () => {
     expect(validate(getMarketBreadthTool.outputSchema as JsonSchema, result, 'result')).toEqual([])
   })
 
+  it('requires intraday prices for each high or low window while retaining closes and the other extreme', async () => {
+    const tse = (age: number) => {
+      const up = twseQuote('2330', 1000 - age)
+      const down = twseQuote('2303', 400 + age)
+      if (age === 0) {
+        up[7] = '700'
+        down[6] = '700'
+        down[7] = '--'
+      }
+      if (age === 60) up[6] = '--'
+      return [up, down]
+    }
+    stubFetch(routes({ tse }))
+    const result = await getMarketBreadthTool.run({ days: 1, market: 'tse', include_240d: true, by_industry: true }, context)
+    expect(result.series).toMatchObject([{
+      stocks: 2, advancers: 1, decliners: 1, above_ma240_percent: 50, adr_10: 1,
+      new_highs_60: 2, new_highs_240: 1, new_lows_60: 1, new_lows_240: 1,
+    }])
+    expect(result.industries).toMatchObject([
+      { industry: '半導體業', new_highs_60: 1, new_highs_240: 0, new_lows_240: 1 },
+      { industry: '航運業', new_highs_60: 1, new_highs_240: 1, new_lows_240: 0 },
+    ])
+    const notes = (result.notes as string[]).join(' ')
+    for (const field of ['new_lows_60', 'new_highs_240', 'new_lows_240']) expect(notes).toContain(field)
+    expect(notes).not.toContain('new_highs_60')
+    expect(validate(getMarketBreadthTool.outputSchema as JsonSchema, result, 'result')).toEqual([])
+  })
+
   it('waits for both exchanges to publish a day', async () => {
     stubFetch(routes({ tpexFrom: 1 }))
     const result = await getMarketBreadthTool.run({ days: 1 }, context)
@@ -230,6 +258,35 @@ describe('get_market_breadth', () => {
     const notes = (result.notes as string[]).join(' ')
     expect(notes).toContain(`TPEx quotes for ${empty}, ${failed} unavailable`)
     expect(notes).toContain('TPEx quotes for 1 earlier day unavailable')
+  })
+
+  it('uses ten complete sessions for ADR regardless of the series length and names gaps through the previous close', async () => {
+    stubFetch(routes({
+      tpexMissing: [5, 11],
+      tse: (age) => [twseQuote('2330', age === 10 ? 980 : 1000 - age), twseQuote('2303', 400 + age)],
+    }))
+    for (const days of [1, 2]) {
+      const result = await getMarketBreadthTool.run({ days }, context)
+      const series = result.series as Record<string, unknown>[]
+      expect(series.map((day) => day.date)).toEqual(DAYS.slice(0, days).reverse())
+      expect(series.at(-1)).toMatchObject({ adr_10: 0.43, ad_line: -days })
+      expect(result.notes).toEqual([expect.stringContaining(`TPEx quotes for ${DAYS[5]}, ${DAYS[11]} unavailable`)])
+    }
+  })
+
+  it('needs a previous close for the first of ten daily changes', async () => {
+    const all = routes()
+    stubFetch({
+      ...all,
+      'www.twse.com.tw': (url) => {
+        const date = url.searchParams.get('date') ?? ''
+        if (url.pathname.endsWith('/MI_INDEX') && date < DAYS[9].replaceAll('-', '')) return NO_DATA
+        return all['www.twse.com.tw'](url)
+      },
+    })
+    const result = await getMarketBreadthTool.run({ days: 1 }, context)
+    expect(result.series).toMatchObject([{ date: DAYS[0], advancers: 1, decliners: 2, adr_10: null }])
+    expect(result.notes).toEqual([expect.stringContaining('Only 10 trading days')])
   })
 
   it('keeps its adjustments when another call loading the same tables is cancelled', async () => {
@@ -274,7 +331,7 @@ describe('get_market_breadth', () => {
         if (url.pathname.endsWith('/exDailyQ')) return { stat: 'ok', tables: [{ fields, data: [[roc(DAYS[19]), '6488', '環球晶', '50.00', '45.00', '0', '5', '5', '除息', '5.00', '0']] }] }
         const date = url.searchParams.get('date')!.replaceAll('/', '')
         const age = DAYS.findIndex((day) => day.replaceAll('-', '') === date)
-        return { date, stat: 'ok', tables: [{ data: [tpexQuote('5483', 80), ...(age >= 10 ? [tpexQuote('6488', price(age))] : [])] }] }
+        return { date, stat: 'ok', tables: [{ fields: quoteFields.otc, data: [tpexQuote('5483', 80), ...(age >= 10 ? [tpexQuote('6488', price(age))] : [])] }] }
       },
     })
     const result = await getMarketBreadthTool.run({ days: 1 }, context)
@@ -302,7 +359,7 @@ describe('get_market_breadth', () => {
     stubFetch(routes({ tse: () => [twseQuote('2330', 100), twseQuote('1234', 10)] }))
     resetDailyQuotesCache()
     const gone = await getMarketBreadthTool.run({ market: 'tse', date: '2026-11-25', days: 1, by_industry: true }, context)
-    expect(gone.notes).toEqual(['1 stock has no current company profile (delisted since, for example) and is missing from industries.'])
+    expect(gone.notes).toContainEqual(expect.stringMatching(/1 stock.*industr/))
   })
 
   it('says when the index or the ex-dividend table is missing, and goes on', async () => {

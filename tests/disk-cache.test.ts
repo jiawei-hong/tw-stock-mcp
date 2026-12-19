@@ -20,15 +20,18 @@ import { institutionalUrl, loadInstitutional, loadSummary, resetInstitutionalCac
 import { loadMargin, marginUrl, resetMarginCache } from '../src/core/margin.js'
 import { resolveSecurity } from '../src/core/resolve.js'
 import { getSecurities, resetSecurityCache, searchSecurities, SECURITY_DIRECTORY_DISK_MAX_AGE_MS, TDCC_SECURITIES_URL } from '../src/core/securities.js'
-import { stubFetch, tdccRecords } from './fixtures.js'
+import { misRoute, misRow, quoteFields, stubFetch, tdccRecords } from './fixtures.js'
+import { getQuoteTool } from '../src/tools/get-quote.js'
+import { withQuality } from '../src/tools/quality.js'
+import { searchSecurityTool } from '../src/tools/search-security.js'
 
 // Envelopes as the exchanges send them (checked live 2026-11-25); rows trimmed.
 const compact = (date: string) => date.replaceAll('-', '')
 const roc = (iso: string) => `${Number(iso.slice(0, 4)) - 1911}/${iso.slice(5, 7)}/${iso.slice(8)}`
 /** TWSE rwd: T86, BFI82U, STOCK_DAY carry rows in `data`. */
-const twseData = (date: string, data: unknown[][]) => ({ stat: 'OK', date: compact(date), title: 'x', fields: [], data })
+const twseData = (date: string, data: unknown[][]) => ({ stat: 'OK', date: compact(date), title: 'x', fields: [], total: data.length, data })
 /** TWSE rwd: MI_INDEX, MI_MARGN carry rows in `tables`; MI_INDEX ends with an empty table. */
-const twseTables = (date: string, tables: { title: string; data: unknown[][] }[]) => ({
+const twseTables = (date: string, tables: { title: string; fields?: string[]; data: unknown[][] }[]) => ({
   stat: 'OK',
   date: compact(date),
   tables: [...tables, {}],
@@ -36,19 +39,19 @@ const twseTables = (date: string, tables: { title: string; data: unknown[][] }[]
 /** TPEx: `date` YYYYMMDD at the top, ROC dates inside the tables. */
 const tpexTables = (date: string, data: unknown[][]) => ({
   date: compact(date),
-  tables: [{ title: 'x', date: roc(date), data }],
+  tables: [{ title: 'x', date: roc(date), totalCount: data.length, data }],
   stat: 'ok',
 })
 const twseNoData = { stat: '很抱歉，沒有符合條件的資料!', total: 0 }
 
-const t86Row = ['2330', '台積電', ...Array.from({ length: 17 }, (_, index) => String(index * 1000))]
+const t86Row = ['2330', '台積電', ...Array<string>(17).fill('0')]
 const summaryRows = [
   ['自營商(自行買賣)', '1', '2', '-1'],
   ['自營商(避險)', '1', '2', '-1'],
   ['投信', '1', '2', '-1'],
   ['外資及陸資(不含外資自營商)', '1', '2', '-1'],
   ['外資自營商', '1', '2', '-1'],
-  ['合計', '5', '10', '-5'],
+  ['合計', '4', '8', '-4'],
 ]
 const stockDayRow = (date: string) => [roc(date), '1,000', '1,000,000', '1,000.00', '1,010.00', '990.00', '1,005.00', '+5.00', '100', '']
 
@@ -391,6 +394,86 @@ describe('call sites', () => {
     expect(fetchMock).toHaveBeenCalledTimes(5)
   })
 
+  it('does not persist an invalid institutional table as an immutable day', async () => {
+    const row = [...t86Row]
+    row[4] = '--'
+    stubFetch({ 'www.twse.com.tw': () => twseData(PAST, [row]) })
+    await expect(loadInstitutional(PAST, 'tse')).rejects.toThrow(/2330/)
+    expect(await cached(institutionalUrl(PAST, 'tse'))).toBe(false)
+    row[4] = '0'
+    expect(await loadInstitutional(PAST, 'tse')).toMatchObject([{ foreign_net: 0 }])
+  })
+
+  it.each(['115.11.17', '115 年 11 月 17 日', '（附註：未含盤後）115 年 11 月 17 日'])('rejects %s titles before caching November 18 flow reports', async (wrong) => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const day = '2026-11-18'
+    let date = wrong
+    const { calls } = stubFetch({
+      'www.twse.com.tw': (url) => url.pathname.endsWith('BFI82U')
+        ? { ...twseData(day, summaryRows), title: date + ' 三大法人買賣金額統計表' }
+        : twseTables(day, [
+          { title: date + ' 信用交易統計', data: ['融資(交易單位)', '融券(交易單位)', '融資金額(仟元)'].map((label) => [label, '0', '0', '0', '0', '0']) },
+          { title: '115年11月18日 融資融券彙總', data: [['2330', '台積電', ...Array<string>(14).fill('0')]] },
+        ]),
+    })
+    await expect(loadSummary(day)).rejects.toThrow(/instead of 2026-11-18/)
+    await expect(loadMargin(day, 'tse')).rejects.toThrow(/instead of 2026-11-18/)
+    expect(await cached(summaryUrl(day))).toBe(false)
+    expect(await cached(marginUrl(day, 'tse'))).toBe(false)
+    date = '115.11.18'
+    for (let attempt = 0; attempt < 2; attempt++) {
+      resetMarginCache()
+      resetInstitutionalCache()
+      expect(await loadSummary(day)).toMatchObject({ total: { net: -4 } })
+      expect(await loadMargin(day, 'tse')).toMatchObject({ summary: { margin: { balance: 0 } } })
+    }
+    expect(calls).toHaveLength(4)
+  })
+
+  it('rechecks the title when reading an older flow cache and replaces the conflicting report', async () => {
+    const day = '2026-11-06'
+    const cache = new DiskCache({ dir })
+    const policy = { mode: 'immutable' as const, date: day }
+    const answer = { ...twseData(day, summaryRows), title: '115.11.05 三大法人買賣金額統計表' }
+    expect(await cache.write(summaryUrl(day), policy, answer)).toBe(true)
+    const { calls } = stubFetch({
+      'www.twse.com.tw': () => ({ ...answer, title: '115 年 11 月 6 日 三大法人買賣金額統計表' }),
+    })
+    await expect(loadSummary(day)).resolves.toMatchObject({ total: { net: -4 } })
+    resetInstitutionalCache()
+    await expect(loadSummary(day)).resolves.toMatchObject({ total: { net: -4 } })
+    expect(calls).toHaveLength(1)
+    expect(await cache.read(summaryUrl(day), policy)).toMatchObject({ title: '115 年 11 月 6 日 三大法人買賣金額統計表' })
+  })
+
+  it('rejects invalid credit and institutional totals before either cache can reuse them', async () => {
+    const settled = '2026-11-06'
+    const totals = [
+      ['融資(交易單位)', '0', '0', '0', '0', '88'],
+      ['融券(交易單位)', '0', '0', '0', '0', '0'],
+      ['融資金額(仟元)', '0', '0', '0', '0', '0'],
+    ]
+    let bad = true
+    const { calls } = stubFetch({
+      'www.twse.com.tw': (url) => url.pathname.endsWith('BFI82U')
+        ? twseData(settled, bad ? [...summaryRows.slice(0, 5), ['合計', '5', '10', '-5']] : summaryRows)
+        : twseTables(settled, [{ title: '信用交易統計', data: totals }, { title: '融資融券彙總', data: [['2330', '台積電', ...Array<string>(14).fill('0')]] }]),
+    })
+    await expect(loadSummary(settled)).rejects.toThrow(/summary/i)
+    await expect(loadMargin(settled, 'tse')).rejects.toThrow(/summary/i)
+    expect(await cached(summaryUrl(settled))).toBe(false)
+    expect(await cached(marginUrl(settled, 'tse'))).toBe(false)
+    bad = false
+    totals[0][5] = '0'
+    for (let i = 0; i < 2; i++) {
+      resetMarginCache()
+      resetInstitutionalCache()
+      expect(await loadSummary(settled)).toMatchObject({ total: { net: -4 } })
+      expect(await loadMargin(settled, 'tse')).toMatchObject({ summary: { margin: { balance: 0 } } })
+    }
+    expect(calls).toHaveLength(4)
+  })
+
   it('keeps margin days on both exchanges only once they have settled', async () => {
     // Margin balances are provisional until the next day's report: a recent day stays off disk.
     const SETTLED = '2026-11-06'
@@ -398,11 +481,11 @@ describe('call sites', () => {
       'www.twse.com.tw': (url) => {
         const date = url.searchParams.get('date') ?? ''
         const iso = `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6)}`
-        return twseTables(iso, [{ title: '信用交易統計', data: [] }, { title: '融資融券彙總 (全部)', data: [['2330']] }])
+        return twseTables(iso, [{ title: '信用交易統計', data: [] }, { title: '融資融券彙總 (全部)', data: [['2330', '台積電', ...Array<string>(14).fill('0')]] }])
       },
       'www.tpex.org.tw': (url) => {
         const [year, month, day] = (url.searchParams.get('d') ?? '').split('/')
-        return tpexTables(`${Number(year) + 1911}-${month}-${day}`, [['6488']])
+        return tpexTables(`${Number(year) + 1911}-${month}-${day}`, [['6488', '環球晶', ...Array<string>(18).fill('0')]])
       },
     })
     for (const date of [PAST, SETTLED]) {
@@ -417,7 +500,7 @@ describe('call sites', () => {
 
   it('keeps past TWSE daily quotes, and not a TPEx answer for the wrong day', async () => {
     stubFetch({
-      'www.twse.com.tw': () => twseTables(PAST, [{ title: '每日收盤行情', data: [['2330', '台積電', '1', '1', '1', '1', '1', '1', '1005', '+', '5']] }]),
+      'www.twse.com.tw': () => twseTables(PAST, [{ fields: quoteFields.tse, title: '每日收盤行情', data: [['2330', '台積電', '1', '1', '1', '1', '1', '1', '1005', '+', '5']] }]),
       // An answer for another day, as the older stk_quote_result.php gave whatever `d` said.
       'www.tpex.org.tw': () => tpexTables(TODAY, [['6488', '環球晶', '700']]),
     })
@@ -425,6 +508,24 @@ describe('call sites', () => {
     await loadTpexDaily(PAST)
     expect(await cached(twseDailyUrl(PAST))).toBe(true)
     expect(await cached(tpexDailyUrl(PAST))).toBe(false)
+  })
+
+  it('refetches an invalid transfer identity from disk and only stores a verified replacement', async () => {
+    const url = historyUrl('2636', '2016-12', 'tse')
+    const raw = twseData('2016-12-01', [stockDayRow('2016-12-22')])
+    const corrected = { ...raw, title: '105年12月 2636 台驊控股 各日成交資訊' }
+    let response = raw
+    const { fetchMock } = stubFetch({ 'www.twse.com.tw': () => response })
+    await requestJson(url, { cache: { mode: 'immutable', date: '2016-12' } })
+    expect(await cached(url)).toBe(true)
+    const load = () => loadBars('2636', 'tse', ['2016-12'])
+    await expect(load()).rejects.toThrow(/identity/)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    response = corrected
+    await expect(load()).resolves.toMatchObject([{ date: '2016-12-22' }])
+    resetHistoryCache()
+    await expect(load()).resolves.toMatchObject([{ date: '2016-12-22' }])
+    expect(fetchMock).toHaveBeenCalledTimes(3)
   })
 
   it('keeps closed months of history, not the current month', async () => {
@@ -467,6 +568,24 @@ describe('security directory on disk', () => {
   })
   afterEach(() => resetSecurityCache())
 
+  it('retains the source and method on disk and shared reads without inventing a retrieval time', async () => {
+    const { calls } = stubFetch({ 'openapi.tdcc.com.tw': listed(tdccRecords) })
+    const tool = withQuality(searchSecurityTool)
+    const context = { signal: new AbortController().signal }
+    const run = () => tool.run({ query: '2330', include_quality: true }, context)
+    const [first, shared] = await Promise.all([run(), run()])
+    expect(first.quality).toMatchObject({ sources: [{ access: 'network', retrieved_at: '2026-12-13T04:00:00.000Z' }] })
+    expect(shared.quality).toMatchObject({ sources: [] })
+    resetSecurityCache()
+    const disk = await run()
+    expect(disk.quality).toMatchObject({ sources: [{ provider: 'openapi.tdcc.com.tw', dataset: '/v1/opendata/1-1', access: 'disk', retrieved_at: null }] })
+    for (const result of [first, shared, disk, await run()]) {
+      expect(result.quality).toMatchObject({ method_version: 4, method: expect.stringContaining('TDCC 1-1'), data_date: null })
+      expect(result.results).toEqual(first.results)
+    }
+    expect(calls).toHaveLength(1)
+  })
+
   it('keeps only the listed rows and serves them to a new process for a day', async () => {
     const first = stubFetch({ 'openapi.tdcc.com.tw': listed(tdccRecords) })
     const securities = await getSecurities()
@@ -506,6 +625,56 @@ describe('security directory on disk', () => {
     // That copy came from TDCC, so another miss is just a miss.
     await expect(resolveSecurity('8888')).resolves.toMatchObject({ ok: false, reason: 'not_listed' })
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  const byName = { 證券代號: '1000', 證券名稱: '6643', 市場別: '上市', 證券狀態: '正常' }
+  const byCode = { 證券代號: '6643', 證券名稱: 'M31', 市場別: '上櫃', 證券狀態: '正常' }
+  async function cacheBeforeListing() {
+    stubFetch({ 'openapi.tdcc.com.tw': listed([byName]) })
+    await getSecurities()
+    resetSecurityCache()
+  }
+
+  it.each(['６６４３', '６６４３．ＴＷＯ'])('checks new listings before quoting a cached name like %s', async (input) => {
+    await cacheBeforeListing()
+    const { calls } = stubFetch({
+      'openapi.tdcc.com.tw': listed([byName, byCode]),
+      'mis.twse.com.tw': misRoute([misRow({ c: '1000', n: '6643' })]),
+    })
+    const context = { signal: new AbortController().signal }
+    const result = await getQuoteTool.run({ symbols: [input], market: 'tse' }, context)
+    expect(result).toMatchObject({
+      quotes: [],
+      unresolved: [{ reason: 'other_market', suggestions: [{ code: '6643' }], name_matches: [{ code: '1000' }] }],
+    })
+    expect(calls.filter((url) => url.hostname === 'openapi.tdcc.com.tw')).toHaveLength(1)
+  })
+
+  it('ranks a newly listed code above a cached name in a search across both markets', async () => {
+    await cacheBeforeListing()
+    stubFetch({ 'openapi.tdcc.com.tw': listed([byName, byCode]) })
+    const context = { signal: new AbortController().signal }
+    const result = await searchSecurityTool.run({ query: '６６４３' }, context)
+    expect(result.results).toMatchObject([{ code: '6643' }, { code: '1000' }])
+  })
+
+  it('keeps the requested code when the cached name cannot be checked against new listings', async () => {
+    await cacheBeforeListing()
+    stubFetch({ 'openapi.tdcc.com.tw': () => new Response('down', { status: 404 }) })
+    await expect(resolveSecurity('６６４３', 'tse')).resolves.toMatchObject({ ok: true, code: '6643', market: 'tse', name: null })
+  })
+
+  it('never substitutes a cached namesake for a suffixed code when TDCC is down', async () => {
+    await cacheBeforeListing()
+    const { calls } = stubFetch({
+      'openapi.tdcc.com.tw': () => new Response('down', { status: 404 }),
+      'mis.twse.com.tw': misRoute([misRow({ c: '1000', n: '6643' })]),
+    })
+    const input = '6643.tw'
+    const context = { signal: new AbortController().signal }
+    const result = await getQuoteTool.run({ symbols: [input], market: 'tse' }, context)
+    expect(result).toMatchObject({ quotes: [], unresolved: [{ input, reason: 'no_quote' }] })
+    expect(calls.filter((url) => url.hostname === 'mis.twse.com.tw')).toHaveLength(1)
   })
 
   it('searches the current directory when a disk copy finds nothing, and keeps the copy if TDCC is down', async () => {

@@ -1,6 +1,6 @@
-import { type Bar, buildBars, movingAverage } from './analysis.js'
+import { type Bar, buildBars } from './analysis.js'
 import type { DailyBar } from './history.js'
-import { atr, bollinger, dmi, kd, lastCross, macd, obv, type PriceBar, rsi } from './indicators.js'
+import { atrSeries, bollinger, dmiSeries, kdSeries, lastCross, macd, obv, type PriceBar, rsi } from './indicators.js'
 import { latestTechnicals } from './technical-metrics.js'
 
 /**
@@ -35,13 +35,11 @@ const mean = (values: readonly number[]) => values.reduce((sum, value) => sum + 
 /** "bullish" when each shorter average is above the next longer one, "bearish" when below; null when one is missing. */
 export function alignment(averages: readonly (number | null)[]): Alignment | null {
   if (averages.some((value) => value === null)) return null
-  const steps = averages.slice(1).map((value, index) => Math.sign(averages[index]! - value!))
+  const values = averages.map((value) => round(value!, 4))
+  const steps = values.slice(1).map((value, index) => Math.sign(values[index] - value))
   if (steps.every((step) => step > 0)) return 'bullish'
   return steps.every((step) => step < 0) ? 'bearish' : 'mixed'
 }
-
-const highOf = (bar: PriceBar) => bar.high ?? bar.close
-const lowOf = (bar: PriceBar) => bar.low ?? bar.close
 
 /** RSI, KD and MACD on the last bar, with each one's last cross. `dates` name the bars. */
 function momentum(bars: readonly PriceBar[], dates: readonly string[]): Momentum {
@@ -50,7 +48,7 @@ function momentum(bars: readonly PriceBar[], dates: readonly string[]): Momentum
     const found = lastCross(fast, slow)
     return found && { type: found.type, date: dates[found.index], bars_ago: bars.length - 1 - found.index, level: fast[found.index]! }
   }
-  const kdValues = kd(bars.map(highOf), bars.map(lowOf), closes)
+  const kdValues = kdSeries(bars)
   const macdValues = macd(closes)
   return {
     rsi: rsi(closes).at(-1)!,
@@ -69,15 +67,15 @@ function momentum(bars: readonly PriceBar[], dates: readonly string[]): Momentum
 export function analyseDaily(bars: readonly DailyBar[], volumeFrom?: string) {
   const last = bars.at(-1)!
   const closes = bars.map((bar) => bar.close)
-  const highs = bars.map(highOf)
-  const lows = bars.map(lowOf)
 
   const averages = MA_PERIODS.map((period) => {
-    const [previous = null, value = null] = [null, null, ...movingAverage(bars, period)].slice(-2)
+    const average = closes.length >= period ? mean(closes.slice(-period)) : null
+    const value = average === null ? null : round(average, 4)
+    const previous = closes.length > period ? round(mean(closes.slice(-period - 1, -1)), 4) : null
     return {
       period,
       value,
-      bias_percent: value === null ? null : percent(last.close, value),
+      bias_percent: average === null ? null : percent(last.close, average),
       direction: value === null || previous === null ? null : value > previous ? ('up' as const) : value < previous ? ('down' as const) : ('flat' as const),
     }
   })
@@ -85,7 +83,7 @@ export function analyseDaily(bars: readonly DailyBar[], volumeFrom?: string) {
 
   const band = bollinger(closes).at(-1)!
   const width = band.upper === null ? null : band.upper - band.lower!
-  const trueRange = atr(highs, lows, closes).at(-1)!
+  const trueRange = atrSeries(bars).at(-1)!
 
   /** The last `days` volumes, or null when one is missing or counts shares of before a share change. */
   const volumes = (days: number) => {
@@ -105,7 +103,7 @@ export function analyseDaily(bars: readonly DailyBar[], volumeFrom?: string) {
     alignment: alignment(ALIGNMENT_PERIODS.map(valueOf)),
     ...momentum(bars, bars.map((bar) => bar.date)),
     ...latestTechnicals(bars, volumeFrom),
-    dmi: dmi(highs, lows, closes).at(-1)!,
+    dmi: dmiSeries(bars).at(-1)!,
     bollinger: {
       ...band,
       percent_b: width ? round((last.close - band.lower!) / width) : null,
@@ -122,12 +120,13 @@ export function analyseDaily(bars: readonly DailyBar[], volumeFrom?: string) {
     levels: WINDOWS.flatMap((days) => {
       if (bars.length < days) return []
       const recent = bars.slice(-days)
-      const top = recent.reduce((best, bar) => (highOf(bar) >= highOf(best) ? bar : best))
-      const bottom = recent.reduce((best, bar) => (lowOf(bar) <= lowOf(best) ? bar : best))
+      if (recent.some((bar) => bar.high === null || bar.low === null)) return []
+      const top = recent.reduce((best, bar) => (bar.high! >= best.high! ? bar : best))
+      const bottom = recent.reduce((best, bar) => (bar.low! <= best.low! ? bar : best))
       return [{
         days,
-        high: highOf(top), high_date: top.date, from_high_percent: percent(last.close, highOf(top)),
-        low: lowOf(bottom), low_date: bottom.date, from_low_percent: percent(last.close, lowOf(bottom)),
+        high: top.high!, high_date: top.date, from_high_percent: percent(last.close, top.high!),
+        low: bottom.low!, low_date: bottom.date, from_low_percent: percent(last.close, bottom.low!),
       }]
     }),
   }

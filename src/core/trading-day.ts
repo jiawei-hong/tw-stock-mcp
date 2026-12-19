@@ -88,16 +88,25 @@ export class DailyCache {
     private readonly todayTtlMs = 5 * 60_000
   ) {}
 
-  get<T>(key: string, date: string, load: () => Promise<T>): Promise<T> {
+  get<T>(key: string, date: string, load: () => Promise<T>, retain?: (value: T) => boolean): Promise<T> {
     const hit = this.entries.get(key)
-    if (hit && hit.expiresAt > Date.now()) return hit.value as Promise<T>
-    const value = load().catch((error: unknown) => {
-      this.entries.delete(key)
+    let value: Promise<T>
+    if (hit && hit.expiresAt > Date.now()) value = hit.value as Promise<T>
+    else {
+      value = load()
+      const ttl = date < taipeiToday() ? this.pastTtlMs : this.todayTtlMs
+      this.entries.set(key, { expiresAt: Date.now() + ttl, value })
+    }
+    const discard = () => {
+      if (this.entries.get(key)?.value === value) this.entries.delete(key)
+    }
+    return value.then((data) => {
+      if (retain && !retain(data)) discard()
+      return data
+    }).catch((error: unknown) => {
+      discard()
       throw error
     })
-    const ttl = date < taipeiToday() ? this.pastTtlMs : this.todayTtlMs
-    this.entries.set(key, { expiresAt: Date.now() + ttl, value })
-    return value
   }
 
   clear(): void {

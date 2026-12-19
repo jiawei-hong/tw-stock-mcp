@@ -5,6 +5,7 @@ import { requestJson } from './http.js'
 import { type Market, marketDate, taipeiToday } from './market.js'
 import { loadShareChanges, type ShareChange } from './share-changes.js'
 import { findTradingDay } from './trading-day.js'
+import { type TradingUnits, tradingUnits } from './trading-units.js'
 
 /**
  * What an ETF is and what it has paid. Verified against live data (2026-12-12):
@@ -168,7 +169,8 @@ export async function loadDistributionLookup(market: Market, asOf: string, signa
     loadExDividendYears(market, start, asOf, signal),
     loadShareChanges(market, start, signal),
   ])
-  return (code: string, close: number | null) => trailingDistributions(events.get(code) ?? [], changes.get(code) ?? [], asOf, close)
+  return (code: string, close: number | null) => trailingDistributions(events.get(code) ?? [], changes.get(code) ?? [], asOf,
+    tradingUnits(code, asOf).currency === 'TWD' ? close : null)
 }
 
 /** The latest published closes of one market, by code. */
@@ -180,7 +182,7 @@ export async function loadLatestCloses(market: Market, signal?: AbortSignal): Pr
   return { date: found.date, closes: new Map(found.data.map((quote) => [quote.code, quote.close])) }
 }
 
-export type EtfSummary = EtfProfile & {
+export type EtfSummary = EtfProfile & TradingUnits & {
   close: number | null
   close_date: string | null
   distributions_window: { start: string; end: string }
@@ -217,9 +219,12 @@ export async function loadEtfSummaries(
     const close = latest?.closes.get(code) ?? null
     // Not in this market's list and not traded: leave it to the other market, or to "unresolved".
     if (!profile && close === null) continue
-    const paid = lookup?.(code, close)
+    const units = tradingUnits(code, asOf)
+    const paid = units.currency === 'TWD' ? lookup?.(code, close) : null
+    if (units.currency !== 'TWD') warnings.push(`${code}: distribution currency is unverified. Distributions and trailing yield withheld.`)
     results.set(code, {
       ...(profile ?? NO_PROFILE),
+      ...units,
       close,
       close_date: close === null ? null : asOf,
       distributions_window: { start: yearBefore(asOf), end: asOf },

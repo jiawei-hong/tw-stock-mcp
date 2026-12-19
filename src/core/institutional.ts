@@ -1,6 +1,7 @@
 import { cacheIfPastDay } from './disk-cache.js'
+import { checkFlowDate, flowCachePolicy, flowInteger } from './flow-report.js'
 import { requestJson } from './http.js'
-import { type Market, strictNumber } from './market.js'
+import type { Market } from './market.js'
 import { DailyCache } from './trading-day.js'
 
 /**
@@ -69,7 +70,7 @@ export function summaryUrl(date: string): string {
   return `https://www.twse.com.tw/rwd/zh/fund/BFI82U?${query}`
 }
 
-type Response = { stat?: unknown; date?: unknown; data?: unknown; tables?: { data?: unknown }[] }
+type Response = { stat?: unknown; date?: unknown; title?: unknown; data?: unknown; total?: unknown; tables?: { date?: unknown; title?: unknown; data?: unknown; totalCount?: unknown }[] }
 
 /** Data rows, or null when the exchange has nothing for that date (no trading, or not published yet). */
 function rowsOf(data: unknown): unknown[][] | null {
@@ -84,29 +85,41 @@ function rowsOf(data: unknown): unknown[][] | null {
   return rows.length ? (rows as unknown[][]) : null
 }
 
-const shares = (row: unknown[], index: number) => strictNumber(row[index]) ?? 0
+const shares = (row: unknown[], index: number) => flowInteger(row, index, 'institutional trading value')
 
-export function parseInstitutional(data: unknown, market: Market): InstitutionalRow[] | null {
+export function parseInstitutional(data: unknown, market: Market, date?: string): InstitutionalRow[] | null {
   const rows = rowsOf(data)
   if (!rows) return null
+  const response = data as Response
+  const table = response.tables?.[0]
+  checkFlowDate(market, 'institutional trading data', date, response.date, table?.date, response.title, table?.title)
+  const count = response.total ?? table?.totalCount
+  if ((date || count !== undefined) && count !== rows.length) {
+    throw new Error(`Incomplete ${market} institutional table for ${date ?? response.date}: received ${rows.length}, expected ${count ?? 'unknown'}`)
+  }
   const layout = LAYOUT[market]
-  return rows.flatMap((row) => {
-    if (!Array.isArray(row) || row.length <= layout.total) return []
-    const code = String(row[0]).trim().toUpperCase()
-    if (!code) return []
-    return [
-      {
-        code,
-        name: String(row[1]).trim(),
-        market,
-        foreign_net: layout.foreign.reduce((total, index) => total + shares(row, index), 0),
-        trust_net: shares(row, layout.trust),
-        dealer_net: shares(row, layout.dealer),
-        dealer_proprietary_net: shares(row, layout.proprietary),
-        dealer_hedge_net: shares(row, layout.hedge),
-        total_net: shares(row, layout.total),
-      },
-    ]
+  const seen = new Set<string>()
+  return rows.map((row) => {
+    if (!Array.isArray(row)) throw new Error('Invalid institutional row')
+    const code = String(row[0] ?? '').trim().toUpperCase()
+    if (!code || seen.has(code)) throw new Error(`Missing or duplicate institutional code: ${code}`)
+    seen.add(code)
+    const entry = {
+      code,
+      name: String(row[1] ?? '').trim(),
+      market,
+      foreign_net: layout.foreign.reduce((total, index) => total + shares(row, index), 0),
+      trust_net: shares(row, layout.trust),
+      dealer_net: shares(row, layout.dealer),
+      dealer_proprietary_net: shares(row, layout.proprietary),
+      dealer_hedge_net: shares(row, layout.hedge),
+      total_net: shares(row, layout.total),
+    }
+    if (entry.total_net !== entry.foreign_net + entry.trust_net + entry.dealer_net
+      || entry.dealer_net !== entry.dealer_proprietary_net + entry.dealer_hedge_net) {
+      throw new Error(`Conflicting institutional totals for ${code} on ${date ?? response.date}`)
+    }
+    return entry
   })
 }
 
@@ -123,18 +136,30 @@ const SUMMARY_LABELS: Record<string, keyof Omit<MarketSummary, 'market' | 'unit'
 export function parseSummary(data: unknown, date?: string): MarketSummary | null {
   const rows = rowsOf(data)
   if (!rows) return null
-  const answered = (data as Response).date
-  if (date && typeof answered === 'string' && answered !== date.replaceAll('-', '')) {
-    throw new Error(`TWSE answered with the summary for ${answered} instead of ${date}`)
-  }
+  const response = data as Response
+  const table = response.tables?.[0]
+  checkFlowDate('tse', 'the summary', date, response.date, table?.date, response.title, table?.title)
   const summary: Partial<MarketSummary> = { market: 'tse', unit: 'TWD' }
   for (const row of rows) {
-    const key = SUMMARY_LABELS[String(row[0]).trim()]
-    if (key) summary[key] = { buy: shares(row, 1), sell: shares(row, 2), net: shares(row, 3) }
+    if (!Array.isArray(row)) throw new Error('Invalid institutional summary row')
+    const label = String(row[0]).trim()
+    if (!Object.hasOwn(SUMMARY_LABELS, label)) throw new Error(`Unknown institutional summary category: ${label}`)
+    const key = SUMMARY_LABELS[label]
+    if (summary[key]) throw new Error(`Duplicate institutional summary category: ${label}`)
+    const flow = { buy: shares(row, 1), sell: shares(row, 2), net: shares(row, 3) }
+    if (flow.buy - flow.sell !== flow.net) throw new Error(`Conflicting institutional summary for ${row[0]}`)
+    summary[key] = flow
   }
   const complete = Object.values(SUMMARY_LABELS).every((key) => summary[key])
   if (!complete) throw new Error('Institutional summary is missing categories')
-  return summary as MarketSummary
+  const report = summary as MarketSummary
+  const components = [report.dealer_proprietary, report.dealer_hedge, report.trust, report.foreign]
+  for (const key of ['buy', 'sell', 'net'] as const) {
+    if (report.total[key] !== components.reduce((sum, row) => sum + row[key], 0)) {
+      throw new Error(`Institutional summary ${key} total conflicts with the four non-overlapping categories`)
+    }
+  }
+  return report
 }
 
 const cache = new DailyCache()
@@ -143,16 +168,24 @@ export function resetInstitutionalCache(): void {
   cache.clear()
 }
 
-export function loadInstitutional(date: string, market: Market, signal?: AbortSignal, onNetwork?: () => void) {
+export function loadInstitutional(date: string, market: Market, signal?: AbortSignal, onNetwork?: () => void, verify?: (row: InstitutionalRow) => boolean) {
   const url = institutionalUrl(date, market)
-  return cache.get(url, date, async () =>
-    parseInstitutional(await requestJson<unknown>(url, { signal, timeoutMs: 30_000, cache: cacheIfPastDay(date), onNetwork }), market)
-  )
+  const parse = (data: unknown) => parseInstitutional(data, market, date)
+  const retain = (rows: InstitutionalRow[] | null) => !verify || !rows || rows.every(verify)
+  const policy = flowCachePolicy(cacheIfPastDay(date), (data) => {
+    const rows = parse(data)
+    return retain(rows) ? rows : null
+  })
+  return cache.get(url, date, async () => {
+    const data = await requestJson<unknown>(url, { signal, timeoutMs: 30_000, cache: policy, onNetwork })
+    return parse(data)
+  }, retain)
 }
 
 export function loadSummary(date: string, signal?: AbortSignal) {
   const url = summaryUrl(date)
-  return cache.get(url, date, async () => parseSummary(await requestJson<unknown>(url, { signal, cache: cacheIfPastDay(date) }), date))
+  const parse = (data: unknown) => parseSummary(data, date)
+  return cache.get(url, date, async () => parse(await requestJson<unknown>(url, { signal, cache: flowCachePolicy(cacheIfPastDay(date), parse) })))
 }
 
 /** A run of net buying or net selling that ends on the newest day. */

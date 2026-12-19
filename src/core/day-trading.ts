@@ -1,5 +1,6 @@
 import { loadTpexDaily, loadTwseDaily } from './daily-quotes.js'
 import { cacheIfSettled } from './disk-cache.js'
+import { checkFlowDate, flowCachePolicy, flowInteger } from './flow-report.js'
 import { requestJson } from './http.js'
 import { type Market, strictNumber } from './market.js'
 import { DailyCache } from './trading-day.js'
@@ -80,11 +81,10 @@ export function dayTradingUrl(date: string, market: Market): string {
   return `https://www.twse.com.tw/rwd/zh/dayTrading/TWTB4U?${query}`
 }
 
-type Table = { fields?: unknown; data?: unknown }
+type Table = { fields?: unknown; data?: unknown; date?: unknown; total?: unknown; totalCount?: unknown }
 type Response = { stat?: unknown; date?: unknown; tables?: unknown }
 
 const NO_DATA = ['沒有符合條件', '大於可查詢最大日期', '大於今日']
-const EXCHANGE: Record<Market, string> = { tse: 'TWSE', otc: 'TPEx' }
 
 const fieldIndex = (table: Table, field: string) =>
   Array.isArray(table.fields) ? table.fields.findIndex((entry) => String(entry).trim() === field) : -1
@@ -104,30 +104,19 @@ function tablesOf(data: unknown, what: string): Table[] | null {
   return response.tables.filter((table): table is Table => !!table && typeof table === 'object')
 }
 
-/** Refuses an answer for another day instead of mislabelling it. */
-function checkDate(data: unknown, market: Market, what: string, date?: string) {
-  const answered = (data as Response).date
-  if (date && typeof answered === 'string' && answered !== date.replaceAll('-', '')) {
-    throw new Error(`${EXCHANGE[market]} answered with ${what} for ${answered} instead of ${date}`)
-  }
-}
-
 function parseRows(rows: unknown[], market: Market): DayTradeRow[] {
-  return rows.flatMap((row) => {
-    if (!Array.isArray(row) || row.length <= ROW.sell_amount) return []
-    const code = String(row[ROW.code]).trim().toUpperCase()
-    if (!/^[A-Z0-9]+$/.test(code)) return []
-    return [
-      {
-        code,
-        name: String(row[ROW.name]).trim(),
-        market,
-        volume: strictNumber(row[ROW.volume]) ?? 0,
-        buy_amount: strictNumber(row[ROW.buy_amount]) ?? 0,
-        sell_amount: strictNumber(row[ROW.sell_amount]) ?? 0,
-        sell_first_suspended: String(row[ROW.flag] ?? '').trim() !== '',
-      },
-    ]
+  return rows.map((row) => {
+    if (!Array.isArray(row)) throw new Error('Invalid day trading row')
+    const code = String(row[ROW.code] ?? '').trim().toUpperCase()
+    if (!/^[A-Z0-9]+$/.test(code)) throw new Error(`Invalid day trading code: ${code}`)
+    const volume = flowInteger(row, ROW.volume, 'day trading volume')
+    const buy_amount = flowInteger(row, ROW.buy_amount, 'day trading purchases')
+    const sell_amount = flowInteger(row, ROW.sell_amount, 'day trading sales')
+    if (volume < 0 || buy_amount < 0 || sell_amount < 0) throw new Error(`Negative day trading data for ${code}`)
+    return {
+      code, name: String(row[ROW.name]).trim(), market, volume, buy_amount, sell_amount,
+      sell_first_suspended: String(row[ROW.flag] ?? '').trim() !== '',
+    }
   })
 }
 
@@ -158,10 +147,14 @@ export function parseDayTrading(data: unknown, market: Market, date?: string): D
   if (!tables) return null
   const stocks = tables.find((table) => fieldIndex(table, ROWS_FIELD) >= 0)
   if (!stocks || !Array.isArray(stocks.data) || !stocks.data.length) return null
-  checkDate(data, market, 'day trading data', date)
+  const totals = tables.find((table) => fieldIndex(table, TOTALS_FIELD) >= 0)
+  checkFlowDate(market, 'day trading data', date, (data as Response).date, stocks.date)
+  if (totals) checkFlowDate(market, 'day trading totals', date, (data as Response).date, totals.date)
+  const count = stocks.total ?? stocks.totalCount
+  if (count !== undefined && count !== stocks.data.length) throw new Error('Incomplete day trading table')
   return {
     rows: parseRows(stocks.data, market),
-    totals: parseTotals(tables.find((table) => fieldIndex(table, TOTALS_FIELD) >= 0), market),
+    totals: parseTotals(totals, market),
   }
 }
 
@@ -174,8 +167,10 @@ export function resetDayTradingCache(): void {
 // Brokers can correct a day's figures until T+2, so only settled days go to the disk cache.
 export function loadDayTrading(date: string, market: Market, signal?: AbortSignal): Promise<DayTradeDay | null> {
   const url = dayTradingUrl(date, market)
+  const parse = (data: unknown) => parseDayTrading(data, market, date)
+  const policy = flowCachePolicy(cacheIfSettled(date), parse)
   return cache.get(url, date, async () =>
-    parseDayTrading(await requestJson<unknown>(url, { signal, timeoutMs: 30_000, cache: cacheIfSettled(date) }), market, date)
+    parse(await requestJson<unknown>(url, { signal, timeoutMs: 30_000, cache: policy }))
   )
 }
 
@@ -184,7 +179,7 @@ export function loadDayTrading(date: string, market: Market, signal?: AbortSigna
  * One full-market request per exchange, shared with the other end-of-day tools.
  */
 export async function loadVolumes(date: string, market: Market, signal?: AbortSignal): Promise<Map<string, number> | null> {
-  const quotes = market === 'tse' ? (await loadTwseDaily(date, signal))?.quotes : await loadTpexDaily(date, signal)
+  const quotes = market === 'tse' ? (await loadTwseDaily(date, signal, 'throw'))?.quotes : await loadTpexDaily(date, signal, 'throw')
   if (!quotes) return null
   return new Map(quotes.flatMap((quote) => (quote.volume === null ? [] : [[quote.code, quote.volume] as const])))
 }

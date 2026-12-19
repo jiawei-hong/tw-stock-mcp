@@ -1,5 +1,6 @@
 import { requestJson } from './http.js'
-import { compactDateToIso, type Market, MARKETS, taipeiToday } from './market.js'
+import { compactDateToIso, type Market, MARKETS, strictNumber, taipeiToday } from './market.js'
+import { type TradingUnits, tradingUnits } from './trading-units.js'
 
 // Ported from tw-stock-cli src/commands/stock/{api,url,quote-status}.ts. Keep behaviour in sync.
 
@@ -13,7 +14,9 @@ export type MisRow = {
   ex?: string // tse | otc
   n?: string // short name
   nf?: string // full name
-  z?: string // last trade price, "-" when no trade
+  z?: string
+  trade?: { z?: string; t?: string; d?: string; v?: number | string }
+  xf?: string
   y?: string // previous close (reference price)
   o?: string
   h?: string
@@ -36,16 +39,19 @@ export type QuoteStatus =
   | 'traded_today'
   | 'previous_session'
   | 'no_trade'
+  | 'unknown_trade'
   | 'unknown_date'
 
 export type PriceLevel = { price: number; volume: number }
 
-export type Quote = {
+export type Quote = TradingUnits & {
   code: string
   name: string
   full_name: string | null
   market: Market
+  session: 'regular' | 'odd_lot'
   price: number | null
+  price_source: 'z' | 'trade.z' | null
   previous_close: number | null
   change: number | null
   change_percent: number | null
@@ -59,6 +65,7 @@ export type Quote = {
   best_bids: PriceLevel[]
   best_asks: PriceLevel[]
   trade_date: string | null
+  quote_time: string | null
   trade_time: string | null
   status: QuoteStatus
 }
@@ -70,11 +77,9 @@ export type QuoteFetchResult = {
   warnings: string[]
 }
 
-function toNumber(value: string | undefined): number | null {
-  if (value === undefined) return null
-  const cleaned = value.replace(/,/g, '').trim()
-  if (!/^-?\d+(\.\d+)?$/.test(cleaned)) return null
-  return Number(cleaned)
+function tradePrice(value: string | undefined): number | null {
+  const number = strictNumber(value)
+  return number !== null && number > 0 ? number : null
 }
 
 function round(value: number, digits: number): number {
@@ -86,50 +91,82 @@ function levels(prices?: string, volumes?: string): PriceLevel[] {
   const priceList = (prices ?? '').split('_').filter(Boolean)
   const volumeList = (volumes ?? '').split('_').filter(Boolean)
   return priceList.flatMap((raw, index) => {
-    const price = toNumber(raw)
-    const volume = toNumber(volumeList[index])
+    const price = strictNumber(raw)
+    const volume = strictNumber(volumeList[index])
     return price === null || volume === null ? [] : [{ price, volume }]
   })
 }
 
-function quoteStatus(price: number | null, date: string | null, today: string): QuoteStatus {
-  if (price === null) return 'no_trade'
+function quoteStatus(price: number | null, volume: number | null, date: string | null, today: string): QuoteStatus {
+  if (price === null) return volume === 0 ? 'no_trade' : 'unknown_trade'
   if (!date || date > today) return 'unknown_date'
   return date === today ? 'traded_today' : 'previous_session'
 }
 
+function timeOf(value?: string): string | null {
+  return value && /^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(value) ? value : null
+}
+
+function lastRegularTrade(row: MisRow, date: string | null, quoteTime: string | null, now: Date) {
+  const trade = row.trade
+  const time = timeOf(trade?.t)
+  const price = tradePrice(trade?.z)
+  const volume = strictNumber(row.v)
+  if (!trade || !date || !time || !quoteTime || price === null || volume === null || volume <= 0) return null
+  if (time < '09:00:00' || time > '13:30:00' || time > quoteTime) return null
+  if (Date.parse(`${date}T${time}+08:00`) > now.getTime()) return null
+  if (trade.d !== undefined && trade.d !== row.d) return null
+  if (trade.v !== undefined) {
+    const size = Number(trade.v)
+    if (!Number.isInteger(size) || size <= 0 || size > volume) return null
+  }
+  const high = tradePrice(row.h)
+  const low = tradePrice(row.l)
+  if (!trade.d && (high === null || low === null)) return null
+  if ((high !== null && price > high) || (low !== null && price < low)) return null
+  return { price, time }
+}
+
 export function normaliseQuote(row: MisRow, oddLot: boolean, now = new Date()): Quote {
-  const price = toNumber(row.z)
-  const previousClose = toNumber(row.y)
+  const code = (row.c ?? '').toUpperCase()
+  const tradeDate = compactDateToIso(row.d)
+  const quoteTime = timeOf(row.t ?? row.tt)
+  const current = tradePrice(row.z)
+  const last = current === null && !oddLot ? lastRegularTrade(row, tradeDate, quoteTime, now) : null
+  const price = current ?? last?.price ?? null
+  const volume = strictNumber(row.v)
+  const limitUp = strictNumber(row.u)
+  const previousClose = strictNumber(row.y)
   const change =
     price !== null && previousClose !== null ? round(price - previousClose, 4) : null
   const changePercent =
     change !== null && previousClose ? round((change / previousClose) * 100, 2) : null
-  const tradeDate = compactDateToIso(row.d)
-  const time = row.tt ?? row.t
-  const tradeTime = time && /^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(time) ? time : null
 
   return {
-    code: (row.c ?? '').toUpperCase(),
+    code,
     name: row.n ?? '',
     full_name: row.nf || null,
     market: row.ex === 'otc' ? 'otc' : 'tse',
+    ...tradingUnits(code, tradeDate, row.xf),
+    session: oddLot ? 'odd_lot' : 'regular',
     price,
+    price_source: current !== null ? 'z' : last ? 'trade.z' : null,
     previous_close: previousClose,
     change,
     change_percent: changePercent,
-    open: toNumber(row.o),
-    high: toNumber(row.h),
-    low: toNumber(row.l),
-    limit_up: toNumber(row.u),
-    limit_down: toNumber(row.w),
-    volume: toNumber(row.v),
+    open: strictNumber(row.o),
+    high: strictNumber(row.h),
+    low: strictNumber(row.l),
+    limit_up: limitUp === 99999.95 ? null : limitUp,
+    limit_down: strictNumber(row.w),
+    volume,
     volume_unit: oddLot ? 'shares' : 'lots',
     best_bids: levels(row.b, row.g),
     best_asks: levels(row.a, row.f),
     trade_date: tradeDate,
-    trade_time: tradeTime,
-    status: quoteStatus(price, tradeDate, taipeiToday(now)),
+    quote_time: quoteTime,
+    trade_time: current !== null ? timeOf(row.tt ?? row.t) : last?.time ?? null,
+    status: quoteStatus(price, volume, tradeDate, taipeiToday(now)),
   }
 }
 

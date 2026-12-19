@@ -8,6 +8,7 @@ import {
   shiftMonth,
 } from '../core/revenue-history.js'
 import { type Tool, ToolError } from '../mcp/server.js'
+import { revenueGrowthSchema } from './revenue-growth-schema.js'
 import { describeUnresolved } from './shared.js'
 
 type Input = { symbols: string[]; market?: Market; months?: number; end_month?: string }
@@ -93,6 +94,7 @@ const monthSchema = {
     ytd_revenue: { ...nullableNumber, description: 'TWD, January to this month' },
     last_year_ytd_revenue: { ...nullableNumber, description: 'TWD' },
     ytd_yoy_percent: nullableNumber,
+    growth: revenueGrowthSchema,
     note: { type: ['string', 'null'], description: "The company's explanation of the change, when it gave one" },
   },
   required: ['month', 'revenue', 'yoy_percent'],
@@ -107,6 +109,7 @@ export const getRevenueHistoryTool: Tool<Input> = {
     'Companies report a month\'s revenue by the 10th of the next month, so the newest month can be missing for late filers early in the month (see missing_months). Default window: the 12 months up to last month. Data from 2016 onwards.',
     'All amounts are TWD (converted from the thousands MOPS publishes). Cost: one MOPS page per month and exchange, whatever the number of companies, so ask for several companies in one call. Long windows send progress notifications.',
     'For only the latest month with valuation and earnings, use get_fundamentals. ETFs have no revenue and are listed in unresolved.',
+    'Use growth.recomputed to compare against get_fundamentals at the same precision. MOPS publishes percentages to fewer places.',
   ].join(' '),
   inputSchema: {
     type: 'object',

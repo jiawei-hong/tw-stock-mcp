@@ -1,13 +1,12 @@
 import { ADR_DAYS, advanceDeclineRatio, countBreadth, statesByDay, type StockState } from '../core/breadth.js'
-import { type DailyQuote, loadTpexDaily, loadTwseDaily } from '../core/daily-quotes.js'
 import { loadSeries, monthsBetween } from '../core/history.js'
 import { INDEX_INFO, indexMonthly } from '../core/index-history.js'
-import { type Market, taipeiToday } from '../core/market.js'
+import type { Market } from '../core/market.js'
 import { loadIndustries } from '../core/profile.js'
 import { SPARE_DAYS } from '../core/technicals.js'
-import { findTradingDay, noTradingDataMessage } from '../core/trading-day.js'
-import { type Tool, ToolError } from '../mcp/server.js'
+import type { Tool } from '../mcp/server.js'
 import { loadMarketDays } from './market-days.js'
+import { findQuoteDay } from './quote-day.js'
 
 type Input = { market?: Market; date?: string; days?: number; include_240d?: boolean; by_industry?: boolean }
 
@@ -81,10 +80,11 @@ export const getMarketBreadthTool: Tool<Input> = {
             index_close: { type: ['number', 'null'] },
             ...countProperties,
             ad_line: { type: 'integer', description: 'Advancers minus decliners, added up from the first day returned. Only its direction means something, next to the index: an index that rises while it falls is carried by fewer stocks.' },
-            adr_10: { type: ['number', 'null'], description: `Advancers / decliners over the last ${ADR_DAYS} trading days; above 1 more stocks rose than fell` },
+            adr_10: { type: ['number', 'null'], description: `Advancers / decliners over the last ${ADR_DAYS} days with quotes on the requested exchanges. Null without enough daily changes or any decliners.` },
           },
         },
       },
+      classification: { type: 'array', items: { type: 'object' }, description: 'Per-exchange dataset and industry classification date.' },
       industries: {
         type: 'array',
         description: 'Only with by_industry: the latest day per industry, highest above_ma60_percent first. Same names on both exchanges are combined.',
@@ -99,30 +99,7 @@ export const getMarketBreadthTool: Tool<Input> = {
   async run({ market, date, days = DEFAULT_DAYS, include_240d = false, by_industry = false }, context) {
     const begun = performance.now()
     const { signal } = context
-    /** Days TWSE has published and TPEx has not: half a market would look like a change in breadth. */
-    const waiting: string[] = []
-    let found
-    try {
-      found = await findTradingDay(date, async (day): Promise<DailyQuote[] | null> => {
-        if (market === 'otc') return loadTpexDaily(day, signal)
-        const tse = (await loadTwseDaily(day, signal))?.quotes ?? null
-        if (!tse || market) return tse
-        const otc = await loadTpexDaily(day, signal)
-        if (otc) return [...tse, ...otc]
-        waiting.push(day)
-        return null
-      })
-    } catch (error) {
-      throw new ToolError(message(error))
-    }
-    if (found.date === null && waiting.length) {
-      const published = waiting[0] < taipeiToday() ? 'TPEx has no quotes for' : 'TPEx has not yet published quotes for'
-      throw new ToolError(`${published} ${waiting[0]}. Pass market "tse" for TWSE alone, or another date.`)
-    }
-    if (found.date === null) throw new ToolError(noTradingDataMessage('closing quotes', found.tried, '14:30-15:00'))
-    const { date: latest, data: quotes } = found
-    const notes: string[] = []
-    if (waiting.length) notes.push(`TPEx has not yet published quotes for ${waiting[0]}, so this is as of ${latest}. Pass market "tse" for TWSE alone.`)
+    const { date: latest, quotes, notes } = await findQuoteDay(date, market, signal)
 
     // Small loads that would otherwise start after the quotes, past the time those may take. They report failures and never reject.
     const index = market === 'otc' ? 'TPEX' : 'TAIEX'
@@ -132,7 +109,7 @@ export const getMarketBreadthTool: Tool<Input> = {
       (bars) => ({ closes: new Map(bars.map((bar) => [bar.date, bar.close])), failure: null }),
       (error: unknown) => ({ closes: new Map<string, number>(), failure: message(error) })
     )
-    const profiles = by_industry ? loadIndustries(market ? [market] : ['tse', 'otc'], signal) : null
+    const profiles = by_industry ? loadIndustries(market ? [market] : ['tse', 'otc'], signal, latest) : null
 
     // The 60-day channel needs 61 bars including today, using one of the spare days.
     // The ratio on the first day returned looks back ADR_DAYS days, which the averages' window always covers.
@@ -142,17 +119,23 @@ export const getMarketBreadthTool: Tool<Input> = {
     if (loaded.days.length < depth) notes.push(`Only ${loaded.days.length} trading days were found, so measures needing more are null or 0.`)
 
     // A day with one exchange only would look like a change in breadth, so it is not counted.
-    const counted = loaded.days.slice(0, days + ADR_DAYS - 1)
     const incomplete = new Set(loaded.missing.map(({ day }) => day))
-    const left = counted.filter((day) => incomplete.has(day.date)).map((day) => day.date)
+    const requested = Math.min(days, loaded.days.length)
+    let span = requested
+    for (let previous = 0; span < loaded.days.length && previous < ADR_DAYS; span++) {
+      if (!incomplete.has(loaded.days[span].date)) previous++
+    }
+    const left = loaded.days.slice(0, span).filter((day) => incomplete.has(day.date)).map((day) => day.date)
     if (left.length) {
       notes.push(`TPEx quotes for ${left.join(', ')} unavailable (${loaded.missing[0].reason}), so ${left.length > 1 ? 'those days are' : 'that day is'} left out of series, ad_line and adr_10, and the next day compares TPEx stocks with the last close before.`)
     }
     const older = loaded.missing.length - left.length
     if (older) notes.push(`TPEx quotes for ${older} earlier day${older > 1 ? 's' : ''} unavailable, so the averages, highs, lows and channels of TPEx stocks skip ${older > 1 ? 'them' : 'it'}.`)
-    const states = statesByDay(loaded.days, loaded.adjustments, counted.length).filter((day) => !incomplete.has(day.date))
-    const counts = states.map((day) => ({ date: day.date, ...countBreadth(day.states.values(), include_240d) }))
-    const firstDate = loaded.days[Math.min(days, loaded.days.length) - 1].date
+    const states = statesByDay(loaded.days, loaded.adjustments, span).filter((day) => !incomplete.has(day.date))
+    const firstDate = loaded.days[requested - 1].date
+    const gaps = new Set<string>()
+    const counts = states.map((day) => ({ date: day.date, ...countBreadth(day.states.values(), include_240d, day.date >= firstDate ? gaps : undefined) }))
+    if (gaps.size) notes.push(`Missing intraday prices exclude stocks from ${[...gaps].join(', ')}.`)
     const first = counts.findIndex((day) => day.date >= firstDate)
 
     const { closes, failure } = await indexCloses
@@ -161,12 +144,15 @@ export const getMarketBreadthTool: Tool<Input> = {
     let adLine = 0
     const series = counts.slice(first).map(({ date: day, ...count }, position) => {
       adLine += count.advancers - count.decliners
-      return { date: day, index_close: closes.get(day) ?? null, ...count, ad_line: adLine, adr_10: advanceDeclineRatio(counts, first + position) }
+      const end = first + position
+      const adr_10 = end < ADR_DAYS ? null : advanceDeclineRatio(counts, end)
+      return { date: day, index_close: closes.get(day) ?? null, ...count, ad_line: adLine, adr_10 }
     })
 
     const result = { date: latest, index, series, notes }
     if (!profiles) return result
-    const { industries: industryOf, failures } = await profiles
+    const { industries: industryOf, failures, warnings, coverage } = await profiles
+    notes.push(...warnings)
     for (const { market: entry, message: reason } of failures) notes.push(`${entry === 'tse' ? 'TWSE' : 'TPEx'} company profiles unavailable, so its stocks are missing from industries: ${reason}`)
     const groups = new Map<string, StockState[]>()
     let unknown = 0
@@ -179,6 +165,6 @@ export const getMarketBreadthTool: Tool<Input> = {
     const industries = [...groups]
       .map(([industry, members]) => ({ industry, ...countBreadth(members, include_240d) }))
       .sort((left, right) => (right.above_ma60_percent ?? -1) - (left.above_ma60_percent ?? -1))
-    return { ...result, industries }
+    return { ...result, industries, classification: coverage }
   },
 }

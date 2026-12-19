@@ -20,6 +20,7 @@ import { getStockOverviewTool } from './get-stock-overview.js'
 import { getTechnicalAnalysisTool } from './get-technical-analysis.js'
 import { screenStocksTool } from './screen-stocks.js'
 import { searchSecurityTool } from './search-security.js'
+import { withQuality } from './quality.js'
 
 /** Ordered roughly by how often an agent should reach for them. */
 export const tools = [
@@ -45,4 +46,4 @@ export const tools = [
   getFuturesPositioningTool,
   getSectorPerformanceTool,
   screenStocksTool,
-]
+].map(withQuality)

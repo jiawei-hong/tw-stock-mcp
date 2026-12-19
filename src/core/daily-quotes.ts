@@ -1,7 +1,9 @@
-import { cacheIfPastDay } from './disk-cache.js'
+import { type CachePolicy, cacheIfPastDay, isCompleteAnswer } from './disk-cache.js'
 import { requestJson } from './http.js'
+import { checkFlowDate } from './flow-report.js'
+import { classifySecurity } from './securities.js'
 import type { Market } from './market.js'
-import { compactDateToIso, strictNumber } from './market.js'
+import { compactDateToIso, marketDate, strictNumber } from './market.js'
 import { DailyCache } from './trading-day.js'
 
 /**
@@ -18,22 +20,23 @@ import { DailyCache } from './trading-day.js'
  * answer for any day other than the one asked for is rejected, never relabelled.
  */
 
-export type DailyQuote = {
+export type DailyActivity = {
   code: string
   name: string
   market: Market
   open: number | null
   high: number | null
   low: number | null
-  close: number
+  close: number | null
   change: number | null
   change_percent: number | null
   /** Shares */
   volume: number | null
-  /** TWD */
   turnover: number | null
   trades: number | null
 }
+
+export type DailyQuote = DailyActivity & { close: number }
 
 export type IndexClose = {
   name: string
@@ -52,8 +55,14 @@ export type Breadth = {
   not_comparable: number
 }
 
-export type TwseDaily = {
+type QuoteReport = {
+  activity: DailyActivity[]
   quotes: DailyQuote[]
+}
+
+export type TwseDaily = QuoteReport & {
+  endpoint?: string
+  fallback_reason?: 'peak_restriction' | null
   /** Price indices (價格指數). */
   indices: IndexClose[]
   /** Total return indices (報酬指數): the same indices with cash dividends reinvested. */
@@ -83,17 +92,23 @@ function percent(close: number, change: number | null): number | null {
   return previous > 0 ? round((change / previous) * 100) : null
 }
 
-type Table = { title?: unknown; fields?: unknown; data?: unknown }
-type Response = { stat?: unknown; tables?: unknown }
+type Table = { title?: unknown; fields?: unknown; data?: unknown; date?: unknown; totalCount?: unknown }
+type Response = { stat?: unknown; date?: unknown; tables?: unknown; type?: unknown; params?: { date?: unknown; type?: unknown } }
+
+export class InvalidQuoteReport extends Error {}
+class QuoteDateMismatch extends InvalidQuoteReport {}
+class PeakRestriction extends Error {}
+export type OnDateMismatch = 'skip' | 'throw'
 
 function tablesOf(data: unknown): Table[] | null {
-  if (!data || typeof data !== 'object') throw new Error('Invalid market data response')
+  if (!data || typeof data !== 'object') throw new InvalidQuoteReport('Invalid market data response')
   const response = data as Response
-  if (typeof response.stat === 'string' && response.stat.toLowerCase() !== 'ok') {
+  if (typeof response.stat !== 'string') throw new InvalidQuoteReport('Invalid market data status')
+  if (response.stat.toLowerCase() !== 'ok') {
     if (response.stat.includes('沒有符合條件')) return null
     throw new Error(`Market data unavailable: ${response.stat}`)
   }
-  if (!Array.isArray(response.tables)) throw new Error('Invalid market data tables')
+  if (!Array.isArray(response.tables)) throw new InvalidQuoteReport('Invalid market data tables')
   return response.tables as Table[]
 }
 
@@ -102,31 +117,155 @@ function rowsOf(table: Table | undefined): unknown[][] {
 }
 
 const findTable = (tables: Table[], title: string) =>
-  tables.find((table) => typeof table.title === 'string' && table.title.includes(title))
+  tables.find((table) => typeof table?.title === 'string' && table.title.includes(title))
 
-function parseBreadthCell(value: unknown): [number, number] {
-  const match = /^([\d,]+)(?:\(([\d,]+)\))?$/.exec(String(value ?? '').trim())
-  if (!match) return [0, 0]
-  return [Number(match[1].replaceAll(',', '')), Number((match[2] ?? '0').replaceAll(',', ''))]
+const QUOTE_FIELDS = {
+  tse: ['證券代號', '證券名稱', '成交股數', '成交筆數', '成交金額', '開盤價', '最高價', '最低價', '收盤價', '漲跌(+/-)', '漲跌價差'],
+  otc: ['代號', '名稱', '收盤', '漲跌', '開盤', '最高', '最低', '均價', '成交股數', '成交金額(元)', '成交筆數'],
 }
 
-export function parseTwseDaily(data: unknown): TwseDaily | null {
+function quoteTable(tables: Table[], market: Market): Table | undefined {
+  return market === 'tse' ? findTable(tables, '每日收盤行情') : tables[0]
+}
+
+function validLayout(table: Table, market: Market): boolean {
+  const { fields } = table
+  const expected = QUOTE_FIELDS[market]
+  if (!Array.isArray(fields) || !expected.every((name, i) => fields[i] === name)) return false
+  return rowsOf(table).every((row) => Array.isArray(row) && row.length >= expected.length)
+}
+
+function duplicateCode(rows: unknown[][]): string | undefined {
+  const seen = new Set<string>()
+  for (const row of rows) {
+    const code = String(row[0] ?? '').trim()
+    if (!code) continue
+    if (seen.has(code)) return code
+    seen.add(code)
+  }
+}
+
+function quoteRows(data: unknown, tables: Table[], market: Market, date: string | undefined, onMismatch: OnDateMismatch): unknown[][] | null {
+  const exchange = market === 'tse' ? 'TWSE' : 'TPEx'
+  const table = quoteTable(tables, market)
+  if (!Array.isArray(table?.data)) throw new InvalidQuoteReport(`${exchange} daily quotes table is missing or invalid`)
+  const rows = rowsOf(table)
+  if (date !== undefined) {
+    const rawDate = (data as Response).date
+    if (!rows.length && !rawDate) return null
+    const answered = compactDateToIso(String(rawDate ?? ''))
+    if (!answered) throw new InvalidQuoteReport(`${exchange} daily quotes response has no date, so its day cannot be checked`)
+    if (answered !== date || (table.date != null && marketDate(table.date) !== date)) {
+      if (onMismatch === 'skip') return null
+      throw new QuoteDateMismatch(`${exchange} daily quotes requested for ${date} returned ${answered !== date ? answered : table.date}. Retry later.`)
+    }
+    checkFlowDate(market, 'closing quotes', date, rawDate, undefined, table.title)
+  }
+  if (table.totalCount != null && Number(table.totalCount) !== rows.length) throw new InvalidQuoteReport(`Incomplete ${exchange} daily quotes for ${date}`)
+  if (!rows.length) return null
+  if (!validLayout(table, market)) throw new InvalidQuoteReport(`Unexpected ${exchange} daily quotes columns for ${date ?? 'undated report'}`)
+  const duplicate = duplicateCode(rows)
+  if (duplicate) throw new InvalidQuoteReport(`Duplicate ${exchange} daily quote for ${duplicate} on ${date ?? 'undated report'}`)
+  return rows
+}
+
+type ActivityCheck = (rows: DailyActivity[]) => void
+
+function requireWarrants(market: Market, date: string): ActivityCheck {
+  const prefix = market === 'tse' ? '0' : '7'
+  return (rows) => {
+    if (rows.length && !rows.some(({ code, close }) => close !== null && code.startsWith(prefix) && classifySecurity(code, date) === 'warrant')) {
+      throw new InvalidQuoteReport(`${market === 'tse' ? 'TWSE' : 'TPEx'} has no verified warrant quotes on ${date}`)
+    }
+  }
+}
+
+function verifyFullTable(data: Response, date: string) {
+  const table = Array.isArray(data.tables) && quoteTable(data.tables, 'tse')
+  if ([data.type, data.params?.type].some((type) => type != null && type !== 'ALL') ||
+    data.params?.date != null && marketDate(data.params.date) !== date ||
+    table && /不含權證|不含認購|排除權證|ALLBUT0999/.test(String(table.title))) {
+    throw new InvalidQuoteReport(`Expected TWSE ALL warrant report on ${date}`)
+  }
+}
+
+export function dailyQuotePolicy(market: Market, date: string, check?: ActivityCheck, full = false): CachePolicy | undefined {
+  if (!cacheIfPastDay(date)) return undefined
+  return {
+    mode: 'immutable',
+    date,
+    complete(data) {
+      if (!isCompleteAnswer(data, { date })) return false
+      try {
+        const tables = tablesOf(data)
+        if (full) verifyFullTable(data as Response, date)
+        const rows = tables && quoteRows(data, tables, market, date, 'throw')
+        if (!rows) return false
+        if (check) check(parseTradingRows(rows, market).activity)
+        const close = market === 'tse' ? 8 : 2
+        return rows.some((row) => String(row[0] ?? '').trim() && (strictNumber(row[close]) ?? 0) > 0)
+      } catch {
+        return false
+      }
+    },
+  }
+}
+
+function count(value: unknown): number | null {
+  const parsed = strictNumber(value)
+  return parsed !== null && Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null
+}
+
+function parseBreadth(rows: unknown[][]): Breadth | null {
+  const cell = (label: string) => rows.find((row) => String(row[0]).startsWith(label))?.[2]
+  const movement = (label: string) => {
+    const match = /^([\d,]+)\(([\d,]+)\)$/.exec(String(cell(label) ?? '').trim())
+    if (!match) return null
+    const total = count(match[1])
+    const limit = count(match[2])
+    return total !== null && limit !== null && limit <= total ? { total, limit } : null
+  }
+  const up = movement('上漲')
+  const down = movement('下跌')
+  const unchanged = count(cell('持平'))
+  const no_trade = count(cell('未成交'))
+  const not_comparable = count(cell('無比價'))
+  if (!up || !down || unchanged === null || no_trade === null || not_comparable === null) return null
+  return {
+    advancing: up.total, advancing_limit_up: up.limit,
+    declining: down.total, declining_limit_down: down.limit,
+    unchanged, no_trade, not_comparable,
+  }
+}
+
+function parseTradingRows(rows: unknown[][], market: Market): QuoteReport {
+  const twse = market === 'tse'
+  const activity: DailyActivity[] = []
+  for (const row of rows) {
+    const code = String(row[0] ?? '').trim()
+    if (!code) continue
+    const price = strictNumber(row[twse ? 8 : 2])
+    const close = price !== null && price > 0 ? price : null
+    const change = close === null ? null : twse ? signedChange(row[9], row[10]) : strictNumber(row[3])
+    const open = twse ? 5 : 4
+    const amount = strictNumber(row[twse ? 4 : 9])
+    activity.push({
+      code, name: String(row[1] ?? '').trim(), market,
+      open: strictNumber(row[open]), high: strictNumber(row[open + 1]), low: strictNumber(row[open + 2]),
+      close, change, change_percent: close === null ? null : percent(close, change),
+      volume: count(row[twse ? 2 : 8]),
+      turnover: amount !== null && amount >= 0 && amount <= Number.MAX_SAFE_INTEGER ? amount : null,
+      trades: count(row[twse ? 3 : 10]),
+    })
+  }
+  return { activity, quotes: activity.filter((row): row is DailyQuote => row.close !== null) }
+}
+
+function parseTwseReport(data: unknown, date?: string, onMismatch: OnDateMismatch = 'skip'): TwseDaily | null {
   const tables = tablesOf(data)
   if (!tables) return null
-
-  const quotes = rowsOf(findTable(tables, '每日收盤行情')).flatMap((row): DailyQuote[] => {
-    const code = String(row[0] ?? '').trim()
-    const close = strictNumber(row[8])
-    if (!code || close === null || close <= 0) return []
-    const change = signedChange(row[9], row[10])
-    return [{
-      code, name: String(row[1] ?? '').trim(), market: 'tse',
-      open: strictNumber(row[5]), high: strictNumber(row[6]), low: strictNumber(row[7]), close,
-      change, change_percent: percent(close, change),
-      volume: strictNumber(row[2]), turnover: strictNumber(row[4]), trades: strictNumber(row[3]),
-    }]
-  })
-  if (!quotes.length) return null
+  const rows = quoteRows(data, tables, 'tse', date, onMismatch)
+  if (!rows) return null
 
   const indexCloses = (table: Table | undefined) =>
     rowsOf(table).flatMap((row): IndexClose[] => {
@@ -140,57 +279,43 @@ export function parseTwseDaily(data: unknown): TwseDaily | null {
   // "報酬指數(臺灣證券交易所)" has the same columns (checked 2026-12-11).
   const returnIndices = indexCloses(findTable(tables, '報酬指數(臺灣證券交易所)'))
 
-  const turnover = rowsOf(findTable(tables, '大盤統計資訊')).map((row) => ({
-    category: String(row[0]).trim(),
-    turnover: strictNumber(row[1]) ?? 0,
-    volume: strictNumber(row[2]) ?? 0,
-    trades: strictNumber(row[3]) ?? 0,
-  }))
+  const turnover = rowsOf(findTable(tables, '大盤統計資訊')).flatMap((row) => {
+    const amount = count(row[1])
+    const volume = count(row[2])
+    const trades = count(row[3])
+    if (amount === null || volume === null || trades === null) return []
+    return [{ category: String(row[0]).trim(), turnover: amount, volume, trades }]
+  })
+  const breadth = parseBreadth(rowsOf(findTable(tables, '漲跌證券數合計')))
 
-  const breadthRows = rowsOf(findTable(tables, '漲跌證券數合計'))
-  const cell = (label: string) => parseBreadthCell(breadthRows.find((row) => String(row[0]).startsWith(label))?.[2])
-  const breadth = breadthRows.length
-    ? {
-        advancing: cell('上漲')[0], advancing_limit_up: cell('上漲')[1],
-        declining: cell('下跌')[0], declining_limit_down: cell('下跌')[1],
-        unchanged: cell('持平')[0], no_trade: cell('未成交')[0], not_comparable: cell('無比價')[0],
-      }
-    : null
-
-  return { quotes, indices, returnIndices, turnover, breadth }
+  return { ...parseTradingRows(rows, 'tse'), indices, returnIndices, turnover, breadth }
 }
 
-/**
- * With `date` (YYYY-MM-DD), rows the exchange says are for another day give
- * null, so a trading-day walk moves on instead of mislabelling them.
- */
-export function parseTpexDaily(data: unknown, date?: string): DailyQuote[] | null {
+export function parseTwseDaily(data: unknown, date?: string, onMismatch: OnDateMismatch = 'skip') {
+  const report = parseTwseReport(data, date, onMismatch)
+  return report?.quotes.length ? report : null
+}
+
+function parseTpexReport(data: unknown, date?: string, onMismatch: OnDateMismatch = 'skip') {
   const tables = tablesOf(data)
   if (!tables) return null
-  const rows = rowsOf(tables[0])
-  if (!rows.length) return null
-  if (date !== undefined) {
-    const answered = compactDateToIso(String((data as { date?: unknown }).date ?? ''))
-    if (!answered) throw new Error('TPEx daily quotes response has no date, so its day cannot be checked')
-    if (answered !== date) return null
+  const rows = quoteRows(data, tables, 'otc', date, onMismatch)
+  if (!rows) {
+    const table = quoteTable(tables, 'otc')
+    const sameDay = date && compactDateToIso(String((data as Response).date)) === date
+    if (sameDay && table && !rowsOf(table).length && validLayout(table, 'otc')) return { activity: [], quotes: [] }
+    return null
   }
-  const quotes = rows.flatMap((row): DailyQuote[] => {
-    const code = String(row[0] ?? '').trim()
-    const close = strictNumber(row[2])
-    if (!code || close === null || close <= 0) return []
-    const change = strictNumber(row[3])
-    return [{
-      code, name: String(row[1] ?? '').trim(), market: 'otc',
-      open: strictNumber(row[4]), high: strictNumber(row[5]), low: strictNumber(row[6]), close,
-      change, change_percent: percent(close, change),
-      volume: strictNumber(row[8]), turnover: strictNumber(row[9]), trades: strictNumber(row[10]),
-    }]
-  })
-  return quotes.length ? quotes : null
+  return parseTradingRows(rows, 'otc')
 }
 
-export function twseDailyUrl(date: string): string {
-  const query = new URLSearchParams({ date: date.replaceAll('-', ''), type: 'ALLBUT0999', response: 'json' })
+export function parseTpexDaily(data: unknown, date?: string, onMismatch: OnDateMismatch = 'skip') {
+  const report = parseTpexReport(data, date, onMismatch)
+  return report?.quotes.length ? report.quotes : null
+}
+
+export function twseDailyUrl(date: string, warrants = false): string {
+  const query = new URLSearchParams({ date: date.replaceAll('-', ''), type: warrants ? 'ALL' : 'ALLBUT0999', response: 'json' })
   return `https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?${query}`
 }
 
@@ -205,14 +330,80 @@ export function resetDailyQuotesCache(): void {
   cache.clear()
 }
 
-export function loadTwseDaily(date: string, signal?: AbortSignal): Promise<TwseDaily | null> {
-  const url = twseDailyUrl(date)
-  return cache.get(url, date, async () => parseTwseDaily(await requestJson<unknown>(url, { signal, timeoutMs: 30_000, cache: cacheIfPastDay(date) })))
+export async function handleDateMismatch<T>(work: Promise<T>, onMismatch: OnDateMismatch): Promise<T | null> {
+  try {
+    return await work
+  } catch (error) {
+    if (onMismatch === 'skip' && error instanceof QuoteDateMismatch) return null
+    throw error
+  }
 }
 
-export function loadTpexDaily(date: string, signal?: AbortSignal): Promise<DailyQuote[] | null> {
+function retainCheckedReport(check?: ActivityCheck) {
+  return (report: QuoteReport | null) => {
+    if (!check) return true
+    if (!report?.activity.length) return false
+    check(report.activity)
+    return true
+  }
+}
+
+async function loadTwseReport(date: string, signal?: AbortSignal, onMismatch: OnDateMismatch = 'skip', warrants = false, check?: ActivityCheck): Promise<TwseDaily | null> {
+  const primary = twseDailyUrl(date, warrants)
+  const validate = warrants ? requireWarrants('tse', date) : check
+  const load = (url: string) => cache.get<TwseDaily | null>(url, date, async () => {
+    const data = await requestJson<Response>(url, {
+      signal, timeoutMs: 30_000, cache: dailyQuotePolicy('tse', date, validate, warrants),
+      ...(url !== primary && { maxRetries: 0 }),
+    })
+    if (warrants && typeof data?.stat === 'string' &&
+      /尖峰|13[:：]30.*13[:：]45/.test(data.stat) && /暫停|停止|不提供|限制/.test(data.stat)) {
+      throw new PeakRestriction(data.stat)
+    }
+    const report = parseTwseReport(data, date, 'throw')
+    if (!warrants || !report) return report
+    verifyFullTable(data, date)
+    return { ...report, endpoint: new URL(url).pathname, fallback_reason: url === primary ? null : 'peak_restriction' }
+  }, retainCheckedReport(validate))
+  try {
+    return await handleDateMismatch(load(primary), onMismatch)
+  } catch (error) {
+    if (!(error instanceof PeakRestriction)) throw error
+    const alternate = `https://www.twse.com.tw/exchangeReport/MI_INDEX?response=json&date=${date.replaceAll('-', '')}&type=ALL`
+    try {
+      const report = await load(alternate)
+      if (!report?.quotes.length) throw new Error('No matching quotes')
+      return report
+    } catch (failure) {
+      signal?.throwIfAborted()
+      throw new InvalidQuoteReport(`TWSE ALL for ${date} unavailable during peak restriction. exchangeReport/MI_INDEX: ${failure instanceof Error ? failure.message : failure}`)
+    }
+  }
+}
+
+function loadTpexReport(date: string, signal?: AbortSignal, onMismatch: OnDateMismatch = 'skip', check?: ActivityCheck) {
   const url = tpexDailyUrl(date)
-  return cache.get(url, date, async () =>
-    parseTpexDaily(await requestJson<unknown>(url, { signal, timeoutMs: 30_000, cache: cacheIfPastDay(date) }), date)
+  const report = cache.get(url, date, async () =>
+    parseTpexReport(await requestJson<unknown>(url, { signal, timeoutMs: 30_000, cache: dailyQuotePolicy('otc', date, check) }), date, 'throw'),
+    retainCheckedReport(check)
   )
+  return handleDateMismatch(report, onMismatch)
+}
+
+export async function loadTwseDaily(date: string, signal?: AbortSignal, onMismatch: OnDateMismatch = 'skip', warrants = false) {
+  const report = await loadTwseReport(date, signal, onMismatch, warrants)
+  return report?.quotes.length ? report : null
+}
+
+export async function loadTpexDaily(date: string, signal?: AbortSignal, onMismatch: OnDateMismatch = 'skip', warrants = false) {
+  const report = await loadTpexReport(date, signal, onMismatch, warrants ? requireWarrants('otc', date) : undefined)
+  return report?.quotes.length ? report.quotes : null
+}
+
+export async function loadDailyActivity(date: string, market: Market, signal?: AbortSignal, includeEmpty = false, check?: ActivityCheck) {
+  const report = market === 'tse'
+    ? await loadTwseReport(date, signal, 'throw', false, check)
+    : await loadTpexReport(date, signal, 'throw', check)
+  const rows = report?.activity
+  return rows && (includeEmpty || rows.length > 0) ? rows : null
 }

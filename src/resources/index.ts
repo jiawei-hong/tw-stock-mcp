@@ -27,14 +27,15 @@ const holidayCalendar: Resource = {
       from: days[0]?.date ?? null,
       to: days.at(-1)?.date ?? null,
       notes: [
-        'Weekends are not listed; every listed date with market_open false is a closure.',
+        'This is a list of calendar exceptions. market_open false includes settlement-only days. A null value means trading status is unknown.',
         'market_open true marks a trading day named in the calendar, such as the first or last trading day around the Lunar New Year break.',
       ],
       days: days.map((event) => ({
         date: event.date,
         name: event.name,
         description: event.details.description ?? null,
-        market_open: event.details.market_open === true,
+        market_open: event.details.market_open,
+        trading_status: event.details.trading_status,
       })),
     })
   },

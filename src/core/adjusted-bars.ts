@@ -2,6 +2,7 @@ import { adjustPrices, isShareChange, type PriceAdjustment } from './adjust.js'
 import { loadExDividendYears } from './dividends.js'
 import type { DailyBar } from './history.js'
 import type { Market } from './market.js'
+import { listedMarket } from './listings.js'
 import { laterChangeNote, loadShareChanges, type ShareChange, shareChangeFailureNote, shareChangeNote } from './share-changes.js'
 
 /** One security's daily bars on one price basis, and what was done to get there. */
@@ -34,9 +35,13 @@ export async function adjustDaily(
     failures[key] = error instanceof Error ? error.message : String(error)
     return null
   }
+  const markets = [...new Set([listedMarket(code, first, market), listedMarket(code, last, market)])]
+  const collect = async <T extends { date: string }>(load: (entry: Market) => Promise<Map<string, T[]>>) =>
+    (await Promise.all(markets.map(async (entry) => ((await load(entry)).get(code) ?? [])
+      .filter((event) => listedMarket(code, event.date, market) === entry)))).flat()
   const [changes, events] = await Promise.all([
-    loadShareChanges(market, first, signal).then((all) => all.get(code) ?? [], failed('shares')),
-    dividends ? loadExDividendYears(market, first, last, signal).then((all) => all.get(code) ?? [], failed('dividends')) : null,
+    collect((entry) => loadShareChanges(entry, first, signal)).catch(failed('shares')),
+    dividends ? collect((entry) => loadExDividendYears(entry, first, last, signal)).catch(failed('dividends')) : null,
   ])
   return {
     ...adjustPrices(daily, events ?? [], changes ?? []),

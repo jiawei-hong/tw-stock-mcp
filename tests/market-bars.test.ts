@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { loadTwseDaily, resetDailyQuotesCache } from '../src/core/daily-quotes.js'
 import { CACHE_DIR_ENV, resetDiskCache } from '../src/core/disk-cache.js'
 import { loadDayBars, resetMarketBarsCache } from '../src/core/market-bars.js'
-import { stubFetch } from './fixtures.js'
+import { quoteFields, stubFetch } from './fixtures.js'
 
 describe('loadDayBars', () => {
   // MI_INDEX quotes: volume 2, high 6, low 7, close 8.
@@ -13,7 +13,7 @@ describe('loadDayBars', () => {
   const market = {
     'www.twse.com.tw': (url: URL) =>
       url.searchParams.get('date') === '20261113'
-        ? { stat: 'OK', date: '20261113', tables: [{ title: '每日收盤行情(全部)', data: [quote('2330', '11.00', '9.00', '10.00'), quote('030156', '2.00', '1.00', '1.50')] }] }
+        ? { stat: 'OK', date: '20261113', tables: [{ fields: quoteFields.tse, title: '每日收盤行情(全部)', data: [quote('2330', '11.00', '9.00', '10.00'), quote('030156', '2.00', '1.00', '1.50')] }] }
         : { stat: '很抱歉，沒有符合條件的資料!' },
   }
   const bars = new Map([['2330', { close: 10, high: 11, low: 9, volume: 1000 }]])
@@ -53,12 +53,18 @@ describe('loadDayBars', () => {
     expect(calls).toHaveLength(1)
   })
 
-  it('does not keep a report for another day on disk', async () => {
-    const { calls } = stubFetch({ 'www.twse.com.tw': () => market['www.twse.com.tw'](new URL('https://x/?date=20261113')) })
-    await loadDayBars('tse', '2026-11-12')
+  it('discards wrong-day data before returning it or reusing it from either cache', async () => {
+    const friday = market['www.twse.com.tw'](new URL('https://x/?date=20261113'))
+    let date = '20261113'
+    const { calls } = stubFetch({ 'www.twse.com.tw': () => ({ ...friday, date }) })
+    expect(await loadDayBars('tse', '2026-11-12')).toBeNull()
     restart()
-    await loadDayBars('tse', '2026-11-12')
-    expect(calls).toHaveLength(2)
+    expect(await loadTwseDaily('2026-11-12')).toBeNull()
+    date = '20261112'
+    expect(await loadTwseDaily('2026-11-12')).toMatchObject({ quotes: [{ code: '2330' }, { code: '030156' }] })
+    restart()
+    expect(await loadDayBars('tse', '2026-11-12')).toEqual(bars)
+    expect(calls).toHaveLength(3)
   })
 
   it('does not keep a day without trading on disk', async () => {

@@ -1,14 +1,17 @@
+import { tradingUnitProperties } from '../core/trading-units.js'
+
 /** Output schema of core/etf-funds.ts EtfSummary, shared by the tools that return it. */
 export const etfSchema = {
   type: ['object', 'null'],
   description: 'ETFs only: what the fund is and what it has paid out',
   properties: {
+    ...tradingUnitProperties,
     fund_name: { type: ['string', 'null'], description: 'Full fund name for TWSE funds, short name for TPEx funds' },
     fund_type: { type: ['string', 'null'], description: 'Fund type (TWSE) or exchange category (TPEx), as published' },
     tracked_index: { type: ['string', 'null'], description: 'TWSE funds only; null for actively managed funds and TPEx funds' },
     benchmark: { type: ['string', 'null'], description: 'Performance benchmark of an actively managed TWSE fund' },
     listing_date: { type: ['string', 'null'], description: 'YYYY-MM-DD' },
-    close: { type: ['number', 'null'], description: 'Latest closing price, TWD; the yield is measured against it' },
+    close: { type: ['number', 'null'], description: 'Latest close in the trading currency' },
     close_date: { type: ['string', 'null'] },
     distributions_window: {
       type: 'object',

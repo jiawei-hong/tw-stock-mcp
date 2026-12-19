@@ -1,13 +1,14 @@
 import { isShareChange } from '../core/adjust.js'
 import { adjustDaily, adjustmentNotes } from '../core/adjusted-bars.js'
-import { type DailyBar, dateWindow, loadSeries, type MonthlySource, type OnStep, stockMonthly } from '../core/history.js'
+import { type DailyBar, dateWindow, historySource, loadSeries, type MonthlySource, type OnStep, tpexHistoryNote } from '../core/history.js'
 import { INDEX_INFO, indexMonthly } from '../core/index-history.js'
 import { type Market, taipeiToday } from '../core/market.js'
 import { monthsBefore } from '../core/price-returns.js'
-import { resolveSecurity } from '../core/resolve.js'
+import { resolveHistory } from '../core/listings.js'
+import { tradingUnits, tradingUnitProperties } from '../core/trading-units.js'
 import { ALIGNMENT_PERIODS, analyseDaily, analyseWeekly, relativeStrength, strengthDates } from '../core/technical-analysis.js'
 import { type Tool, ToolError } from '../mcp/server.js'
-import { endInput } from './get-history.js'
+import { endInput, listingNamesSchema, recoveredSessionsSchema } from './get-history.js'
 import { describeUnresolved } from './shared.js'
 import { technicalProperties } from './technical-metrics-schema.js'
 
@@ -57,7 +58,7 @@ const momentumProperties = {
   },
   macd: {
     type: 'object',
-    description: 'MACD(12, 26, 9) in TWD: macd is DIF, signal is the 9-bar EMA (MACD or DEA in Taiwanese charts), histogram is OSC',
+    description: 'MACD(12, 26, 9) in the trading currency. macd is DIF, signal is the 9-bar EMA (MACD or DEA in Taiwanese charts), histogram is OSC',
     properties: {
       macd: nullableNumber,
       signal: nullableNumber,
@@ -97,7 +98,16 @@ export const getTechnicalAnalysisTool: Tool<Input> = {
       name: { type: ['string', 'null'] },
       market: { type: 'string', enum: ['tse', 'otc'] },
       date: { type: 'string', description: 'Trading date analysed' },
-      close: { type: 'number', description: 'TWD' },
+      ...tradingUnitProperties,
+      markets: { type: 'array', items: { type: 'string' } },
+      transfer: { type: 'object' },
+      listing_names: listingNamesSchema,
+      recovered_sessions: recoveredSessionsSchema,
+      partial_history: { type: 'boolean' },
+      samples: { type: 'integer', description: 'Daily closes through date used for technical analysis.' },
+      turnover: { ...nullableNumber, description: 'Last trading day amount in trading currency. TPEx rounds to thousands.' },
+      precision: { type: 'string', enum: ['daily', 'rounded'] },
+      close: { type: 'number', description: 'Trading currency, usually TWD' },
       change_percent: { ...nullableNumber, description: 'Versus the previous close, on the same price basis' },
       adjusted: { type: 'boolean', description: 'Whether prices are dividend-adjusted (false if the ex-dividend table was unavailable; notes says why)' },
       daily: {
@@ -110,7 +120,7 @@ export const getTechnicalAnalysisTool: Tool<Input> = {
               type: 'object',
               properties: {
                 period: { type: 'integer', description: 'Trading days' },
-                value: { ...nullableNumber, description: 'Simple moving average of closes, TWD' },
+                value: { ...nullableNumber, description: 'Simple moving average of closes in the trading currency' },
                 bias_percent: { ...nullableNumber, description: '乖離率: (close - average) / average x 100' },
                 direction: { type: ['string', 'null'], enum: ['up', 'down', 'flat', null], description: 'The average against its value the trading day before' },
               },
@@ -130,7 +140,7 @@ export const getTechnicalAnalysisTool: Tool<Input> = {
           },
           bollinger: {
             type: 'object',
-            description: 'Bollinger Bands(20, 2), TWD',
+            description: 'Bollinger Bands(20, 2) in the trading currency',
             properties: {
               upper: nullableNumber,
               middle: nullableNumber,
@@ -142,7 +152,7 @@ export const getTechnicalAnalysisTool: Tool<Input> = {
           atr: {
             type: 'object',
             description: 'Average true range (14, Wilder): the usual size of a day\'s move',
-            properties: { value: { ...nullableNumber, description: 'TWD' }, percent: { ...nullableNumber, description: 'Of the close' } },
+            properties: { value: { ...nullableNumber, description: 'Trading currency' }, percent: { ...nullableNumber, description: 'Of the close' } },
           },
           volume: {
             type: 'object',
@@ -157,7 +167,7 @@ export const getTechnicalAnalysisTool: Tool<Input> = {
           },
           levels: {
             type: 'array',
-            description: 'Highest high and lowest low of the last 20, 60 and 240 trading days (about a year), the latest day included. A window longer than the trading history is left out.',
+            description: 'Highest high and lowest low of the last 20, 60 and 240 trading days (about a year), the latest day included. Windows without a full set of highs and lows are left out.',
             items: {
               type: 'object',
               properties: {
@@ -218,17 +228,22 @@ export const getTechnicalAnalysisTool: Tool<Input> = {
     }
     if (end > window.end) throw new ToolError(`date ${end} is in the future; today is ${window.end} in Taipei. Omit date for the latest close.`)
 
-    const resolution = await resolveSecurity(input.symbol, input.market)
+    const resolution = await resolveHistory(input.symbol, input.market, end)
     if (!resolution.ok) throw new ToolError(describeUnresolved(input.symbol, resolution))
     const onStep = progress && ((done: number, total: number) => progress(done, total, `Loaded ${done} of ${total} months`))
     // Directory unavailable: probe TWSE first, then TPEx.
     let market: Market = resolution.market ?? 'tse'
+    let listing = historySource(resolution.code, market, window, input.market)
     let loaded: DailyBar[] = []
     for (const candidate of resolution.market ? [resolution.market] : (['tse', 'otc'] as const)) {
       market = candidate
-      loaded = (await loadRecent(stockMonthly(resolution.code, candidate), window.months, signal, onStep)).filter((bar) => bar.date <= end)
+      listing = historySource(resolution.code, candidate, window, input.market)
+      loaded = (await loadRecent(listing.source, window.months, signal, onStep)).filter((bar) => bar.date <= end)
       if (loaded.length) break
     }
+    if (listing.source.verify) loaded = await listing.source.verify(loaded, signal)
+    const { gaps, warmupGaps, ...coverage } = listing.coverage(loaded, false)
+    if (gaps.size || warmupGaps.size) throw new ToolError(`Partial history for ${resolution.code}: ${[...gaps, ...warmupGaps].join('. ')}. Technical readings withheld.`)
     if (!loaded.length) {
       throw new ToolError(`No trading days for ${resolution.code} in the two months up to ${end}. It may not have been listed yet, or may be suspended; try another date.`)
     }
@@ -237,8 +252,13 @@ export const getTechnicalAnalysisTool: Tool<Input> = {
     const last = bars.at(-1)!
     const previous = bars.at(-2)
     const notes: string[] = []
+    if (coverage.partial_history) notes.push(`History restricted to ${market} across a transfer. Earlier readings are unavailable.`)
+    if (coverage.recovered_sessions) notes.push('Recovered sessions use full-day exchange volume and turnover. See recovered_sessions.')
     if (input.date !== undefined && last.date !== input.date) notes.push(`${input.date} has no trades; this is as of ${last.date}.`)
     notes.push(...adjustmentNotes(basis))
+    if (coverage.markets.includes('otc')) notes.push(tpexHistoryNote(resolution.code, last.date))
+    const gap = bars.filter((bar) => bar.high === null || bar.low === null).at(-1)
+    if (gap) notes.push(`Missing intraday high or low, most recently on ${gap.date}. Incomplete levels are omitted. KD, ATR and DMI restart after each gap.`)
 
     const benchmark = basis.dividendAdjusted ? 'TAIEX_TR' : 'TAIEX'
     const months = [...new Set(strengthDates(bars).map((date) => date.slice(0, 7)))].sort()
@@ -257,6 +277,11 @@ export const getTechnicalAnalysisTool: Tool<Input> = {
       name: resolution.name,
       market,
       date: last.date,
+      ...tradingUnits(resolution.code, last.date),
+      ...coverage,
+      samples: bars.length,
+      turnover: last.turnover,
+      precision: market === 'otc' ? 'rounded' : 'daily',
       close: last.close,
       change_percent: previous ? Math.round((last.close / previous.close - 1) * 10_000) / 100 : null,
       adjusted: basis.dividendAdjusted,

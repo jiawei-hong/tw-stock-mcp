@@ -1,6 +1,7 @@
 import type { CachePolicy } from './disk-cache.js'
 import { RequestPacer, requestText } from './http.js'
 import { type Market, strictNumber, taipeiToday } from './market.js'
+import { monthlyGrowth, type RevenueGrowth } from './revenue-growth.js'
 
 /**
  * Monthly revenue history from MOPS's static monthly summary pages
@@ -43,6 +44,7 @@ export type RevenueMonth = {
   ytd_revenue: number | null
   last_year_ytd_revenue: number | null
   ytd_yoy_percent: number | null
+  growth?: RevenueGrowth
   /** The company's explanation of the change, when it gave one. */
   note: string | null
 }
@@ -98,17 +100,19 @@ export function parseRevenuePage(html: string): RevenuePage {
     const start = cells.findIndex((cell) => /^[0-9]{4}[0-9A-Z]{0,2}$/.test(cell))
     if (start < 0 || cells.length - start < 11 || !month) continue
     const [code, name, current, previous, lastYear, mom, yoy, ytd, lastYtd, ytdYoy, note] = cells.slice(start)
-    companies.set(code, {
-      name,
-      month,
+    const amounts = {
       revenue: twd(current),
       previous_month_revenue: twd(previous),
       last_year_revenue: twd(lastYear),
-      mom_percent: strictNumber(mom),
-      yoy_percent: strictNumber(yoy),
       ytd_revenue: twd(ytd),
       last_year_ytd_revenue: twd(lastYtd),
-      ytd_yoy_percent: strictNumber(ytdYoy),
+    }
+    companies.set(code, {
+      name,
+      month,
+      ...monthlyGrowth(amounts, 't21sc03', {
+        mom_percent: mom || null, yoy_percent: yoy || null, ytd_yoy_percent: ytdYoy || null,
+      }),
       note: note && note !== '-' ? note : null,
     })
   }

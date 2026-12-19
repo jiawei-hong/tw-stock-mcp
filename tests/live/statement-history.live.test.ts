@@ -1,6 +1,9 @@
+import { parseCompanyIncome } from '../../src/core/company-income.js'
 import { parseBalanceSheet, parseIncome } from '../../src/core/fundamentals.js'
 import { type Market, taipeiToday } from '../../src/core/market.js'
-import { latestEndedQuarter, parseStatementPage, type Quarter, type Report, statementForm, statementUrl } from '../../src/core/statement-history.js'
+import {
+  latestEndedQuarter, MOPS_STATEMENT_BASE, parseReportedEps, parseStatementPage, type Quarter, type Report, statementForm, statementUrl,
+} from '../../src/core/statement-history.js'
 import { getText } from './support.js'
 
 // What src/core/statement-history.ts relies on: the MOPS summary pages answer a
@@ -11,6 +14,47 @@ import { getText } from './support.js'
 const QUARTER: Quarter = { year: 2025, season: 3 }
 const page = async (report: Report, market: Market, quarter: Quarter) =>
   parseStatementPage(await getText(statementUrl(report), { form: statementForm(market, quarter) }), report, quarter)
+
+test.each([
+  ['tse', '2330', 29.43, 29.43, 78.75],
+  ['tse', '2892', 0.59, 0.59, 1.82],
+  ['otc', '8299', 138, 123.51, 325.49],
+] as const)('%s %s single-quarter and cumulative EPS', async (market, code, basic, diluted, ytd) => {
+  const quarter = { year: 2026, season: 3 }
+  const form = { ...statementForm(market, quarter), step: '2', co_id: code }
+  const html = await getText(`${MOPS_STATEMENT_BASE}/ajax_t164sb04`, { form })
+  expect(parseReportedEps(html, code, quarter)).toEqual({ basic, diluted, ytd })
+})
+
+test.each([
+  ['2816', 11113509, 1527731, 2557439, 2.27, 2.27, 10.12],
+  ['2832', 7577882, 1513690, 1414878, 1.28, 1.28, 4.61],
+  ['2850', 20785513, 3002180, 4051227, 9.50, null, 18.01],
+  ['2851', 10288094, 1846601, 8123059, 0.85, null, 8.76],
+  ['2852', 7044332, 1181856, 1362000, 1.72, 1.72, 3.63],
+] as const)('%s individual insurance statement', async (code, revenue, service, operating, basic, diluted, ytd) => {
+  const quarter = { year: 2026, season: 3 }
+  const form = { ...statementForm('tse', quarter), step: '2', co_id: code }
+  const html = await getText(`${MOPS_STATEMENT_BASE}/ajax_t164sb04`, { form })
+  expect(parseCompanyIncome(html, code, quarter)).toMatchObject({
+    scope: 'individual', ytd: { revenue, service, operating, basic: ytd }, quarter: { basic, diluted },
+  })
+})
+
+test.each([
+  ['2633', 13968649, 1547576, 41780743, 5301822],
+  ['2007', 1229589, -331195, 3493556, -767459],
+  ['2820', 929646, 566310, 3169446, 2002506],
+  ['2836', 1379632, 411653, 4058137, 1161862],
+  ['2849', 1640290, 453837, 4974714, 1513324],
+] as const)('%s individual net income and denominator', async (code, revenue, net, cumulativeRevenue, cumulativeNet) => {
+  const quarter = { year: 2026, season: 3 }
+  const form = { ...statementForm('tse', quarter), step: '2', co_id: code }
+  const html = await getText(`${MOPS_STATEMENT_BASE}/ajax_t164sb04`, { form })
+  expect(parseCompanyIncome(html, code, quarter)).toMatchObject({
+    scope: 'individual', quarter: { operatingRevenue: revenue, net }, ytd: { operatingRevenue: cumulativeRevenue, net: cumulativeNet },
+  })
+})
 
 describe.each([
   ['tse', '2330', '2801', 600],

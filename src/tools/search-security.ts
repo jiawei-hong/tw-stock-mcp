@@ -1,8 +1,10 @@
-import type { Market } from '../core/market.js'
+import { type Market, normaliseCode } from '../core/market.js'
+import { resolveSecurity } from '../core/resolve.js'
 import {
   DEFAULT_SECURITY_TYPES,
   SECURITY_TYPES,
   type SecurityType,
+  searchKey,
   searchSecurities,
 } from '../core/securities.js'
 import type { Tool } from '../mcp/server.js'
@@ -25,6 +27,8 @@ export const searchSecurityTool: Tool<Input> = {
   title: 'Search Taiwan securities',
   description: [
     'Find Taiwan-listed securities (TWSE 上市 = "tse", TPEx 上櫃 = "otc") by code or name.',
+    'Exact codes take priority across markets. If code_conflict is present, select a name match by its own code.',
+    'A .TW or .TWO suffix requests that exact code. Only market restricts the exchange.',
     'Use this to turn a company name such as "台積電" or a partial code such as "233" into a security code before calling other tools.',
     'Matches code or Traditional Chinese name; exact matches rank first, then prefix, then substring, with stocks before ETFs.',
     `By default searches ${DEFAULT_SECURITY_TYPES.join(', ')}; warrants and convertible bonds (95% of all listings) are excluded unless requested via \`types\`.`,
@@ -68,6 +72,16 @@ export const searchSecurityTool: Tool<Input> = {
       total_matches: { type: 'integer' },
       truncated: { type: 'boolean', description: 'True when more matches exist than returned.' },
       results: { type: 'array', items: securityOutputSchema },
+      code_conflict: {
+        type: 'object',
+        description: 'The exact code trades on another market. Results with the same name are separate securities.',
+        properties: {
+          reason: { type: 'string', enum: ['other_market'] },
+          suggestions: { type: 'array', items: securityOutputSchema },
+          name_matches: { type: 'array', items: securityOutputSchema },
+        },
+        required: ['reason', 'suggestions', 'name_matches'],
+      },
     },
     required: ['query', 'total_matches', 'truncated', 'results'],
   },
@@ -75,8 +89,15 @@ export const searchSecurityTool: Tool<Input> = {
 
   async run({ query, market, types, limit = 10 }) {
     const matches = await searchSecurities(query, { market, types })
+    const key = searchKey(query)
+    const code = normaliseCode(key)
+    const exact = market && ((code && code !== key) || matches.some((row) => searchKey(row.name) === key && row.code !== key))
+      ? await resolveSecurity(query, market) : null
+    const conflict = exact && !exact.ok && exact.reason === 'other_market' && exact.name_matches
+      ? { reason: exact.reason, suggestions: exact.suggestions, name_matches: exact.name_matches } : null
     return {
       query,
+      ...(conflict && { code_conflict: conflict }),
       total_matches: matches.length,
       truncated: matches.length > limit,
       results: matches.slice(0, limit),

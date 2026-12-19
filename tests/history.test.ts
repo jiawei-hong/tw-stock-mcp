@@ -51,6 +51,14 @@ describe('parseHistory', () => {
     expect(first).toMatchObject({ close: 760, volume: 10_402_000, turnover: 7_831_069_000 })
   })
 
+  it('keeps genuine zero volume and rejects invalid share counts before calculating indicators', () => {
+    for (const [value, expected] of [['0', 0], ['-1', null], ['2.5', null], ['9,007,199,254,740,992', null]] as const) {
+      const row = twseRow('2026-11-02', 2330)
+      row[1] = value
+      expect(parseHistory({ stat: 'OK', data: [row] }, '2026-11', 'tse')[0].volume).toBe(expected)
+    }
+  })
+
   it('skips suspended sessions and treats "no data" as empty', () => {
     const suspended = [roc('2026-11-03'), '0', '0', '--', '--', '--', '--', 'X0.00', '0', '']
     expect(parseHistory({ stat: 'OK', data: [suspended] }, '2026-11', 'tse')).toEqual([])
@@ -61,6 +69,11 @@ describe('parseHistory', () => {
     expect(() => parseHistory({ stat: 'OK', data: [twseRow('2026-10-30', 1)] }, '2026-11', 'tse')).toThrow(
       'unexpected date'
     )
+  })
+
+  it('rejects another security before applying the requested TPEx lot size', () => {
+    const page = { code: '6488', stat: 'ok', tables: [{ data: [tpexRow('2026-11-02', 760)] }] }
+    expect(() => parseHistory(page, '2026-11', 'otc', '00687C')).toThrow('unexpected security code')
   })
 })
 

@@ -5,12 +5,12 @@ import { resetHistoryCache } from '../src/core/history.js'
 import { resetInstitutionalCache } from '../src/core/institutional.js'
 import { resetMarginCache } from '../src/core/margin.js'
 import { resetOwnershipCache } from '../src/core/ownership.js'
-import { industryCode, INDUSTRY_NAMES, parseProfile, resolveIndustries } from '../src/core/profile.js'
+import { industryCode, INDUSTRY_NAMES, loadIndustries, parseProfile, resetSectorIndustriesCache, resolveIndustries } from '../src/core/profile.js'
 import { resetSecurityCache } from '../src/core/securities.js'
 import { getFundamentalsTool } from '../src/tools/get-fundamentals.js'
 import { getStockOverviewTool } from '../src/tools/get-stock-overview.js'
 import { screenStocksTool } from '../src/tools/screen-stocks.js'
-import { misRoute, misRow, stubFetch, tdccRecords } from './fixtures.js'
+import { quoteFields, misRoute, misRow, stubFetch, tdccRecords } from './fixtures.js'
 
 // Real TWSE t187ap03_L (出表日期 1151124) and TPEx mopsfin_t187ap03_O (1151125) rows, trimmed to the fields read.
 const twseProfile = (overrides: Record<string, string>) => ({
@@ -223,6 +223,7 @@ describe('get_stock_overview profile, margin and foreign ownership', () => {
     expect(result).toMatchObject({
       code: '2330',
       market: 'tse',
+      currency: 'TWD', lot_size: 1000,
       profile: { industry: '半導體業', listing_date: '1994-09-05', paid_in_capital: 259_323_700_670 },
       margin: {
         date: '2026-11-24', unit: 'shares',
@@ -286,6 +287,7 @@ describe('get_stock_overview profile, margin and foreign ownership', () => {
       'Company profile unavailable: Request failed for openapi.twse.com.tw/v1/opendata/t187ap03_L after 1 attempt: HTTP 404',
       'Margin trading unavailable: Margin trading data unavailable: 系統忙線中',
     ]))
+    expect(result.warnings).toEqual([...(result.warnings as string[])].sort())
   })
 
   it('says why margin data is missing for a stock that is not eligible', async () => {
@@ -323,8 +325,9 @@ describe('screen_stocks industry', () => {
   const routes = (overrides: { tpexProfiles?: () => unknown } = {}) => ({
     'www.twse.com.tw': () => ({
       stat: 'OK',
+      date: '20261113',
       tables: [{
-        title: '每日收盤行情',
+        fields: quoteFields.tse, title: '每日收盤行情',
         data: [
           twseQuote('2330', '台積電', '2,350.00', '73,000,000,000'),
           twseQuote('2881', '富邦金', '90.00', '3,000,000,000'),
@@ -334,20 +337,22 @@ describe('screen_stocks industry', () => {
       }],
     }),
     'www.tpex.org.tw': (url: URL) => {
-      if (url.pathname.endsWith('mopsfin_t187ap03_O')) return (overrides.tpexProfiles ?? (() => [tpex6488, tpex5864]))()
+      if (url.pathname.endsWith('mopsfin_t187ap03_O')) return (overrides.tpexProfiles ?? (() => [tpex6488, tpex5864].map((row) => ({ ...row, Date: '1151113' }))))()
+      if (url.pathname.endsWith('/otc')) return notFound()
       // dailyQuotes echoes the day asked for (date=YYYY/MM/DD) as YYYYMMDD.
       return {
         stat: 'ok',
         date: (url.searchParams.get('date') ?? '').replaceAll('/', ''),
-        tables: [{ data: [tpexQuote('6488', '環球晶', '480.00', '480,000,000'), tpexQuote('5864', '致和證', '20.00', '10,000,000')] }],
+        tables: [{ fields: quoteFields.otc, data: [tpexQuote('6488', '環球晶', '480.00', '480,000,000'), tpexQuote('5864', '致和證', '20.00', '10,000,000')] }],
       }
     },
-    'openapi.twse.com.tw': (url: URL) => (url.pathname.endsWith('t187ap03_L') ? [twse2330, twse2881, twse2442] : []),
+    'openapi.twse.com.tw': (url: URL) => (url.pathname.endsWith('t187ap03_L') ? [twse2330, twse2881, twse2442].map((row) => ({ ...row, 出表日期: '1151113' })) : []),
   })
 
   beforeEach(() => {
     resetFundamentalsCache()
     resetDailyQuotesCache()
+    resetSectorIndustriesCache()
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-11-13T08:00:00Z'))
   })
@@ -355,6 +360,23 @@ describe('screen_stocks industry', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.unstubAllGlobals()
+  })
+
+  it('uses dated TPEx membership instead of later profiles, and omits conflicting or wrong-date codes', async () => {
+    stubFetch({
+      'www.tpex.org.tw': (url) => {
+        if (url.pathname.endsWith('mopsfin_t187ap03_O')) return [tpex5864]
+        const type = url.searchParams.get('type')
+        const data = type === '24' ? [['6488'], ['6700']] : type === '17' ? [['6700']] : type === '16' ? [['5864']] : []
+        return { stat: 'ok', date: type === '16' ? '20261114' : '20261113', tables: [{
+          fields: ['代號'], title: '上櫃股票每日收盤行情(不含定價)', totalCount: data.length, data,
+        }] }
+      },
+    })
+    const snapshot = await loadIndustries(['otc'], context.signal, '2026-11-13')
+    expect([...snapshot.industries]).toEqual([['6488', '半導體業']])
+    expect(snapshot.coverage).toMatchObject([{ market: 'otc', classification_as_of: '2026-11-13', source: 'afterTrading/otc' }])
+    expect(snapshot.warnings).toEqual([expect.stringContaining('觀光餐旅'), expect.stringContaining('6700')])
   })
 
   it('keeps the named industries on both exchanges and labels each row', async () => {
@@ -391,8 +413,6 @@ describe('screen_stocks industry', () => {
 
     const filtered = await screenStocksTool.run({ industry: ['半導體業'] }, context)
     expect((filtered.results as { code: string }[]).map((row) => row.code)).toEqual(['2330'])
-    expect(filtered.notes).toContain(
-      'TPEx company profiles unavailable, so those stocks lack industry and fail the industry filter: Request failed for www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O after 1 attempt: HTTP 404'
-    )
+    expect(filtered.notes).toContainEqual(expect.stringMatching(/TPEx.*industry.*2026-11-13/))
   })
 })

@@ -1,6 +1,7 @@
-import { loadTpexDaily, parseTpexDaily, resetDailyQuotesCache, tpexDailyUrl } from '../src/core/daily-quotes.js'
+import { dailyQuotePolicy, loadTpexDaily, parseTpexDaily, parseTwseDaily, resetDailyQuotesCache, tpexDailyUrl } from '../src/core/daily-quotes.js'
+import { toDayBars } from '../src/core/market-bars.js'
 import { getMarketMoversTool } from '../src/tools/get-market-movers.js'
-import { stubFetch } from './fixtures.js'
+import { quoteFields, stubFetch } from './fixtures.js'
 
 const context = { signal: new AbortController().signal }
 
@@ -18,7 +19,36 @@ const dailyQuotes = (date: string, rows: unknown[][]) => ({
   stat: 'ok',
 })
 
+it.each([
+  ['0', 0],
+  ['1,001', 1001],
+  ['--', null],
+  ['-1', null],
+  ['0.5', null],
+  ['9,007,199,254,740,992', null],
+] as const)('keeps only nonnegative safe share counts in both markets and their daily bars (%s)', (raw, expected) => {
+  const twse = ['2330', '台積電', raw, '1', '100', '100', '100', '100', '100', '', '0']
+  const tpex = [...row6488]
+  tpex[8] = raw
+  const quotes = [
+    ...parseTwseDaily({ stat: 'OK', tables: [{ title: '每日收盤行情', fields: quoteFields.tse, data: [twse] }] })!.quotes,
+    ...parseTpexDaily(dailyQuotes('20251124', [tpex]))!,
+  ]
+  expect([...toDayBars(quotes).values()].map((bar) => bar.volume)).toEqual([expected, expected])
+})
+
 describe('TPEx daily quotes', () => {
+  it('preserves trading currency cents independently of whole share counts', () => {
+    const row = ['00687C', '美元債', '9.04', '0', '9.04', '9.04', '9.04', '9.04', '1', '9.04', '1']
+    expect(parseTpexDaily(dailyQuotes('20251124', [row]))).toMatchObject([{ turnover: 9.04, volume: 1 }])
+  })
+
+  it('rejects duplicate securities before storing or aggregating the day', () => {
+    const response = dailyQuotes('20251124', [row6488, [...row6488]])
+    expect(dailyQuotePolicy('otc', '2025-11-24')?.complete?.(response)).toBe(false)
+    expect(() => parseTpexDaily(response)).toThrow(/duplicate/i)
+  })
+
   it('asks the dated endpoint with a Gregorian YYYY/MM/DD date', () => {
     expect(tpexDailyUrl('2025-11-24')).toBe('https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes?date=2025%2F11%2F24&type=EW&response=json')
   })
@@ -37,7 +67,7 @@ describe('TPEx daily quotes', () => {
   it('rejects rows the exchange says are for another day', () => {
     // The older stk_quote_result.php answered 2025-11-24 with the latest day's rows.
     expect(parseTpexDaily(dailyQuotes('20261126', [row6488]), '2025-11-24')).toBeNull()
-    expect(() => parseTpexDaily({ stat: 'ok', tables: [{ data: [row6488] }] }, '2025-11-24')).toThrow(
+    expect(() => parseTpexDaily({ stat: 'ok', tables: [{ fields: FIELDS, data: [row6488] }] }, '2025-11-24')).toThrow(
       'TPEx daily quotes response has no date, so its day cannot be checked'
     )
     // Weekends and holidays have no rows; there is nothing to mislabel.
@@ -46,7 +76,7 @@ describe('TPEx daily quotes', () => {
   })
 
   it('still parses without a date to check', () => {
-    expect(parseTpexDaily({ stat: 'ok', tables: [{ data: [row6488] }] })).toMatchObject([{ code: '6488', close: 378 }])
+    expect(parseTpexDaily({ stat: 'ok', tables: [{ fields: FIELDS, data: [row6488] }] })).toMatchObject([{ code: '6488', close: 378 }])
   })
 })
 
@@ -66,7 +96,7 @@ describe('loadTpexDaily', () => {
     stubFetch({ 'www.tpex.org.tw': () => dailyQuotes('20261126', [row6488]) })
     expect(await loadTpexDaily('2025-11-24')).toBeNull()
     await expect(getMarketMoversTool.run({ market: 'otc', date: '2025-11-24' }, context)).rejects.toThrow(
-      'No closing quotes for 2025-11-24: not a trading day, or not published yet'
+      'TPEx daily quotes requested for 2025-11-24 returned 2026-11-26'
     )
   })
 
@@ -86,6 +116,22 @@ describe('loadTpexDaily', () => {
     expect(await getMarketMoversTool.run({ market: 'otc', date: '2025-11-24' }, context)).toMatchObject({
       date: '2025-11-24',
       movers: [{ code: '6488', close: 378, volume: 1_618_565 }],
+    })
+  })
+
+  it.each(['shifted', 'missing'])('does not read turnover as share volume when TPEx headers are %s', async (layout) => {
+    const shifted = row6488.filter((_, index) => index !== 7)
+    const fields = layout === 'shifted' ? FIELDS.filter((_, index) => index !== 7) : undefined
+    let malformed = true
+    stubFetch({ 'www.tpex.org.tw': () => malformed
+      ? { stat: 'ok', date: '20251124', tables: [{ fields, data: [shifted] }] }
+      : dailyQuotes('20251124', [row6488]),
+    })
+    const input = { market: 'otc' as const, date: '2025-11-24', sort_by: 'volume' as const }
+    await expect(getMarketMoversTool.run(input, context)).rejects.toThrow(/TPEx daily quotes columns/)
+    malformed = false
+    expect(await getMarketMoversTool.run(input, context)).toMatchObject({
+      movers: [{ code: '6488', volume: 1_618_565, turnover: 591_725_236 }],
     })
   })
 })

@@ -6,9 +6,11 @@ import {
   dateWindow,
   deriveChanges,
   type HistoryWindow,
+  historySource,
   LONG_RANGES,
   type LongRange,
   loadBars,
+  loadHistorySession,
   loadSeries,
   loadSeriesWithReference,
   MAX_SPAN_DAYS,
@@ -18,7 +20,7 @@ import {
   RANGES,
   rangeWindow,
   spanDays,
-  stockMonthly,
+  tpexHistoryNote,
 } from '../core/history.js'
 import { type Indicator, INDICATOR_WARMUP, INDICATORS } from '../core/indicators.js'
 import type { Market } from '../core/market.js'
@@ -30,7 +32,9 @@ import {
   statisticsWindow,
   STATISTICS_YEARS,
 } from '../core/period-stats.js'
-import { resolveSecurity } from '../core/resolve.js'
+import { listedMarket, resolveHistory, transferOf } from '../core/listings.js'
+import { searchKey } from '../core/securities.js'
+import { tradingUnits, tradingUnitProperties } from '../core/trading-units.js'
 import { type Tool, ToolError } from '../mcp/server.js'
 import { describeUnresolved } from './shared.js'
 import { technicalProperties } from './technical-metrics-schema.js'
@@ -45,10 +49,17 @@ type Input = {
   moving_averages?: number[]
   indicators?: Indicator[]
   adjusted?: boolean
+  precision?: 'standard' | 'daily'
 }
 
-/** Enough for the 239 earlier trading days a 240-day moving average needs. */
-const MAX_WARMUP_MONTHS = 13
+const MAX_WARMUP_MONTHS = 14
+const RECURSIVE = new Set<Indicator>(['macd', 'rsi', 'kd', 'atr', 'dmi', 'supertrend', 'obv'])
+const RECURSIVE_WARMUP = 274
+export const warmupSchema = {
+  type: 'object',
+  description: 'Target and available trading sessions before start and total loaded samples through end. A short warm-up can affect recursive indicators.',
+  properties: { target: { type: 'integer' }, available: { type: 'integer' }, samples: { type: 'integer' } },
+} as const
 /** Longer windows default to weekly bars: a year of daily bars is ~45 KB. */
 const AUTO_WEEKLY_AFTER_DAYS = 93
 const nullableNumber = { type: ['number', 'null'] } as const
@@ -81,6 +92,11 @@ export function defaultDailyInterval(days: number): Interval {
 
 export type DailyOptions = { interval: Interval; periods: number[]; indicators: Indicator[] }
 
+function warmupSessions({ periods, indicators }: DailyOptions) {
+  return Math.max((periods.at(-1) ?? 1) - 1, ...indicators.map((name) =>
+    RECURSIVE.has(name) ? RECURSIVE_WARMUP : INDICATOR_WARMUP[name].preferred))
+}
+
 export function dailyOptions(
   input: { moving_averages?: number[]; indicators?: Indicator[] },
   interval: Interval
@@ -106,11 +122,11 @@ export async function finishDaily(
   signal?: AbortSignal,
   /** Restates daily prices including warm-up months, keeping volume as traded. */
   adjust?: (bars: DailyBar[]) => Promise<AdjustedBars>
-): Promise<{ summary: Summary | null; bars: Bar[]; notes: string[]; priceBasis?: Omit<AdjustedBars, 'bars'> }> {
+): Promise<{ summary: Summary | null; bars: Bar[]; notes: string[]; priceBasis?: Omit<AdjustedBars, 'bars'>; warmup: { target: number; available: number; samples: number } }> {
   let bars = loaded
   const notes: string[] = []
   const longest = periods[periods.length - 1]
-  const warmup = Math.max(longest ? longest - 1 : 0, ...indicators.map((name) => INDICATOR_WARMUP[name].preferred))
+  const warmup = warmupSessions({ interval, periods, indicators })
   const earlierDays = () => bars.filter((bar) => bar.date < span.start).length
   if (warmup && bars.length) {
     // Continue before the earliest month loaded, which may already be the reference month.
@@ -118,9 +134,9 @@ export async function finishDaily(
     for (let attempt = 0; attempt < MAX_WARMUP_MONTHS && earlierDays() < warmup; attempt += 1) {
       month = previousMonth(month)
       const earlier = await loadSeries(source, [month], signal)
-      if (!earlier.length) break // Before listing: nothing older exists.
-      bars = [...earlier, ...bars]
+      if (earlier.length) bars = [...earlier, ...bars]
     }
+    if (bars !== loaded && source.verify) bars = await source.verify(bars, signal)
     const available = earlierDays()
     const short = [
       ...(longest && available < longest - 1 ? [`ma${longest}`] : []),
@@ -141,9 +157,17 @@ export async function finishDaily(
   }
   const shareChangeDates = priceBasis?.adjustments.filter(isShareChange).map((event) => event.date)
   if (source.derivesChange) bars = deriveChanges(bars)
+  if (source.closeOnly) bars = bars.map((bar) => ({ ...bar, high: bar.close, low: bar.close }))
+  else {
+    const gap = bars.filter((bar) => bar.high === null || bar.low === null).at(-1)
+    if (gap) notes.push(`Missing intraday high or low, most recently on ${gap.date}. Incomplete extrema are null and KD, ATR and DMI restart after each gap.`)
+  }
+  const output = buildBars(bars, span.start, interval, periods, indicators, shareChangeDates)
+  if (source.closeOnly) for (const bar of output) bar.high = bar.low = null
   return {
     summary: summarise(bars, span.start),
-    bars: buildBars(bars, span.start, interval, periods, indicators, shareChangeDates),
+    warmup: { target: warmup, available: earlierDays(), samples: bars.length },
+    bars: output,
     priceBasis,
     notes,
   }
@@ -151,6 +175,26 @@ export async function finishDaily(
 
 export const startInput = { type: 'string', pattern: datePattern, description: 'First date, YYYY-MM-DD.' } as const
 export const endInput = { type: 'string', pattern: datePattern, description: 'Last date, YYYY-MM-DD. Default today.' } as const
+
+export const listingNamesSchema = {
+  type: 'array',
+  description: 'Names as published on exchange monthly pages used for a registered listing transfer. The top-level name comes from the current directory.',
+  items: {
+    type: 'object',
+    properties: { market: { type: 'string' }, month: { type: 'string' }, name: { type: 'string' } },
+    required: ['market', 'month', 'name'],
+  },
+} as const
+
+export const recoveredSessionsSchema = {
+  type: 'array',
+  description: 'Sessions missing from monthly history that were verified and restored using full-day exchange quotes. Their volume and turnover use daily precision.',
+  items: {
+    type: 'object',
+    properties: { date: { type: 'string' }, market: { type: 'string' }, dataset: { type: 'string' } },
+    required: ['date', 'market', 'dataset'],
+  },
+} as const
 
 export const movingAveragesInput = {
   type: 'array',
@@ -205,12 +249,12 @@ export function dailySummaryProperties(volume: boolean): Record<string, unknown>
     reference_close: { type: 'number' },
     change: { type: 'number' },
     change_percent: { type: 'number' },
-    high: { type: 'object', properties: { price: { type: 'number' }, date: { type: 'string' } } },
-    low: { type: 'object', properties: { price: { type: 'number' }, date: { type: 'string' } } },
+    high: { type: ['object', 'null'], properties: { price: { type: 'number' }, date: { type: 'string' } } },
+    low: { type: ['object', 'null'], properties: { price: { type: 'number' }, date: { type: 'string' } } },
     ...(volume
       ? {
           average_daily_volume: { type: ['number', 'null'], description: 'Shares' },
-          total_turnover: { type: ['number', 'null'], description: 'TWD' },
+          total_turnover: { type: ['number', 'null'], description: 'Trading currency' },
         }
       : {}),
   }
@@ -229,7 +273,7 @@ export function dailyBarProperties(unit: string, volume: boolean): Record<string
     ...(volume
       ? {
           volume: { ...nullableNumber, description: 'Shares' },
-          turnover: { ...nullableNumber, description: 'TWD' },
+          turnover: { ...nullableNumber, description: 'Trading currency' },
           trades: nullableNumber,
         }
       : {}),
@@ -339,7 +383,7 @@ export const getHistoryTool: Tool<Input> = {
     `Up to ${MAX_SPAN_DAYS} days, bars aggregate daily data, and moving averages and indicators are computed on daily data (week/month/year bars carry the value at their end_date).`,
     `Over ${MAX_SPAN_DAYS} days (\`basis\` "monthly_statistics" or "yearly_statistics"), bars come from the exchanges' monthly or yearly statistics at about one request per year: whole calendar periods with high, low, average_price, volume, turnover and trades but no open; month bars have no close, year bars carry each year's last close. Moving averages and indicators are not available there.`,
     '`summary` gives the change from `reference_close` (the close of the last trading day before the window, as "how did it do this month" means), high/low with dates and volume totals.',
-    'Units are normalised across both exchanges: prices in TWD, `volume` in shares, `turnover` in TWD. Dates are Asia/Taipei.',
+    'Volume is in shares or ETF units. Prices and turnover use the trading currency, usually TWD. Standard TPEx history excludes block trades and converts rounded lots and thousands to individual units. Daily precision includes block trades. Dates are Asia/Taipei.',
     'Splits, reverse splits, par value changes and capital reductions are always accounted for, with or without `adjusted`: earlier prices are multiplied by the exchange\'s resume reference price / last close, so a change across one is not a false gain or loss; `adjustments` lists them and `notes` says so.',
     `With \`adjusted: true\` (daily data, windows up to ${MAX_SPAN_DAYS} days), prices are also dividend-adjusted (還原股價): every price before an ex-dividend or ex-rights day is multiplied by that day's reference price / previous close, so changes, the summary, moving averages and indicators reflect total return with distributions reinvested. Volume and turnover stay as traded.`,
     'Data is end-of-day and updates after the close (about 14:30 Taipei); use get_quote for intraday prices.',
@@ -364,6 +408,10 @@ export const getHistoryTool: Tool<Input> = {
         description: `Window ending today. Default "1m". 3y, 5y and 10y need interval "month" or "year". Do not combine with start.`,
       },
       start: startInput,
+      precision: {
+        type: 'string', enum: ['standard', 'daily'],
+        description: 'Default standard uses the individual monthly report. For up to 31 calendar dates, daily uses TPEx full daily share counts and turnover in the requested window (one extra report per trading day).',
+      },
       end: endInput,
       interval: {
         type: 'string',
@@ -385,6 +433,15 @@ export const getHistoryTool: Tool<Input> = {
     type: 'object',
     properties: {
       code: { type: 'string' },
+      warmup: warmupSchema,
+      precision: { type: 'string', enum: ['daily', 'rounded', 'statistics'], description: 'Source precision of in-window volume and turnover.' },
+      ...tradingUnitProperties,
+      markets: { type: 'array', items: { type: 'string' } },
+      transfer: { type: 'object' },
+      listing_names: listingNamesSchema,
+      recovered_sessions: recoveredSessionsSchema,
+      available_range: { type: 'object', properties: { first: { type: ['string', 'null'] }, last: { type: ['string', 'null'] } } },
+      partial_history: { type: 'boolean', description: 'A listing segment is missing. The full-window summary is withheld.' },
       name: { type: ['string', 'null'] },
       market: { type: 'string', enum: ['tse', 'otc'] },
       interval: { type: 'string', enum: ['day', 'week', 'month', 'year'] },
@@ -404,7 +461,7 @@ export const getHistoryTool: Tool<Input> = {
           periods: { type: 'integer', description: 'Statistics bars: number of bars' },
           first_period: { type: 'string' },
           last_period: { type: 'string' },
-          average_price: { type: ['number', 'null'], description: 'Statistics bars: total turnover / total volume, TWD' },
+          average_price: { type: ['number', 'null'], description: 'Total turnover / total volume in trading currency for statistics bars' },
           total_volume: { type: ['number', 'null'], description: 'Statistics bars: shares' },
         },
       },
@@ -413,13 +470,13 @@ export const getHistoryTool: Tool<Input> = {
         items: {
           type: 'object',
           properties: {
-            ...dailyBarProperties('TWD', true),
+            ...dailyBarProperties('trading currency', true),
             period: { type: 'string', description: 'Statistics bars: "2026-10" or "2026"; date and end_date are then the calendar bounds of the period' },
             close: {
               ...nullableNumber,
               description: 'Null only on month statistics bars, whose source publishes no close; year statistics bars carry the year\'s last close.',
             },
-            average_price: { ...nullableNumber, description: 'Statistics bars: turnover / volume (volume-weighted average price), TWD' },
+            average_price: { ...nullableNumber, description: 'Volume-weighted average price in trading currency for statistics bars' },
             turnover_rate: { ...nullableNumber, description: 'Month statistics bars: percent of listed shares traded' },
             high_date: { type: ['string', 'null'], description: 'Year statistics bars: date of the high (null when only the month is known)' },
             low_date: { type: ['string', 'null'], description: 'Year statistics bars: date of the low (null when only the month is known)' },
@@ -453,7 +510,10 @@ export const getHistoryTool: Tool<Input> = {
     // One update per exchange page; the total is the number of pages this window needs.
     const onStep = progress && ((done: number, total: number) => progress(done, total, `Loaded ${done} of ${total} exchange pages`))
     const request = plan(input)
-    const resolution = await resolveSecurity(input.symbol, input.market)
+    if (input.precision === 'daily' && (request.kind !== 'daily' || spanDays(request.span.start, request.span.end) >= 31)) {
+      throw new ToolError('precision "daily" loads one report per session. Request at most 31 calendar dates at a time.')
+    }
+    const resolution = await resolveHistory(input.symbol, input.market, request.kind === 'daily' ? request.span.end : request.window.end)
     if (!resolution.ok) throw new ToolError(describeUnresolved(input.symbol, resolution))
     // Directory unavailable: probe TWSE first, then TPEx.
     const candidates: Market[] = resolution.market ? [resolution.market] : ['tse', 'otc']
@@ -472,6 +532,10 @@ export const getHistoryTool: Tool<Input> = {
       }
       const history = await loadStatisticsHistory(resolution.code, market, interval, window, signal, onStep)
       const notes: string[] = []
+      const move = transferOf(resolution.code)
+      const partial = !!move && (window.start < move.date && window.end >= move.date ||
+        (market === move.from ? window.end >= move.date : window.start < move.date))
+      if (partial) notes.push(`Statistics cover ${market} only. The listing moved on ${move!.date}. Use daily windows to cross the transfer. Summary withheld.`)
       if (window.start !== requested.start || window.end !== requested.end) {
         notes.push(
           `Statistics bars cover whole calendar ${interval === 'month' ? 'months' : 'years'}, so the window ${requested.start} to ${requested.end} was widened to ${window.start} to ${window.end}.`
@@ -494,9 +558,12 @@ export const getHistoryTool: Tool<Input> = {
         market,
         interval,
         basis: interval === 'month' ? 'monthly_statistics' : 'yearly_statistics',
+        ...tradingUnits(resolution.code, window.end),
+        partial_history: partial,
+        precision: 'statistics',
         start: window.start,
         end: window.end,
-        summary: history.summary,
+        summary: partial ? null : history.summary,
         bars: history.bars,
         ...adjustmentFields(input.adjusted, false, history.adjustments),
         notes,
@@ -504,18 +571,61 @@ export const getHistoryTool: Tool<Input> = {
     }
 
     const { span, interval } = request
+    const options = dailyOptions(input, interval)
+    const listingOn = (venue: Market) => historySource(resolution.code, venue, span, input.market, Math.max(1, warmupSessions(options)))
     let market: Market = candidates[0]
+    let listing = listingOn(market)
     let bars: DailyBar[] = []
     for (const candidate of candidates) {
+      if (market !== candidate) listing = listingOn(candidate)
       market = candidate
-      bars = await loadSeriesWithReference(stockMonthly(resolution.code, candidate), span, signal, onStep)
+      bars = await loadSeriesWithReference(listing.source, span, signal, onStep)
       if (bars.length) break
     }
 
+    const full = input.precision === 'daily'
+    if (full) {
+      bars = [...bars]
+      for (const [i, bar] of bars.entries()) {
+        if (bar.date < span.start || bar.date > span.end || listedMarket(resolution.code, bar.date, market) !== 'otc') continue
+        try {
+          const quote = await loadHistorySession(resolution.code, 'otc', bar.date, signal, (row) => {
+            if (!transferOf(resolution.code) && (!resolution.name || searchKey(row.name) !== searchKey(resolution.name))) {
+              throw new Error('The daily security name does not match the directory')
+            }
+            if (row.close !== bar.close || row.volume === null || row.turnover === null) {
+              throw new Error('Inconsistent close or missing daily amounts')
+            }
+          })
+          if (!quote) throw new Error('Empty daily report')
+          bars[i] = { ...bar, volume: quote.volume, turnover: quote.turnover, trades: quote.trades }
+        } catch (error) {
+          signal.throwIfAborted()
+          const reason = error instanceof Error ? error.message : String(error)
+          throw new ToolError(`Cannot verify TPEx daily volume and turnover for ${resolution.code} on ${bar.date} from dailyQuotes. ${reason.replace(/\.$/, '')}. Retry or use standard precision.`)
+        }
+      }
+    }
     const adjust = (daily: DailyBar[]) => adjustDaily(resolution.code, market, daily, input.adjusted ?? false, signal)
-    const result = await finishDaily(stockMonthly(resolution.code, market), span, bars, dailyOptions(input, interval), signal, adjust)
+    const result = await finishDaily(listing.source, span, bars, options, signal, adjust)
+    const { gaps, warmupGaps, ...coverage } = listing.coverage(bars)
+    if ((gaps.size || warmupGaps.size) && (options.periods.length || options.indicators.length)) {
+      for (const bar of result.bars) {
+        delete bar.indicators
+        delete bar.moving_averages
+      }
+      result.notes.push(...warmupGaps, 'Indicators and moving averages withheld because the input history has gaps.')
+    }
+    if (coverage.partial_history && input.market && coverage.transfer) {
+      result.notes.push(`Restricted to ${input.market}. The listing moved on ${coverage.transfer.date}.`)
+    }
+    if (coverage.partial_history) result.notes.push(...gaps, 'Partial history. Full-window summary withheld.')
+    if (coverage.recovered_sessions) result.notes.push('Recovered sessions use full-day exchange volume and turnover. See recovered_sessions.')
 
     if (!result.summary) result.notes.push(noTradingNote(span.start, span.end))
+    else if (coverage.markets.includes('otc')) result.notes.push(full
+      ? 'Volume and turnover use TPEx dailyQuotes including block trades inside the window. Earlier indicator inputs retain rounded individual history.'
+      : tpexHistoryNote(resolution.code, span.end))
     if (result.priceBasis) result.notes.push(...adjustmentNotes(result.priceBasis))
     return {
       code: resolution.code,
@@ -523,9 +633,13 @@ export const getHistoryTool: Tool<Input> = {
       market,
       interval,
       basis: 'daily',
+      precision: coverage.markets.includes('otc') && !full ? 'rounded' : 'daily',
+      ...tradingUnits(resolution.code, span.end),
+      ...coverage,
       start: span.start,
       end: span.end,
-      summary: result.summary,
+      summary: coverage.partial_history ? null : result.summary,
+      warmup: result.warmup,
       bars: result.bars,
       ...adjustmentFields(input.adjusted, result.priceBasis?.dividendAdjusted ?? false, result.priceBasis?.adjustments ?? []),
       notes: result.notes,

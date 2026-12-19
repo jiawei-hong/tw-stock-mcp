@@ -11,6 +11,7 @@ import {
   tableRows,
 } from '../../src/core/events.js'
 import { marketDate, taipeiToday } from '../../src/core/market.js'
+import { getMarketEventsTool } from '../../src/tools/get-market-events.js'
 import { getJson, missingKeys, type Row } from './support.js'
 
 // The event kinds added after `halt` in src/core/events.ts. Most are short current
@@ -25,6 +26,33 @@ const array = async (url: string) => {
 }
 const coded = (rows: Row[], key: string) => rows.filter((row) => typeof row[key] === 'string' && (row[key] as string).trim())
 const today = taipeiToday()
+
+test('TWSE dated attention search keeps warrants, TDRs, dates and reasons', async () => {
+  const report = await getJson('https://www.twse.com.tw/rwd/zh/announcement/notice?startDate=20261218&endDate=20261218&response=json')
+  const rows = tableRows(report)
+  expect(report).toMatchObject({ params: { startDate: '20261218', endDate: '20261218' }, total: 14 })
+  expect(rows.map((row) => row['證券代號']).sort()).toEqual('059664 079646 1795 2345 2464 3029 3533 3661 6614 7750 8033 8996 9103 911608'.split(' '))
+  for (const row of rows) {
+    expect(row['日期']).toBe('115.12.18')
+    expect(row['注意交易資訊']).toMatch(/\S/)
+  }
+  const request = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(report))
+  try {
+    const result = await getMarketEventsTool.run(
+      { market: 'tse', kinds: ['attention'], start: '2026-12-18', end: '2026-12-18' },
+      { signal: new AbortController().signal }
+    )
+    expect(result).toMatchObject({ total: 14, warnings: [] })
+    for (const row of rows) {
+      expect(result.events).toContainEqual(expect.objectContaining({
+        date: '2026-12-18', code: row['證券代號'],
+        details: { reason: String(row['注意交易資訊']).replace(/<[^>]*>/g, '').trim() },
+      }))
+    }
+  } finally {
+    request.mockRestore()
+  }
+})
 
 describe('disposition_watch', () => {
   test('www.twse.com.tw rwd announcement/notetrans', async () => {

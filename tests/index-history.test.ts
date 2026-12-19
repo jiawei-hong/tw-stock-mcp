@@ -164,7 +164,8 @@ describe('get_index_history', () => {
     const { calls } = stubFetch({ 'www.twse.com.tw': twseRoute })
     const result = await getIndexHistoryTool.run({ start: '2026-11-02', interval: 'week', indicators: ['rsi'], moving_averages: [20] }, context)
 
-    expect(requestedMonths(calls)).toEqual(['20261101', '20261001', '20260901', '20260801', '20260701'])
+    expect(requestedMonths(calls).at(-1)).toBe('20251001')
+    expect(result.warmup).toMatchObject({ target: 274 })
     const bars = result.bars as { date: string; change: number; indicators: { rsi: number | null }; moving_averages: { ma20: number } }[]
     expect(bars.map((bar) => bar.date)).toEqual(['2026-11-02', '2026-11-09', '2026-11-16', '2026-11-23'])
     expect(bars[0].indicators.rsi).not.toBeNull()
@@ -187,6 +188,10 @@ describe('get_index_history', () => {
     expect((result.bars as Record<string, unknown>[])[0]).toEqual({ date: '2026-11-02', end_date: '2026-11-02', open: null, high: null, low: null, close: 82_041, change: 1440 })
     expect(result.summary).toMatchObject({ high: { price: closeOn(TODAY) * 2, date: TODAY } })
     expect(result.notes).toEqual([expect.stringContaining('closes only')])
+
+    const withKd = await getIndexHistoryTool.run({ index: 'TAIEX_TR', start: '2026-11-02', indicators: ['kd'] }, context)
+    const bars = withKd.bars as Record<string, unknown>[]
+    expect(bars.at(-1)).toMatchObject({ high: null, low: null, indicators: { kd: { k: 100, d: 100 } } })
   })
 
   it('uses the TPEx index page and its published change', async () => {

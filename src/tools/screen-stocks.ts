@@ -1,14 +1,17 @@
 import { factorAt, type PriceAdjustment } from '../core/adjust.js'
-import { type DailyQuote, loadTpexDaily, loadTwseDaily } from '../core/daily-quotes.js'
+import type { DailyQuote } from '../core/daily-quotes.js'
 import { loadDistributionLookup } from '../core/etf-funds.js'
 import {
   HIGH_YIELD_PERCENT,
   highYieldNote,
+  type BalanceSheet,
+  type IncomeStatement,
   loadDataset,
   loadLatestStatements,
   loadValuations,
   parseRevenue,
   revenuePath,
+  type StatementCoverage,
   type Statements,
   type Valuation,
 } from '../core/fundamentals.js'
@@ -34,25 +37,27 @@ import {
   type TechnicalMetric,
   technicals,
 } from '../core/technicals.js'
-import { findTradingDay, noTradingDataMessage } from '../core/trading-day.js'
 import { type JsonSchema } from '../mcp/schema.js'
 import { type Tool, ToolError } from '../mcp/server.js'
 import { loadMarketDays } from './market-days.js'
+import { findQuoteDay, quoteSourcesSchema } from './quote-day.js'
+import { balanceSourceSchema, incomeSourceSchema } from './statement-history-schema.js'
+import { currencyInput, oneCurrency, type TradingUnits, tradingUnitProperties, tradingUnits } from '../core/trading-units.js'
 
 const METRICS = {
-  price: 'Closing price, TWD',
+  price: 'Closing price in trading currency',
   change_percent: 'Daily change, %',
   volume: 'Shares traded',
-  turnover: 'Turnover, TWD',
+  turnover: 'Turnover in trading currency',
   pe_ratio: 'Price/earnings ratio on the latest four quarters of EPS (only companies with positive earnings have one)',
   dividend_yield: 'Dividend yield, %, on the latest annual dividend; above 20% is usually a one-off distribution (flagged in notes)',
   pb_ratio: 'Price/book ratio',
   revenue_yoy: 'Latest monthly revenue growth year over year, %',
   eps: 'Basic EPS, TWD, year to date through statement_period',
   gross_margin: 'Gross margin, %, year to date (banks, brokers, holding companies and insurers have none)',
-  operating_margin: 'Operating margin, %, year to date (banks and holding companies have none)',
-  net_margin: 'Net margin to owners of the parent, %, year to date',
-  roe: 'Return on equity, %, annualised: year-to-date net income to the parent x 4 / quarters elapsed, over period-end parent equity',
+  operating_margin: 'Operating margin, %, year to date (banks and holding companies have none). Insurers use verified insurance revenue from 2026',
+  net_margin: 'Year-to-date net margin (%) for the parent or a verified individual filer. Insurers use verified insurance revenue from 2026',
+  roe: 'Annualised return on equity (%). Year-to-date net income times 4 divided by quarters elapsed and matching period-end equity for the parent or an individual filer.',
   debt_ratio: 'Total liabilities / total assets, % (banks and insurers normally run around 90%)',
   foreign_net: 'Foreign investor (外資, incl. foreign dealers) net buy on the screened day, shares; negative = net sell',
   trust_net: 'Investment trust (投信) net buy on the screened day, shares; negative = net sell',
@@ -121,6 +126,7 @@ async function loadFlowValues(flow: Flow, date: string, market: Market, signal: 
 
 type Bounds = { [K in Metric as `min_${K}` | `max_${K}`]?: number }
 type Input = Bounds & {
+  currency?: string
   market?: Market
   types?: SecurityType[]
   date?: string
@@ -131,7 +137,7 @@ type Input = Bounds & {
   signals?: Signal[]
 }
 
-type Row = {
+type Row = TradingUnits & {
   code: string
   name: string
   market: Market
@@ -153,6 +159,9 @@ type Row = {
   short_change: number | null
   industry: string | null
   statement_period: string | null
+  statement_source?: IncomeStatement['source']
+  balance_period?: string
+  balance_source?: BalanceSheet['source']
 } & Record<TechnicalMetric, number | null> &
   Record<StatementMetric, number | null>
 
@@ -166,6 +175,21 @@ const boundProperties = Object.fromEntries(
 ) as Record<string, JsonSchema>
 
 const nullableNumber = { type: ['number', 'null'] } as const
+
+const count = { type: 'integer', minimum: 0 } as const
+const companyCoverage = {
+  type: 'object',
+  properties: {
+    candidates: { ...count, description: 'Quoted companies needing MOPS confirmation for the requested metrics.' },
+    limit: { ...count, description: 'Maximum companies selected for new lookups in this group.' },
+    verified: { ...count, description: 'Company filings with verified identity, period, scope and units. Individual metrics may still be missing.' },
+    cached: { ...count, description: 'Companies reusing a cached or shared lookup.' },
+    requested: { ...count, description: 'Companies newly queried.' },
+    failed: { ...count, description: 'Missing, unusable or failed filings among the companies checked.' },
+    unchecked_limit: { ...count, description: 'Candidates left unchecked because of the limit.' },
+    cached_beyond_limit: { ...count, description: 'Additional cached filings outside the selected companies.' },
+  },
+} as const
 
 const flowProperties = Object.fromEntries(
   Object.entries(FLOWS).flatMap(([flow, { metrics, label }]) =>
@@ -183,6 +207,7 @@ export const screenStocksTool: Tool<Input> = {
     'Filter all TWSE and TPEx stocks by end-of-day price, change, volume and turnover, by valuation (P/E, dividend yield, P/B) and monthly revenue growth, and by profitability from the latest quarterly statements (eps, gross_margin, operating_margin, net_margin, roe, debt_ratio), e.g. {"min_roe": 15, "max_debt_ratio": 50}.',
     'For ETFs (types ["etf"]) dividend_yield is the last 12 months of cash distributions / close, computed here; they have no other fundamentals.',
     'Every filter is an optional min_/max_ bound, e.g. {"min_dividend_yield": 5, "max_pe_ratio": 15, "min_turnover": 100000000}. Rows missing a filtered metric are excluded.',
+    'Income screens check up to 10 possible individual filers and 10 insurers per exchange, plus cached filings. See statement_coverage for exclusions and balance_period for the debt ratio.',
     'Defaults to common stocks only; results are sorted by `sort_by` (default turnover, descending).',
     'Price filters use the latest (or given) trading day; fundamental filters always use the latest published snapshot, so `date` cannot be combined with them.',
     'Flow metrics use the same trading day as prices, so they work with `date`: foreign_net, trust_net, dealer_net and institutional_net are 外資 / 投信 / 自營商 / 三大法人 net buys in shares (negative = net sell; a stock no institution traded counts as 0), and margin_change / short_change are the day\'s 融資 / 融券 balance changes in shares (stocks not eligible for margin trading have none).',
@@ -198,7 +223,8 @@ export const screenStocksTool: Tool<Input> = {
     type: 'object',
     properties: {
       ...boundProperties,
-      market: { type: 'string', enum: ['tse', 'otc'], description: 'Omit for both markets.' },
+      currency: currencyInput,
+      market: { type: 'string', enum: ['tse', 'otc'], description: 'Restrict prices and technical history to one exchange. Omit for both exchanges on the same day, including history before a transfer.' },
       types: {
         type: 'array',
         minItems: 1,
@@ -230,8 +256,24 @@ export const screenStocksTool: Tool<Input> = {
   outputSchema: {
     type: 'object',
     properties: {
+      quote_sources: quoteSourcesSchema,
       date: { type: 'string', description: 'Trading date of the price data, and of the flow data when a flow metric is used' },
-      matched: { type: 'integer', description: 'Rows that passed every filter (before limit)' },
+      matched: { type: 'integer', description: 'Rows with the required metrics that passed every filter before limit. See statement_coverage for incomplete coverage.' },
+      statement_coverage: {
+        type: 'array', description: 'Per-market MOPS verification and availability for the selected security types, before filters and limit.',
+        items: {
+          type: 'object',
+          properties: {
+            market: { type: 'string', enum: ['tse', 'otc'] },
+            individual: companyCoverage,
+            insurance: companyCoverage,
+            requests: { ...count, description: 'Actual t164sb04 HTTP attempts including retries for both groups.' },
+            eligible: { ...count, description: 'Rows with all financial statement metrics required by filters and sort.' },
+            excluded_missing: { ...count, description: 'Rows missing one or more required statement metrics.' },
+            excluded_unverified: { ...count, description: 'Of excluded_missing, rows with an unverified company report.' },
+          },
+        },
+      },
       results: {
         type: 'array',
         items: {
@@ -239,12 +281,16 @@ export const screenStocksTool: Tool<Input> = {
           properties: {
             code: { type: 'string' }, name: { type: 'string' }, market: { type: 'string', enum: ['tse', 'otc'] },
             type: { type: 'string', enum: SECURITY_TYPES }, price: { type: 'number' }, change_percent: nullableNumber,
+            ...tradingUnitProperties,
             volume: nullableNumber, turnover: nullableNumber, pe_ratio: nullableNumber, dividend_yield: nullableNumber,
             pb_ratio: nullableNumber, revenue_yoy: nullableNumber, revenue_month: { type: ['string', 'null'] },
             ...Object.fromEntries(
               STATEMENT.map((metric) => [metric, { ...nullableNumber, description: `${METRICS[metric]}. null unless a statement metric is filtered or sorted on` }])
             ),
-            statement_period: { type: ['string', 'null'], description: 'Quarter of the statements used, e.g. "2026 Q3"' },
+            statement_period: { type: ['string', 'null'], description: 'Quarter of the income statement, e.g. "2026 Q3"' },
+            statement_source: incomeSourceSchema,
+            balance_period: { type: 'string', description: 'Balance sheet quarter for debt ratio and matching ROE calculations' },
+            balance_source: balanceSourceSchema,
             ...flowProperties,
             ...Object.fromEntries(
               TECHNICAL_METRIC_NAMES.map((metric) => [metric, { ...nullableNumber, description: `${TECHNICAL_METRICS[metric]}. Can be null when unused or lacking data.` }])
@@ -255,6 +301,7 @@ export const screenStocksTool: Tool<Input> = {
         },
       },
       filters: { type: 'object', description: 'The bounds that were applied' },
+      classification: { type: 'array', items: { type: 'object' }, description: 'Per-exchange dataset and industry classification date.' },
       notes: { type: 'array', items: { type: 'string' } },
     },
     required: ['date', 'matched', 'results', 'filters', 'notes'],
@@ -276,7 +323,11 @@ export const screenStocksTool: Tool<Input> = {
       }
       filters[metric] = { ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }) }
     }
-    const needsFundamentals = FUNDAMENTAL.some((metric) => filters[metric] || sort_by === metric)
+    const uses = (metric: Metric) => Boolean(filters[metric]) || sort_by === metric
+    const technicalUsed = TECHNICAL_METRIC_NAMES.filter(uses)
+    const depth = Math.max(0, ...technicalUsed.map((metric) => TECHNICAL_DEPTH[metric]), ...signals.map((name) => SIGNAL_DEPTH[name]))
+    if (depth > MAX_WARRANT_DAYS && allowed.has('warrant')) throw new ToolError('The longer technical windows do not cover warrants. Leave "warrant" out of types.')
+    const needsFundamentals = FUNDAMENTAL.some(uses)
     if (requested !== undefined && needsFundamentals) {
       throw new ToolError('Fundamental filters and sorting use the latest snapshot; remove `date` or the fundamental bounds.')
     }
@@ -291,45 +342,19 @@ export const screenStocksTool: Tool<Input> = {
       FLOWS[flow].metrics.some((metric) => filters[metric] || sort_by === metric)
     )
     const primary: Market = market ?? 'tse'
-    const unpublished: string[] = []
-    /** Wraps the price loader: a day counts only once the primary market has published every flow used. */
-    const withFlows = <T>(load: (day: string) => Promise<T | null>) => async (day: string): Promise<T | null> => {
-      const data = await load(day)
-      if (data === null) return null
+    const found = await findQuoteDay(requested, market, signal, async (day) => {
       for (const flow of flows) {
         const values = await loadFlowValues(flow, day, primary, signal).catch((error: unknown) => {
           throw new ToolError(`${errorText(error)} Retry later, or remove the ${FLOWS[flow].metrics.join(', ')} filters and sort_by.`)
         })
         if (values) continue
-        const missing = `${EXCHANGE[primary]} ${FLOWS[flow].label} for ${day} is not published yet (published around ${FLOWS[flow].publishedAround} Taipei)`
-        if (requested !== undefined) throw new ToolError(`${missing}. Try an earlier date, or omit date to screen the latest day that has it.`)
-        unpublished.push(missing)
-        return null
+        return `${EXCHANGE[primary]} ${FLOWS[flow].label} for ${day} is not published yet (published around ${FLOWS[flow].publishedAround} Taipei)`
       }
-      return data
-    }
-
-    let found
-    try {
-      found = await findTradingDay(requested, withFlows(async (day) =>
-        market === 'otc' ? loadTpexDaily(day, signal) : (await loadTwseDaily(day, signal))?.quotes ?? null
-      ))
-    } catch (error) {
-      throw new ToolError(error instanceof Error ? error.message : String(error))
-    }
-    if (found.date === null && unpublished.length) {
-      throw new ToolError(`${unpublished[0]}, and no trading day in ${found.tried} has it. Retry later, or remove the flow filters and sort_by.`)
-    }
-    if (found.date === null) throw new ToolError(noTradingDataMessage('closing quotes', found.tried, '14:30-15:00'))
-    const notes: string[] = []
-    if (found.fellBack) notes.push(`Latest available trading day: ${found.date}.`)
-    if (unpublished.length) notes.push(`${unpublished.join('; ')}, so prices and flows are from ${found.date}.`)
-
-    let quotes: DailyQuote[] = found.data
-    if (!market) quotes = [...quotes, ...((await loadTpexDaily(found.date, signal)) ?? [])]
+    }, allowed.has('warrant'))
+    const { quotes, notes } = found
+    if (found.fellBack) notes.unshift(`Latest available trading day: ${found.date}.`)
 
     const markets: Market[] = market ? [market] : ['tse', 'otc']
-    // The primary market's flows are cached by withFlows; another market's gap only leaves its stocks without them.
     const flowValues = new Map<string, FlowValues>()
     /**
      * The institutional tables leave out stocks no institution traded (T86 for 2026-11-24, checked 2026-11-25), so a
@@ -353,7 +378,8 @@ export const screenStocksTool: Tool<Input> = {
       }
     }
     const flowValue = (quote: DailyQuote, metric: Metric) =>
-      flowValues.get(quote.code)?.[metric] ?? (INSTITUTIONAL.includes(metric) && institutionalMarkets.has(quote.market) ? 0 : null)
+      flowValues.get(quote.code)?.[metric] ?? (INSTITUTIONAL.includes(metric) && institutionalMarkets.has(quote.market) &&
+        classifySecurity(quote.code, found.date) !== 'warrant' ? 0 : null)
 
     const valuations = new Map<string, Valuation>()
     const revenues = new Map<string, ReturnType<typeof parseRevenue>>()
@@ -377,17 +403,32 @@ export const screenStocksTool: Tool<Input> = {
       }
     }
 
-    const uses = (metric: Metric) => Boolean(filters[metric]) || sort_by === metric
-
     // Statement metrics: every company's latest quarter, only when one of them is used.
     const statements = new Map<string, Statements>()
+    const statementCoverage: (StatementCoverage & { eligible: number; excluded_missing: number; excluded_unverified: number })[] = []
     if (STATEMENT.some(uses)) {
       for (const entry of markets) {
-        const loaded = await loadLatestStatements(entry, signal, { balanceSheet: NEEDS_BALANCE.some(uses) })
-        notes.push(...loaded.warnings.map((warning) => `${warning}, so those companies fail its filters.`))
+        const eligible = new Set(quotes.filter((quote) =>
+          quote.market === entry && allowed.has(classifySecurity(quote.code, found.date))).map((quote) => quote.code))
+        const loaded = await loadLatestStatements(entry, signal, {
+          balanceSheet: NEEDS_BALANCE.some(uses), eligible, margin: filters.net_margin,
+          verifyIndividual: STATEMENT.some((metric) => metric !== 'debt_ratio' && uses(metric)),
+        })
+        notes.push(...loaded.warnings)
         for (const [code, value] of loaded.results) statements.set(code, value)
+        const required = STATEMENT.filter(uses)
+        let excluded_missing = 0
+        let excluded_unverified = 0
+        for (const code of eligible) {
+          const values = statementValues(loaded.results.get(code))
+          if (!required.some((metric) => values[metric] === null)) continue
+          excluded_missing++
+          if (loaded.unverified.has(code)) excluded_unverified++
+        }
+        statementCoverage.push({ ...loaded.coverage, eligible: eligible.size - excluded_missing, excluded_missing, excluded_unverified })
+        if (excluded_missing) notes.push(`${entry}: ${excluded_missing} companies lack required statement values, including ${excluded_unverified} without a verified company filing. Only eligible rows enter matched and ranking before limit.`)
       }
-      notes.push('Statement metrics are year to date through each company\'s statement_period (ROE annualised from it), so compare companies on the same quarter.')
+      notes.push('Income metrics are year to date through statement_period. Debt ratio uses balance_period. Annualised ROE requires matching quarters and templates.')
     }
 
     // ETF yields are computed from distributions, as the exchanges publish none.
@@ -415,17 +456,13 @@ export const screenStocksTool: Tool<Input> = {
     const technicalValues = new Map<string, Partial<Record<TechnicalMetric, number>>>()
     /** Share changes inside the technical window, by code. */
     let restated = new Map<string, PriceAdjustment[]>()
-    const technicalUsed = TECHNICAL_METRIC_NAMES.filter(uses)
     const rankPeriods = RANK_PERIODS.filter((period) => uses(`rs_rank_${period}d`))
     const signalValues = new Map<string, Set<Signal>>()
-    if (technicalUsed.length || signals.length) {
-      const depth = Math.max(...technicalUsed.map((metric) => TECHNICAL_DEPTH[metric]), ...signals.map((name) => SIGNAL_DEPTH[name]))
-      if (depth > MAX_WARRANT_DAYS && allowed.has('warrant')) throw new ToolError('The longer technical windows do not cover warrants. Leave "warrant" out of types.')
+    if (depth > 0) {
       // A market filter limits the result rows, never the comparison group for a rank.
       let universe = quotes
       if (rankPeriods.length && market) {
-        const other = market === 'tse' ? await loadTpexDaily(found.date, signal) : (await loadTwseDaily(found.date, signal))?.quotes
-        universe = [...quotes, ...(other ?? [])]
+        universe = (await findQuoteDay(found.date, undefined, signal)).quotes
       }
       const loaded = await loadMarketDays({
         latest: { date: found.date, quotes: universe }, market: rankPeriods.length ? undefined : market, depth, warrants: allowed.has('warrant'), begun,
@@ -437,7 +474,7 @@ export const screenStocksTool: Tool<Input> = {
         const more = missing.length > 5 ? ` and ${missing.length - 5} more days` : ''
         notes.push(`TPEx quotes for ${missing.slice(0, 5).map(({ day }) => day).join(', ')}${more} unavailable (${missing[0].reason}), so TPEx technical metrics skip ${missing.length > 1 ? 'those days' : 'that day'}.`)
       }
-      const wanted = new Set(quotes.filter((quote) => allowed.has(classifySecurity(quote.code))).map((quote) => quote.code))
+      const wanted = new Set(quotes.filter((quote) => allowed.has(classifySecurity(quote.code, found.date))).map((quote) => quote.code))
       const series = new Map<string, TechnicalBar[]>()
       const add = (day: string, dayBars: DayBars) => {
         for (const [code, bar] of dayBars) {
@@ -453,11 +490,31 @@ export const screenStocksTool: Tool<Input> = {
           series.set(code, bars)
         }
       }
-      for (const { date: day, bars } of days) for (const dayBars of bars) add(day, dayBars)
-      for (const [code, bars] of series) {
-        if (technicalUsed.length) technicalValues.set(code, technicals(bars, technicalUsed))
-        if (signals.length) signalValues.set(code, signalsOf(bars, signals))
+      for (const { date: day, bars } of days) {
+        if (market && rankPeriods.length && day !== found.date) {
+          const selected = bars[market === 'tse' ? 0 : 1]
+          if (selected) add(day, selected)
+        } else {
+          for (const dayBars of bars) add(day, dayBars)
+        }
       }
+      const gaps = new Set<string>()
+      for (const [code, bars] of series) {
+        if (technicalUsed.length) {
+          const values = technicals(bars, technicalUsed)
+          technicalValues.set(code, values)
+          for (const period of [20, 240] as const) {
+            if (bars.length < period) continue
+            for (const name of [`from_${period}d_high`, `from_${period}d_low`] as const) {
+              if (technicalUsed.includes(name) && values[name] === undefined) gaps.add(name)
+            }
+          }
+        }
+        if (signals.length) signalValues.set(code, signalsOf(bars, signals))
+        if (signals.some((name) => name.startsWith('kd_')) && bars.slice(0, SIGNAL_DEPTH.kd_golden_cross).some((bar) => bar.high === null || bar.low === null)) gaps.add('KD')
+      }
+      if (gaps.size) notes.push(`Missing intraday highs or lows affect ${[...gaps].join(', ')}. KD restarts after each gap.`)
+      if (market !== 'tse' && technicalUsed.includes('volume_ratio')) notes.push('TPEx daily quote volume includes block trades and can differ from individual history.')
       // Unlike a stock's own rolling windows, rank comparisons need matching calendar endpoints.
       for (const period of rankPeriods) {
         const start = days[period]
@@ -468,7 +525,7 @@ export const screenStocksTool: Tool<Input> = {
         const counts = { tse: 0, otc: 0 }
         for (const quote of universe) {
           const prior = earlier.get(quote.code)
-          if (!prior || classifySecurity(quote.code) !== 'stock') continue
+          if (!prior || classifySecurity(quote.code, found.date) !== 'stock') continue
           const factor = factorAt(restated.get(quote.code) ?? [], start.date)
           ratios.set(quote.code, quote.close / (prior.close * factor))
           counts[quote.market]++
@@ -490,33 +547,38 @@ export const screenStocksTool: Tool<Input> = {
     }
 
     // Industry: the company profile datasets, only when the filter is used.
-    const industries = industry ? await loadIndustries(markets, signal) : null
+    const industries = industry ? await loadIndustries(markets, signal, found.date) : null
+    if (industries) notes.push(...industries.warnings)
     for (const failure of industries?.failures ?? []) {
       notes.push(`${EXCHANGE[failure.market]} company profiles unavailable, so those stocks lack industry and fail the industry filter: ${failure.message}`)
     }
 
     const rows: Row[] = quotes.flatMap((quote) => {
-      const type = classifySecurity(quote.code)
+      const type = classifySecurity(quote.code, found.date)
       if (!allowed.has(type)) return []
       const valuation = valuations.get(quote.code)
       const revenue = revenues.get(quote.code)
+      const statement = statements.get(quote.code)
       return [{
         code: quote.code, name: quote.name, market: quote.market, type, price: quote.close,
+        ...tradingUnits(quote.code, found.date),
         change_percent: quote.change_percent, volume: quote.volume, turnover: quote.turnover,
         pe_ratio: valuation?.pe_ratio && valuation.pe_ratio > 0 ? valuation.pe_ratio : null,
         dividend_yield: type === 'etf'
           ? (etfYields.get(quote.market)?.(quote.code, quote.close).trailing_yield_percent ?? null)
           : (valuation?.dividend_yield_percent ?? null),
         pb_ratio: valuation?.pb_ratio ?? null,
-        ...statementValues(statements.get(quote.code)),
-        statement_period: statements.get(quote.code)?.income?.period ?? null,
+        ...statementValues(statement),
+        statement_period: statement?.income?.period ?? null,
+        ...(statement?.income && { statement_source: statement.income.source }),
+        ...(statement?.balance && { balance_period: statement.balance.period, balance_source: statement.balance.source }),
         revenue_yoy: revenue?.yoy_percent ?? null,
         revenue_month: revenue?.month ?? null,
         foreign_net: flowValue(quote, 'foreign_net'), trust_net: flowValue(quote, 'trust_net'),
         dealer_net: flowValue(quote, 'dealer_net'), institutional_net: flowValue(quote, 'institutional_net'),
         margin_change: flowValue(quote, 'margin_change'), short_change: flowValue(quote, 'short_change'),
         ...(Object.fromEntries(TECHNICAL_METRIC_NAMES.map((metric) => [metric, technicalValues.get(quote.code)?.[metric] ?? null])) as Record<TechnicalMetric, number | null>),
-        industry: industries?.industries.get(quote.code) ?? null,
+        industry: industries?.industries.get(quote.code) ?? (industries && type === 'tdr' ? '存託憑證' : null),
       }]
     })
 
@@ -527,11 +589,12 @@ export const screenStocksTool: Tool<Input> = {
         return (bound.min === undefined || value >= bound.min) && (bound.max === undefined || value <= bound.max)
       })
     const direction = order === 'asc' ? 1 : -1
-    const matched = rows
+    const filtered = rows
       .filter(passes)
       .filter((row) => !industry || (row.industry !== null && industry.names.has(row.industry)))
       .filter((row) => signals.every((name) => signalValues.get(row.code)?.has(name)))
       .filter((row) => row[sort_by] !== null)
+    const matched = oneCurrency(filtered, input.currency, uses('price') || uses('turnover'), notes)
       .sort((left, right) => direction * ((left[sort_by] as number) - (right[sort_by] as number)))
 
     const results = matched.slice(0, limit)
@@ -546,6 +609,15 @@ export const screenStocksTool: Tool<Input> = {
         notes.push(`${row.code}: technical metrics are restated for its ${describeShareChanges(changed)}; volume_ratio is left out when that falls in the last 5 trading days.`)
       }
     }
-    return { date: found.date, matched: matched.length, results, filters: { ...filters, ...(industry ? { industry: [...industry.names] } : {}), ...(signals.length ? { signals } : {}) }, notes }
+    return {
+      date: found.date, matched: matched.length, results, notes,
+      ...(statementCoverage.length && { statement_coverage: statementCoverage }),
+      ...(found.quote_sources && { quote_sources: found.quote_sources }),
+      ...(industries && { classification: industries.coverage }),
+      filters: {
+        ...filters, ...(input.currency && { currency: input.currency }),
+        ...(industry && { industry: [...industry.names] }), ...(signals.length && { signals }),
+      },
+    }
   },
 }

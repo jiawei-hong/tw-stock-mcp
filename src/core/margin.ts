@@ -1,7 +1,9 @@
 import { cacheIfSettled } from './disk-cache.js'
+import { checkFlowDate, flowCachePolicy, flowInteger } from './flow-report.js'
 import { requestJson } from './http.js'
-import { type Market, strictNumber } from './market.js'
+import { type Market, marketDate } from './market.js'
 import { DailyCache } from './trading-day.js'
+import { tradingUnits } from './trading-units.js'
 
 /**
  * 融資融券 (margin purchase and short sale) daily balances.
@@ -68,10 +70,10 @@ export type CreditSummary = {
   /** Shares. */
   short: CreditFlow
   /** 融資金額, TWD. */
-  margin_amount: CreditFlow
+  margin_amount: CreditFlow | null
 }
 
-export type MarginDay = { rows: MarginRow[]; summary: CreditSummary | null }
+export type MarginDay = { rows: MarginRow[]; summary: CreditSummary | null; summary_issue?: string }
 
 type Columns = Record<keyof CreditFlow | 'limit', number>
 
@@ -113,10 +115,10 @@ export function marginUrl(date: string, market: Market): string {
   return `https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?${query}`
 }
 
-type Table = { title?: unknown; data?: unknown; summary?: unknown }
-type Response = { stat?: unknown; date?: unknown; tables?: unknown }
+type Table = { title?: unknown; date?: unknown; data?: unknown; summary?: unknown; totalCount?: unknown }
+type Response = { stat?: unknown; date?: unknown; title?: unknown; tables?: unknown; total?: unknown }
 
-const number = (row: unknown[], index: number) => strictNumber(row[index]) ?? 0
+const number = (row: unknown[], index: number) => flowInteger(row, index, 'credit trading value')
 
 function flow(row: unknown[], columns: Record<keyof CreditFlow, number>, scale: number): CreditFlow {
   return {
@@ -128,26 +130,42 @@ function flow(row: unknown[], columns: Record<keyof CreditFlow, number>, scale: 
   }
 }
 
+function reconciles(flow: CreditFlow, short = false) {
+  const change = short ? flow.sell - flow.buy : flow.buy - flow.sell
+  return flow.balance === flow.previous_balance + change - flow.redemption
+}
+
 function restrictionsOf(note: unknown): Restriction[] {
   const text = typeof note === 'string' ? note : ''
   return Object.entries(RESTRICTIONS).flatMap(([symbol, restriction]) => (text.includes(symbol) ? [restriction] : []))
 }
 
-function parseRows(rows: unknown[], market: Market): MarginRow[] {
+function parseRows(rows: unknown[], market: Market, date: string | null): MarginRow[] {
   const layout = LAYOUT[market]
+  const seen = new Set<string>()
   return rows.flatMap((row) => {
-    if (!Array.isArray(row) || row.length < layout.width) return []
-    const code = String(row[0]).trim().toUpperCase()
+    if (!Array.isArray(row) || row.length < layout.width) throw new Error(`Incomplete margin row for ${Array.isArray(row) ? row[0] : market}`)
+    const code = String(row[0] ?? '').trim().toUpperCase()
     // TWSE's per-industry selections carry a 合計 row with a blank code.
-    if (!/^[A-Z0-9]+$/.test(code)) return []
+    if (!code && String(row[1]).trim() === '合計') return []
+    if (!/^[A-Z0-9]+$/.test(code)) throw new Error(`Invalid margin code: ${code}`)
+    if (seen.has(code)) throw new Error(`Duplicate margin row for ${code} on ${date}`)
+    seen.add(code)
+    const lot = tradingUnits(code, date).lot_size
+    if (!lot) throw new Error(`Unverified margin trading unit for ${code} on ${date}`)
+    const margin = flow(row, layout.margin, lot)
+    const short = flow(row, layout.short, lot)
+    if (!reconciles(margin) || !reconciles(short, true)) {
+      throw new Error(`Conflicting margin or short balance for ${code} on ${date}`)
+    }
     return [
       {
         code,
         name: String(row[1]).trim(),
         market,
-        margin: { ...flow(row, layout.margin, LOT), limit: number(row, layout.margin.limit) * LOT },
-        short: { ...flow(row, layout.short, LOT), limit: number(row, layout.short.limit) * LOT },
-        offset: number(row, layout.offset) * LOT,
+        margin: { ...margin, limit: number(row, layout.margin.limit) * lot },
+        short: { ...short, limit: number(row, layout.short.limit) * lot },
+        offset: number(row, layout.offset) * lot,
         restrictions: restrictionsOf(row[layout.note]),
       },
     ]
@@ -156,15 +174,18 @@ function parseRows(rows: unknown[], market: Market): MarginRow[] {
 
 function rowByLabel(rows: unknown, label: string, column: number): unknown[] | undefined {
   if (!Array.isArray(rows)) return undefined
-  return rows.find((row): row is unknown[] => Array.isArray(row) && String(row[column]).trim() === label)
+  const matches = rows.filter((row): row is unknown[] => Array.isArray(row) && String(row[column]).trim() === label)
+  if (matches.length > 1) throw new Error(`Duplicate summary category: ${label}`)
+  return matches[0]
 }
 
 function twseSummary(table: Table | undefined): CreditSummary | null {
+  if (!Array.isArray(table?.data) || !table.data.length) return null
   const row = (label: string) => rowByLabel(table?.data, label, 0)
   const margin = row(TWSE_TOTAL_LABELS.margin)
   const short = row(TWSE_TOTAL_LABELS.short)
   const amount = row(TWSE_TOTAL_LABELS.margin_amount)
-  if (!margin || !short || !amount) return null
+  if (!margin || !short || !amount) throw new Error('Incomplete TWSE margin summary or unexpected units')
   return {
     market: 'tse',
     margin: flow(margin, TWSE_TOTALS, LOT),
@@ -174,9 +195,10 @@ function twseSummary(table: Table | undefined): CreditSummary | null {
 }
 
 function tpexSummary(table: Table): CreditSummary | null {
+  if (!Array.isArray(table.summary) || !table.summary.length) return null
   const lots = rowByLabel(table.summary, TPEX_TOTAL_LABELS.lots, 1)
   const amount = rowByLabel(table.summary, TPEX_TOTAL_LABELS.margin_amount, 1)
-  if (!lots || !amount) return null
+  if (!lots || !amount) throw new Error('Incomplete TPEx margin summary or unexpected units')
   const { margin, short } = LAYOUT.otc
   return {
     market: 'otc',
@@ -201,16 +223,26 @@ export function parseMargin(data: unknown, market: Market, date?: string): Margi
     throw new Error(`Margin trading data unavailable: ${response.stat}`)
   }
   const tables = (Array.isArray(response.tables) ? response.tables : []) as Table[]
-  const stocks = market === 'tse' ? tables.find((table) => String(table.title).includes('融資融券彙總')) : tables[0]
+  const stockTables = market === 'tse' ? tables.filter((table) => String(table.title).includes('融資融券彙總')) : tables
+  const totals = market === 'tse' ? tables.filter((table) => String(table.title).includes('信用交易統計')) : []
+  if (stockTables.length > 1 || totals.length > 1) throw new Error('Duplicate margin trading table')
+  const stocks = stockTables[0]
   if (!stocks || !Array.isArray(stocks.data)) throw new Error('Invalid margin trading rows')
   if (!stocks.data.length) return null
-  const answered = response.date
-  if (date && typeof answered === 'string' && answered !== date.replaceAll('-', '')) {
-    throw new Error(`${market === 'tse' ? 'TWSE' : 'TPEx'} answered with margin data for ${answered} instead of ${date}`)
+  checkFlowDate(market, 'margin data', date, response.date, stocks.date, response.title, stocks.title)
+  if (totals.length) checkFlowDate(market, 'margin summary', date, response.date, totals[0].date, totals[0].title)
+  if (stocks.totalCount !== undefined && stocks.totalCount !== stocks.data.length) throw new Error('Incomplete margin table')
+  const asOf = date ?? marketDate(response.date)
+  const rows = parseRows(stocks.data, market, asOf)
+  const uniform = rows.every((row) => tradingUnits(row.code, asOf).lot_size === LOT)
+  if (!uniform) return { rows, summary: null, summary_issue: 'Incompatible lot sizes prevent conversion of market totals to shares' }
+  const summary = market === 'tse' ? twseSummary(totals[0]) : tpexSummary(stocks)
+  if (!summary) return { rows, summary: null, summary_issue: 'No credit summary table' }
+  if (!reconciles(summary.margin) || !reconciles(summary.short, true)) {
+    throw new Error(`Conflicting margin or short balance in ${market} market summary on ${asOf}`)
   }
-  const summary =
-    market === 'tse' ? twseSummary(tables.find((table) => String(table.title).includes('信用交易統計'))) : tpexSummary(stocks)
-  return { rows: parseRows(stocks.data, market), summary }
+  if (summary.margin_amount && !reconciles(summary.margin_amount)) summary.margin_amount = null
+  return { rows, summary }
 }
 
 const cache = new DailyCache()
@@ -221,8 +253,10 @@ export function resetMarginCache(): void {
 
 export function loadMargin(date: string, market: Market, signal?: AbortSignal, onNetwork?: () => void) {
   const url = marginUrl(date, market)
+  const parse = (data: unknown) => parseMargin(data, market, date)
+  const policy = flowCachePolicy(cacheIfSettled(date), parse)
   return cache.get(url, date, async () =>
-    parseMargin(await requestJson<unknown>(url, { signal, timeoutMs: 30_000, cache: cacheIfSettled(date), onNetwork }), market, date)
+    parse(await requestJson<unknown>(url, { signal, timeoutMs: 30_000, cache: policy, onNetwork }))
   )
 }
 
@@ -288,13 +322,17 @@ export function sblUrl(date: string, market: Market): string {
 }
 
 function sblFlow(row: unknown[]): SblFlow {
-  return {
+  const flow = {
     sell: number(row, SBL_COLUMNS.sell),
     returned: number(row, SBL_COLUMNS.returned),
     adjustment: number(row, SBL_COLUMNS.adjustment),
     previous_balance: number(row, SBL_COLUMNS.previous_balance),
     balance: number(row, SBL_COLUMNS.balance),
   }
+  if (flow.balance !== flow.previous_balance + flow.sell - flow.returned + flow.adjustment) {
+    throw new Error(`Conflicting securities lending balance for ${row[0] || row[1]}`)
+  }
+  return flow
 }
 
 function sumSbl(flows: SblFlow[]): SblFlow {
@@ -323,14 +361,17 @@ export function parseSbl(data: unknown, market: Market, date?: string): SblDay |
   const rows = market === 'tse' ? response.data : tables[0]?.data
   if (!Array.isArray(rows)) throw new Error('Invalid securities lending rows')
   if (!rows.length) return null
-  const answered = response.date
-  if (date && typeof answered === 'string' && answered !== date.replaceAll('-', '')) {
-    throw new Error(`${market === 'tse' ? 'TWSE' : 'TPEx'} answered with securities lending data for ${answered} instead of ${date}`)
-  }
+  checkFlowDate(market, 'securities lending data', date, response.date, tables[0]?.date, response.title, tables[0]?.title)
+  const count = response.total ?? tables[0]?.totalCount
+  if (count !== undefined && count !== rows.length) throw new Error('Incomplete securities lending table')
+  const seen = new Set<string>()
   const parsed: SblRow[] = rows.flatMap((row) => {
-    if (!Array.isArray(row) || row.length <= SBL_COLUMNS.note) return []
-    const code = String(row[0]).trim().toUpperCase()
-    if (!/^[A-Z0-9]+$/.test(code)) return []
+    if (!Array.isArray(row) || row.length <= SBL_COLUMNS.note) throw new Error('Incomplete securities lending row')
+    const code = String(row[0] ?? '').trim().toUpperCase()
+    if (!code && String(row[1]).trim() === SBL_TOTAL_LABEL) return []
+    if (!/^[A-Z0-9]+$/.test(code)) throw new Error(`Invalid securities lending code: ${code}`)
+    if (seen.has(code)) throw new Error(`Duplicate securities lending row for ${code} on ${response.date}`)
+    seen.add(code)
     const note = String(row[SBL_COLUMNS.note] ?? '')
     return [
       {
@@ -349,7 +390,9 @@ export function parseSbl(data: unknown, market: Market, date?: string): SblDay |
 
 export function loadSbl(date: string, market: Market, signal?: AbortSignal) {
   const url = sblUrl(date, market)
+  const parse = (data: unknown) => parseSbl(data, market, date)
+  const policy = flowCachePolicy(cacheIfSettled(date), parse)
   return cache.get(url, date, async () =>
-    parseSbl(await requestJson<unknown>(url, { signal, timeoutMs: 30_000, cache: cacheIfSettled(date) }), market, date)
+    parse(await requestJson<unknown>(url, { signal, timeoutMs: 30_000, cache: policy }))
   )
 }

@@ -220,6 +220,15 @@ describe('get_ownership', () => {
         url.pathname.endsWith('mopsfin_t187ap11_O') ? tpexInsiders : url.pathname.endsWith('mopsfin_t187ap02_O') ? tpexMajorHolders : tpexReport([tpex8291, tpex6488]),
     }
 
+    it('keeps coverage in the same order when only TPEx was cached first', async () => {
+      stubFetch(insiderRoutes)
+      await getOwnershipTool.run({ symbols: ['6488'], insiders: true }, context)
+      const input = { symbols: ['2330', '6488'], insiders: true }
+      const first = await getOwnershipTool.run(input, context)
+      const repeat = await getOwnershipTool.run(input, context)
+      expect(first.coverage).toEqual(repeat.coverage)
+    })
+
     it('sums directors\' holdings against issued shares, with pledges and holders of over 10%', async () => {
       stubFetch(insiderRoutes)
       const result = await getOwnershipTool.run({ symbols: ['2330', '6488', '0050'], insiders: true }, context)

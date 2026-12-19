@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { CACHE_DIR_ENV, resetDiskCache } from '../src/core/disk-cache.js'
+import { parseRevenue } from '../src/core/fundamentals.js'
 import {
   cacheIfRevenueFinal,
   latestReportableMonth,
@@ -60,12 +61,40 @@ function mopsRoute(pages: Record<string, PageRow[]>) {
 const tsmc = (revenue: number, lastYear: number, yoy: number): PageRow => ({ code: '2330', name: '台積電', revenue, lastYear, yoy })
 
 describe('MOPS revenue pages', () => {
+  it('preserves both published precisions and compares like-for-like growth from full amounts', () => {
+    const openapi = {
+      資料年月: '11511', 公司代號: '2330', '營業收入-當月營收': '561906541', '營業收入-上月營收': '586890319',
+      '營業收入-去年當月營收': '343613802', '營業收入-上月比較增減(%)': '-4.256975654764549',
+      '營業收入-去年同月增減(%)': '63.52851303685409', '累計營業收入-當月累計營收': '5047523834',
+      '累計營業收入-去年累計營收': '3474050704', '累計營業收入-前期比較增減(%)': '45.292175159916724',
+    }
+    const html = `上市公司115年11月份<tr><td>2330</td><td>台積電</td><td>561,906,541</td><td>586,890,319</td>
+      <td>343,613,802</td><td>-4.25</td><td>63.52</td><td>5,047,523,834</td><td>3,474,050,704</td>
+      <td>45.29</td><td>因先進製程產品需求增加所致。</td></tr>`
+    const recomputed = { mom_percent: -4.26, yoy_percent: 63.53, ytd_yoy_percent: 45.29 }
+    expect(parseRevenuePage(html).companies.get('2330')).toMatchObject({
+      mom_percent: -4.25, yoy_percent: 63.52,
+      growth: { reported: { mom_percent: '-4.25', yoy_percent: '63.52' }, recomputed },
+    })
+    expect(parseRevenue(openapi)).toMatchObject({
+      mom_percent: -4.26, yoy_percent: 63.53,
+      growth: { reported: { mom_percent: '-4.256975654764549', yoy_percent: '63.52851303685409' }, recomputed },
+    })
+    expect(parseRevenue({ ...openapi, '營業收入-去年當月營收': '0' })).toMatchObject({
+      yoy_percent: null, growth: { recomputed: { yoy_percent: null } },
+    })
+    expect(parseRevenue({ ...openapi, 公司代號: '8299' }, 'otc')).toMatchObject({
+      growth: { dataset: 'mopsfin_t187ap05_O' },
+    })
+  })
+
   it('reads every company row of a real page, in TWD, and skips the 合計 row', () => {
     const page = parseRevenuePage(decode(domesticOctober))
     expect(page.month).toBe('2026-10')
     expect(page.published).toBe(true)
     expect([...page.companies.keys()]).toEqual(['1101', '2330', '2454'])
-    expect(page.companies.get('2330')).toEqual({
+    expect(page.companies.get('2330')).toMatchObject({
+      growth: { dataset: 't21sc03', recomputed: { mom_percent: 14.66, yoy_percent: 59.71 } },
       name: '台積電',
       month: '2026-10',
       revenue: 586_890_319_000,
@@ -232,6 +261,14 @@ describe('summariseRevenue', () => {
     // The streak stops at the gap.
     expect(summary.yoy_streak).toEqual({ direction: 'decline', months: 6 })
     expect(summary.latest_is_highest).toBe(true)
+  })
+
+  it('requires 12 complete month pairs and a nonzero denominator for trailing growth', () => {
+    for (const gap of [null, 0]) {
+      const months = Array.from({ length: 12 }, (_, index) =>
+        month(shiftMonth('2026-11', -index), 100, null, gap === null && index !== 5 ? 100 : gap))
+      expect(summariseRevenue(months)).toMatchObject({ trailing_12m_revenue: 1200, trailing_12m_yoy_percent: null })
+    }
   })
 
   it('has no streak when the latest YoY is unknown', () => {

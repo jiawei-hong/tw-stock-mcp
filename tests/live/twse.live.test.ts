@@ -136,6 +136,12 @@ describe('www.twse.com.tw', () => {
     const labels = rows(report).map((row) => String(row[0]).trim())
     expect(labels).toEqual(expect.arrayContaining(['自營商(自行買賣)', '自營商(避險)', '投信', '外資及陸資(不含外資自營商)', '外資自營商', '合計']))
     expect(violations(rows(report), (row) => [1, 2, 3].every((index) => strictNumber(row[index]) !== null)), 'rows without numbers').toEqual([])
+    const components = rows(report).filter((_, index) => !['合計', '外資自營商'].includes(labels[index]))
+    const total = rows(report)[labels.indexOf('合計')]
+    expect(components).toHaveLength(4)
+    for (const column of [1, 2, 3]) {
+      expect(shares(total, column)).toBe(components.reduce((sum, row) => sum + shares(row, column), 0))
+    }
     // parseSummary refuses an answer for another day.
     expect(parseSummary(report, session.date), 'parsed summary').not.toBeNull()
   })
@@ -164,6 +170,13 @@ describe('www.twse.com.tw', () => {
     // parseMargin refuses an answer for another day.
     const parsed = parseMargin(report, 'tse', session.date)
     expect(parsed?.summary, 'parsed market totals').not.toBeNull()
+    const credit = rows(totals).find((row) => row[0] === '融資(交易單位)')!
+    const short = rows(totals).find((row) => row[0] === '融券(交易單位)')!
+    const loans = rows(totals).find((row) => row[0] === '融資金額(仟元)')!
+    const end = (row: unknown[], buy: number, sell: number) => shares(row, 4) + shares(row, buy) - shares(row, sell) - shares(row, 3)
+    expect(parsed?.summary?.margin.balance).toBe(end(credit, 1, 2) * 1_000)
+    expect(parsed?.summary?.short.balance).toBe(end(short, 2, 1) * 1_000)
+    expect(parsed?.summary?.margin_amount?.balance ?? null).toBe(end(loans, 1, 2) === shares(loans, 5) ? shares(loans, 5) * 1_000 : null)
   })
 
   test('rwd/zh/exRight/TWT49U (ex-dividend results)', async () => {

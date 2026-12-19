@@ -4,7 +4,7 @@ import { resetMarketBarsCache } from '../src/core/market-bars.js'
 import { relativeStrengthRanks, signalsOf, type TechnicalBar, technicals } from '../src/core/technicals.js'
 import { type JsonSchema, validate } from '../src/mcp/schema.js'
 import { screenStocksTool } from '../src/tools/screen-stocks.js'
-import { shareTable, splitTable, stubFetch } from './fixtures.js'
+import { quoteFields, shareTable, splitTable, stubFetch } from './fixtures.js'
 
 /** Newest first, closes as given; high and low 1 either side; volume 1000 unless given. */
 const bars = (closes: number[], volumes: number[] = []): TechnicalBar[] =>
@@ -38,6 +38,15 @@ describe('technicals', () => {
     expect(technicals([])).toEqual({})
     // A missing volume on one of the six days: no ratio.
     expect(technicals([...bars([10, 10, 10, 10, 10]), { close: 10, high: 10, low: 10, volume: null }])).not.toHaveProperty('volume_ratio')
+  })
+
+  it('requires the actual highs and lows of each window independently', () => {
+    const sample = bars(Array(240).fill(100))
+    sample[19].high = null
+    sample[20].low = null
+    const values = technicals(sample)
+    expect(values).toMatchObject({ ma240_gap: 0, from_20d_low: 1.01, rsi14: 50, volume_ratio: 1 })
+    for (const name of ['from_20d_high', 'from_240d_high', 'from_240d_low']) expect(values).not.toHaveProperty(name)
   })
 
   it('seeds Wilder\'s RSI with the first 14 changes, 50 when nothing moved', () => {
@@ -96,6 +105,10 @@ describe('technicals', () => {
 
 describe('signalsOf', () => {
   const newestFirst = (oldestFirst: number[]) => bars([...oldestFirst].reverse())
+
+  it.each([3.01, 3.59])('does not infer a trend from 60 unchanged closes at %s', (price) => {
+    expect([...signalsOf(bars(Array(60).fill(price)))]).toEqual([])
+  })
 
   it('reads the order of the averages once there are 60 days', () => {
     const rise = Array.from({ length: 60 }, (_, index) => 100 + index)
@@ -161,13 +174,30 @@ describe('screen_stocks with technical metrics', () => {
     vi.unstubAllGlobals()
   })
 
+  it.each(['populated', 'empty'])('rejects a wrong-day report (%s) and can recover on retry', async (kind) => {
+    let wrongDay = true
+    stubFetch({
+      'www.twse.com.tw': (url) => {
+        const day = url.searchParams.get('date')!
+        const date = wrongDay && day === '20261125' ? '20261126' : day
+        const row = twseQuote('2330', date === '20261125' ? 105 : 100, 1000)
+        const data = date !== day && kind === 'empty' ? [] : [row]
+        return { stat: 'OK', date, tables: [{ fields: quoteFields.tse, title: '每日收盤行情', data }] }
+      },
+    })
+    const input = { market: 'tse' as const, date: '2026-11-26', sort_by: 'ma5_gap' as const }
+    await expect(screenStocksTool.run(input, context)).rejects.toThrow(/TWSE.*2026-11-25.*2026-11-26/)
+    wrongDay = false
+    expect(await screenStocksTool.run(input, context)).toMatchObject({ results: [{ code: '2330', ma5_gap: -0.99 }] })
+  })
+
   it('loads as many earlier days as the metrics need and screens both exchanges', async () => {
     const { calls } = stubFetch({
       'www.twse.com.tw': (url) => {
         const date = url.searchParams.get('date')!
         const age = DAYS.indexOf(date)
         if (age < 0) return { stat: '很抱歉，沒有符合條件的資料!' }
-        return { stat: 'OK', date, tables: [{ title: '每日收盤行情(全部)', data: ['2330', '2303'].map((code) => twseQuote(code, close(code, age), volume(code, age))) }] }
+        return { stat: 'OK', date, tables: [{ fields: quoteFields.tse, title: '每日收盤行情(全部)', data: ['2330', '2303'].map((code) => twseQuote(code, close(code, age), volume(code, age))) }] }
       },
       'www.tpex.org.tw': (url) => {
         const date = url.searchParams.get('date')!.replaceAll('/', '')
@@ -206,7 +236,7 @@ describe('screen_stocks with technical metrics', () => {
         if (age < 0) return { stat: '很抱歉，沒有符合條件的資料!' }
         const rows = [twseQuote('2303', 100 + age, 1000), twseQuote('030156', 5, 1000)]
         if (date !== SKIPPED) rows.push(twseQuote('2330', 1000 - age, 1000))
-        return { stat: 'OK', date, tables: [{ title: '每日收盤行情(全部)', data: rows }] }
+        return { stat: 'OK', date, tables: [{ fields: quoteFields.tse, title: '每日收盤行情(全部)', data: rows }] }
       },
       'www.tpex.org.tw': (url: URL) => {
         const date = url.searchParams.get('date')!.replaceAll('/', '')
@@ -373,7 +403,7 @@ describe('screen_stocks with technical metrics', () => {
           const date = url.searchParams.get('date')!
           const age = DAYS.indexOf(date)
           if (age < 0) return { stat: '很抱歉，沒有符合條件的資料!' }
-          return { stat: 'OK', date, tables: [{ title: '每日收盤行情(全部)', data: [twseQuote('2330', traded(age), 1000)] }] }
+          return { stat: 'OK', date, tables: [{ fields: quoteFields.tse, title: '每日收盤行情(全部)', data: [twseQuote('2330', traded(age), 1000)] }] }
         },
       },
       (url) =>
@@ -401,7 +431,7 @@ describe('screen_stocks with technical metrics', () => {
         }
         const date = url.searchParams.get('date')
         return date === DAYS[0]
-          ? { stat: 'OK', date, tables: [{ title: '每日收盤行情(全部)', data: [twseQuote('0050', 60, 1000), twseQuote('0056', 40, 1000)] }] }
+          ? { stat: 'OK', date, tables: [{ fields: quoteFields.tse, title: '每日收盤行情(全部)', data: [twseQuote('0050', 60, 1000), twseQuote('0056', 40, 1000)] }] }
           : { stat: '很抱歉，沒有符合條件的資料!' }
       },
     })

@@ -18,7 +18,7 @@ import {
 import { resetSecurityCache } from '../src/core/securities.js'
 import { getFundamentalsTool } from '../src/tools/get-fundamentals.js'
 import { screenStocksTool } from '../src/tools/screen-stocks.js'
-import { stubFetch, tdccRecords } from './fixtures.js'
+import { quoteFields, stubFetch, tdccRecords } from './fixtures.js'
 
 // Real TWSE BWIBBU_d table (2026-11-13), trimmed to a few rows.
 const TWSE_VALUATION_FIELDS = ['證券代號', '證券名稱', '收盤價', '殖利率(%)', '股利年度', '本益比', '股價淨值比', '財報年/季']
@@ -62,7 +62,7 @@ const insurerBalance = {
   歸屬於母公司業主之權益合計: '', 非控制權益: '', 權益總計: '10109589.00', 每股參考淨值: '45.21',
 }
 const tpexBalance = {
-  Date: '1151124', 年度: '115', 季別: '3', SecuritiesCompanyCode: '6488', CompanyName: '環球晶', 流動資產: '162070902.00',
+  Date: '1151113', 年度: '115', 季別: '3', SecuritiesCompanyCode: '6488', CompanyName: '環球晶', 流動資產: '162070902.00',
   資產總計: '301635986.00', 流動負債: '99157572.00', 負債總計: '155767745.00', 歸屬於母公司業主之權益合計: '145868241.00',
   非控制權益: '0.00', 權益總計: '145868241.00', 每股參考淨值: '276.21',
 }
@@ -139,18 +139,40 @@ describe('fundamentals parsing', () => {
   })
 
   it('converts monthly revenue from thousands of TWD', () => {
-    expect(parseRevenue(twseRevenue)).toEqual({
+    expect(parseRevenue(twseRevenue, 'tse')).toMatchObject({
+      growth: { dataset: 'opendata/t187ap05_L', recomputed: { mom_percent: null, yoy_percent: null } },
       month: '2026-10', revenue: 586_890_319_000, mom_percent: 14.66, yoy_percent: 59.71,
       ytd_revenue: 4_485_617_293_000, ytd_yoy_percent: 43.29, note: '因先進製程產品需求增加所致。',
     })
   })
 
   it('computes margins for general companies', () => {
-    expect(parseIncome(ciIncome)).toEqual({
+    expect(parseIncome(ciIncome)).toMatchObject({
+      source: { revenue_method: 'reported', revenue_fields: ['營業收入'] },
       period: '2026 Q3', basis: 'year_to_date', revenue: 3_898_726_974_000, gross_profit: 2_603_984_766_000,
       operating_income: 2_302_013_957_000, net_income: 2_042_106_112_000, eps: 78.75,
       gross_margin_percent: 66.79, operating_margin_percent: 59.05, net_margin_percent: 52.38,
     })
+  })
+
+  it('keeps net margin and ROE attributable to the parent when only the parent line disappears', () => {
+    const row = { ...ciIncome, '本期淨利（淨損）': '2042923054.00', '淨利（淨損）歸屬於非控制權益': '816942.00' }
+    const missing = { ...row, '淨利（淨損）歸屬於母公司業主': '' }
+    expect(parseIncome(row)).toMatchObject({ source: { net_income_method: 'reported_parent' } })
+    const recovered = parseIncome(missing)
+    expect(recovered).toMatchObject({
+      net_income: 2_042_106_112_000, net_margin_percent: 52.38,
+      source: { report_scope: 'consolidated', net_income_method: 'total_less_noncontrolling' },
+    })
+    expect(parseBalanceSheet(ciBalance, recovered)?.roe_annualised_percent).toBe(38.91)
+    expect(parseIncome({ ...missing, '淨利（淨損）歸屬於非控制權益': '0' })?.net_income).toBe(2_042_923_054_000)
+    for (const value of ['', '--', undefined, 'abc']) {
+      const warnings: string[] = []
+      const unknown = parseIncome({ ...missing, '淨利（淨損）歸屬於非控制權益': value }, { warnings })
+      expect(unknown).toMatchObject({ net_income: null, net_margin_percent: null, source: { net_income_method: 'unresolved' } })
+      expect(parseBalanceSheet(ciBalance, unknown)?.roe_annualised_percent).toBeNull()
+      expect(warnings).toContainEqual(expect.stringMatching(/2330.*parent/))
+    }
   })
 
   it('uses net interest plus non-interest income as bank revenue', () => {
@@ -161,7 +183,8 @@ describe('fundamentals parsing', () => {
 
   it('reads financial holdings, which name non-interest income 利息以外淨收益', () => {
     const { 利息以外淨損益: nonInterest, ...rest } = bankIncome
-    expect(parseIncome({ ...rest, 利息以外淨收益: nonInterest })).toMatchObject({ revenue: 39_363_945_000 })
+    expect(parseIncome({ ...rest, 利息以外淨收益: nonInterest, 淨收益: '39363945' })).toMatchObject({ revenue: 39_363_945_000 })
+    expect(parseIncome({ ...rest, 利息以外淨收益: nonInterest })?.revenue).toBeNull()
   })
 
   it('derives debt ratio, current ratio and year-to-date and annualised ROE / ROA', () => {
@@ -178,7 +201,7 @@ describe('fundamentals parsing', () => {
       total_assets: 3_578_823_619_000, current_assets: null, current_ratio: null, debt_ratio_percent: 93.54,
       roe_ytd_percent: 7.51, roe_annualised_percent: 10.02, roa_ytd_percent: 0.49,
     })
-    expect(parseBalanceSheet(insurerBalance)?.equity_attributable_to_parent).toBe(10_109_589_000)
+    expect(parseBalanceSheet(insurerBalance)?.equity_attributable_to_parent).toBeNull()
     expect(parseBalanceSheet({ ...insurerBalance, 非控制權益: '109589.00' })?.equity_attributable_to_parent).toBe(10_000_000_000)
   })
 
@@ -239,7 +262,7 @@ describe('get_fundamentals', () => {
     vi.unstubAllGlobals()
   })
 
-  it('loads each market\'s datasets and stops walking income templates once all codes are found', async () => {
+  it('checks every accounting template for the latest quarter on each market', async () => {
     const { calls } = stubFetch({
       'openapi.tdcc.com.tw': () => tdccRecords,
       'www.twse.com.tw': () => twseValuationTable([twse2330Valuation]),
@@ -259,7 +282,7 @@ describe('get_fundamentals', () => {
       { input: '030156', reason: 'No fundamentals published for this security (ETNs, warrants and new listings have none).' },
     ])
     const twseIncomeCalls = calls.filter((url) => url.pathname.includes('t187ap06_L_'))
-    expect(twseIncomeCalls.map((url) => url.pathname.split('_').pop())).toEqual(['ci'])
+    expect(twseIncomeCalls.map((url) => url.pathname.split('_').pop())).toEqual(['ci', 'basi', 'bd', 'fh', 'ins', 'mim'])
     expect(result.warnings).toEqual([
       '6488: the exchange OpenAPI currently publishes no income statement for this company.',
     ])
@@ -323,8 +346,8 @@ describe('get_fundamentals include', () => {
     expect(globalWafers!.balance_sheet).toMatchObject({ period: '2026 Q3', debt_ratio_percent: 51.64, roe_ytd_percent: null })
     expect(globalWafers!.dividends).toMatchObject({ distributions: null, ex_dividends: [{ date: '2026-07-16', cash_dividend: 5.7 }] })
 
-    // The balance sheet is looked up under the income statement's template first.
-    expect(calls.filter((url) => url.pathname.includes('t187ap07_L_')).map((url) => url.pathname.split('_').pop())).toEqual(['ci'])
+    expect(calls.filter((url) => url.pathname.includes('t187ap07_L_')).map((url) => url.pathname.split('_').pop()))
+      .toEqual(['ci', 'basi', 'bd', 'fh', 'ins', 'mim'])
     expect(calls.find((url) => url.pathname.endsWith('TWT49U'))?.searchParams.get('startDate')).toBe('20250101')
     expect(calls.find((url) => url.pathname.endsWith('exDailyQ'))?.searchParams.get('endDate')).toBe('2026/11/13')
     expect(result.warnings).toEqual(['6488: the exchange OpenAPI currently publishes no income statement for this company.'])
@@ -366,8 +389,9 @@ describe('screen_stocks', () => {
           ])
         : ({
         stat: 'OK',
+        date: '20261113',
         tables: [{
-          title: '每日收盤行情',
+          fields: quoteFields.tse, title: '每日收盤行情',
           data: [
             quote('2330', '台積電', '2,350.00', '73,000,000,000'),
             quote('1102', '亞泥', '35.75', '276,000,000'),
@@ -376,7 +400,10 @@ describe('screen_stocks', () => {
           ],
         }],
       }),
-      'www.tpex.org.tw': (url) => (url.pathname.startsWith('/openapi/') ? [] : { stat: 'ok', tables: [{ data: [] }] }),
+      'www.tpex.org.tw': (url) => (url.pathname.startsWith('/openapi/') ? [] : {
+        stat: 'ok', date: '20261113',
+        tables: [{ fields: quoteFields.otc, data: [['6488', '環球晶', '480.00', '+5.00', '475.00', '480.00', '475.00', '478.00', '1,000', '478,000', '10']] }],
+      }),
       'openapi.twse.com.tw': () => [twseRevenue, { ...twseRevenue, 公司代號: '2603', '營業收入-去年同月增減(%)': '96.13' }],
     })
   })

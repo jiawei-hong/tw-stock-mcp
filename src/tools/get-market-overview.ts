@@ -55,7 +55,18 @@ export const getMarketOverviewTool: Tool<Input> = {
       sectors: { type: 'array', items: indexSchema, description: 'Sorted by change_percent, best first' },
       breadth: { type: ['object', 'null'], description: 'Common stocks only' },
       turnover: { type: 'object', description: 'TWD by category: total = stocks + etf + warrants + other (TDRs, innovation board, ETNs, ...)' },
-      institutional: { type: ['object', 'null'], description: 'TWSE net buy/sell in TWD; null if not published yet' },
+      institutional: {
+        type: ['object', 'null'],
+        description: 'TWSE BFI82U daily net trades in TWD. Null when the report is missing or inconsistent.',
+        properties: {
+          date: { type: 'string' }, dataset: { type: 'string', enum: ['BFI82U'] }, unit: { type: 'string', enum: ['TWD'] },
+          foreign_net: { type: 'number', description: 'Foreign investors excluding foreign dealers.' },
+          foreign_dealer_net: { type: 'number', description: 'Already counted in dealer_net.' },
+          dealer_net: { type: 'number', description: 'Dealer proprietary trades plus hedging.' },
+          trust_net: { type: 'number' },
+          total_net: { type: 'number', description: 'Sum of foreign_net, dealer_net and trust_net.' },
+        },
+      },
       usd_twd: {
         type: ['object', 'null'],
         description: 'TAIFEX daily reference rate in TWD per USD (a fall means a stronger TWD), with its change from the previous published day. TAIFEX keeps only about the last 30 days; null (see notes) for older days or before it publishes.',
@@ -94,6 +105,7 @@ export const getMarketOverviewTool: Tool<Input> = {
       notes.push(`Showing the 5 best and 5 worst of ${ranked.length} sector indices; pass sectors "all" for every one.`)
     }
 
+    if (!data.breadth) notes.push(`TWSE common stock breadth is missing or incomplete for ${date}.`)
     const turnover: Record<string, { turnover: number; volume: number; trades: number }> = {}
     for (const row of data.turnover) {
       const key = TURNOVER_ROWS[row.category]
@@ -102,11 +114,16 @@ export const getMarketOverviewTool: Tool<Input> = {
     // Remaining categories (TDRs, innovation board, ETNs, ...) so the parts add up to the total.
     const parts = ['stocks', 'etf', 'warrants'].map((key) => turnover[key]).filter(Boolean)
     if (turnover.total && parts.length === 3) {
-      turnover.other = {
+      const other = {
         turnover: turnover.total.turnover - parts.reduce((total, part) => total + part.turnover, 0),
         volume: turnover.total.volume - parts.reduce((total, part) => total + part.volume, 0),
         trades: turnover.total.trades - parts.reduce((total, part) => total + part.trades, 0),
       }
+      if (Object.values(other).every((value) => value >= 0)) turnover.other = other
+      else notes.push(`TWSE turnover categories exceed the reported total for ${date}, so other is omitted.`)
+    } else {
+      const missing = Object.values(TURNOVER_ROWS).filter((key) => !turnover[key])
+      notes.push(`TWSE turnover for ${date} lacks complete figures for ${missing.join(', ')}, so other is omitted.`)
     }
 
     const fx = loadUsdTwd(signal).then(
@@ -128,7 +145,8 @@ export const getMarketOverviewTool: Tool<Input> = {
       }
     )
     const institutional = await loadSummary(date, signal).catch((error: unknown) => {
-      notes.push(`Institutional summary unavailable: ${error instanceof Error ? error.message : String(error)}`)
+      signal.throwIfAborted()
+      notes.push(`Institutional summary BFI82U unavailable for ${date}: ${error instanceof Error ? error.message : String(error)}`)
       return null
     })
     if (institutional === null && !notes.some((note) => note.startsWith('Institutional'))) {
@@ -142,8 +160,11 @@ export const getMarketOverviewTool: Tool<Input> = {
       breadth: data.breadth,
       turnover,
       institutional: institutional && {
+        date,
+        dataset: 'BFI82U',
         unit: 'TWD',
-        foreign_net: institutional.foreign.net + institutional.foreign_dealer.net,
+        foreign_net: institutional.foreign.net,
+        foreign_dealer_net: institutional.foreign_dealer.net,
         trust_net: institutional.trust.net,
         dealer_net: institutional.dealer_proprietary.net + institutional.dealer_hedge.net,
         total_net: institutional.total.net,

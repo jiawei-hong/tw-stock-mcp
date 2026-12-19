@@ -56,7 +56,7 @@ If the first start never finishes, npm probably cannot reach `registry.npmjs.org
 | Tool | What it does |
 | --- | --- |
 | `get_stock_overview` | Everything in one call: quote, 1-month price summary, fundamentals, company profile (industry, listing date, capital), latest institutional and margin trading, foreign ownership against its ceiling, upcoming events and the past year's penalties, disclosure violations and changes of control, and the latest material announcements (重大訊息). For an ETF: fund type, tracked index, listing date, the last 12 months of distributions and the trailing yield. |
-| `compare_stocks` | 2–10 stocks side by side: close, 1M/3M/1Y price return and total return (dividends reinvested), P/E, P/B, yield (for ETFs, computed from their distributions), revenue YoY, margins and foreign ownership, with the highest, lowest and median per metric. Costs the same however many stocks you compare. |
+| `compare_stocks` | Compare 2–10 stocks by close, 1M/3M/1Y price and total return (dividends reinvested), P/E, P/B, yield (ETF distributions for funds), revenue YoY, margins and foreign ownership. Includes the highest, lowest and median per metric. |
 | `search_security` | Find securities by code or name fragment. Excludes warrants and convertible bonds unless asked. |
 | `get_quote` | Near-realtime quotes for up to 50 stocks/ETFs: price, change, OHLC, limits, volume, 5-level bid/ask, status. ETFs add estimated NAV, premium/discount and previous NAV; ETNs add the issuer's estimated indicative value (指標價值) and premium. |
 | `get_history` | Daily/weekly bars for up to a year, monthly/yearly bars for up to 10 years (from exchange statistics), with a summary, and moving averages (up to 240 days) and RSI, MACD, KD, Bollinger Bands, ATR, DMI/ADX, OBV and the [additional technical indicators](#technical-indicators) on windows up to a year. Prices before a split, par value change or capital reduction are always rescaled to the new share basis; with `adjusted: true`, they are dividend-adjusted too (還原股價) for total return. |
@@ -85,13 +85,54 @@ If the first start never finishes, npm probably cannot reach `registry.npmjs.org
 
 Conventions:
 
-- Prices and amounts in TWD (the exchanges' thousands-of-TWD figures are converted); dates and times in Asia/Taipei.
-- `get_quote` reports volume in lots (1 lot = 1,000 shares); every end-of-day tool reports shares. TPEx lots are converted so both exchanges match.
+- Dates and trading times use Asia/Taipei. Company financial amounts use TWD. Read each security's `currency` for prices and turnover. Mixed monetary rankings default to TWD. Pass `currency` to select USD or CNY.
+- `get_quote` uses regular lots or odd-lot shares as indicated by `volume_unit`. Read `lot_size` before converting. Most lots contain 1,000 shares. One lot of 00687C contains 100 fund units. End-of-day tools report shares or fund units.
 - End-of-day tools default to the latest trading day with published data and say which date they used.
 - Splits, reverse splits, par value changes and capital reductions (分割、反分割、變更面額、減資) are not price moves: wherever prices from different days are compared (history, comparisons, overviews, sector windows, technical screens), earlier prices are rescaled by the exchange's resume reference price and the response says so. Volume stays as traded.
 - The exchanges publish no ETF yield. The one here is the cash distributions with an ex-date in the last 12 months, restated across splits, divided by the latest close: it is not a forecast, and a fund listed less than a year ago shows less than a full year.
 - Unresolvable inputs come back in `unresolved` with suggestions instead of failing the whole call.
 - Slow multi-request calls (long history windows, multi-day institutional totals and streaks, revenue history, quarterly statement history, sector windows, technical screens) send progress notifications when the client asks for them.
+
+### Data quality and migration from 0.8.0
+
+These changes apply to builds from this branch. The install examples above pin the published 0.8.0 release.
+
+All tools accept `include_quality: true`. In method version 4, `quality.query_date` is the Taipei date of the call and `date_scope` identifies a market date, a series end or dates held on individual records. A market date alone cannot establish a stock's latest balance. Check individual dates, `coverage`, `warnings`, `notes` and `unresolved` even when omitting quality. The `sources` array records reads observed during the call. Retrieval timestamps are in UTC, disk hits have unknown retrieval times and memory hits or shared requests can leave the array empty.
+
+For example, use these arguments with `get_history` to request full-day TPEx amounts for one session.
+
+```json
+{"symbol":"8299","start":"2026-12-18","end":"2026-12-18","precision":"daily","include_quality":true}
+```
+
+Standard TPEx individual history uses rounded lots and thousands of the trading currency and excludes block trades. Daily precision includes block trades and loads an extra report per TPEx session, up to 31 calendar dates per call. Earlier indicator inputs and `get_technical_analysis` retain the individual history basis. The output `precision` distinguishes `daily`, `rounded` and long-window `statistics`. Daily precision requires a matching date, exchange, code, issuer name or verified alias, close and amounts. If these checks fail the query returns an error.
+
+For quarterly results, try these arguments with `get_fundamentals`.
+
+```json
+{"symbols":["2892","2330","8299"],"include":["history"],"quarters":3,"reported_eps":"latest"}
+```
+
+Quarterly `eps` prefers reported basic EPS. Check `eps_method`, `eps_basic_reported`, `eps_diluted_reported`, `eps_estimated` and `eps_year_to_date`. The default `latest` checks the latest quarter, `all` checks each quarter and `none` skips dedicated EPS lookups. An EPS conflict stays with the affected summary for its six-hour memory lifetime. A matching company filing can clear the conflict earlier. Expiration of the one-hour company cache or a failed lookup leaves the conflict in force. Each Q1–Q3 lookup adds a MOPS request per company before caching. Annual reports lack a separate Q4 column. A conflict in either cumulative input invalidates the dependent estimate. Independently verified quarterly EPS remains usable. For monthly growth, compare `growth.recomputed` across tools and use `growth.reported` for the source's published figures.
+
+From 2026, insurer margins use verified insurance revenue (保險收入). The insurance service result is separate in `insurance_service_result`. The latest statement loader checks all six templates on each requested exchange. Insurance revenue, individual income and cumulative EPS can require a company filing even with `reported_eps: "none"`. These filings are cached in memory. Inspect `income_statement.source` or `statement_source` in comparisons and screens for the dataset, revenue fields, `eps_dataset`, report scope and parent income method. Unverified denominators or parent income leave the affected ratios null.
+
+Company values must belong to a single matching report with verified scope, period and units in thousands of TWD. For individual filings, the verified company revenue or net revenue and cumulative EPS take priority when the summary disagrees. Conflicting profit figures leave dependent ratios null. A blank predecessor interest in an exchange or MOPS report blocks deriving parent income. A direct parent amount can still be used. ROE requires matching reporting periods and templates. Read `balance_period` and `balance_source` separately for the debt ratio.
+
+Income screens check up to ten possible individual filers and ten insurers per exchange, prioritizing potential net margin matches and then absolute net income. Previously verified filings can extend this coverage. For each market, `statement_coverage` counts candidates, verified and failed checks, cache hits, newly queried companies and candidates skipped at the limit. `requests` counts actual company-report HTTP attempts including retries. A warm call can have the same values with different access counts.
+
+The `eligible` count covers stocks with all required statement values before filters. `excluded_unverified` is the subset of `excluded_missing` lacking a verified filing. These stocks could still meet the thresholds. Only qualifying rows with usable values enter `matched` and ranking, then `limit` trims the result. Check the notes even without `include_quality`. Use `get_fundamentals` to verify a specific company.
+
+Clients with strict schemas should refresh `tools/list` and review these changes before upgrading.
+
+- Allow new fields, the `tdr` security type, `unknown_trade` quotes and nullable values. Keep missing amounts, prices, limits and `market_open` distinct from zero and false. Check `trading_status` for settlement-only days and `coverage[].availability` before interpreting empty events.
+- Omit `market` to follow known listing transfers in daily history. Check `partial_history`, `available_range` and the notes before using a series. Incomplete windows have a null summary. `listing_names` preserves the names in monthly reports for registered transfers. `recovered_sessions` identifies prices and full-day amounts recovered from daily exchange reports near a transfer. Dated empty reports and verified no-trade rows can bridge a closed day without adding a price. A recovered close must agree with the daily range and any comparable change. A gap confined to earlier indicator inputs can leave the summary intact while withholding moving averages and indicators. The local transfer register starts in 2001 and requires updates for new transfers and issuer names. Long-window statistics cover one exchange.
+- Common-stock screens and breadth exclude depositary receipts by trading date. To include them in a screen, pass `types: ["stock", "tdr"]`. Sector turnover covers classified stocks with a close at either endpoint and includes reported amounts on days without a close. Returns require both closes. Combined queries follow verified transfers using the end-date classification and weights. Unverified transferred issuers can leave weighted returns or institutional flows null while turnover and counts remain available. Use `transfers`, `close_gaps`, `turnover_gaps` and `flow_gaps` in each market's coverage to identify missing values. Combined queries require both markets' endpoint reports. A failed historical industry table is retried. If classification reports remain incomplete, the sector query fails.
+- Incomplete credit windows move to `unresolved` with `dates` and `missing_dates`. Missing securities borrowing and lending rows leave combined short interest null. Market amounts may be null even when share counts reconcile. Foreign dealer trades are already included in dealer totals. The overview's `foreign_net` excludes them and `foreign_dealer_net` identifies them separately.
+- Exact security codes take priority across both exchanges. A `.TW` or `.TWO` suffix forces a code lookup through any retries. Only `market` restricts the exchange, even if a suffix suggests another one. With a market filter, check `code_conflict` in search and `unresolved[].name_matches` in quotes. To select a different security with a matching name, pass its own code. Map aliases using `quotes[].inputs` and allow `lookup_failed` for directory failures. Event coverage applies to the effective date range even when both dates are omitted.
+- Conflicting holiday statuses yield `trading_status: "unknown"`, `market_open: null` and partial coverage before the event limit. Empty calendars (`confirmed_empty`) and undated placeholders (`unpublished`) are retried after 60 seconds. Neither establishes annual coverage. Valid schedules are cached for 30 minutes.
+- For warrant movers and screens, `quote_sources` identifies the closing reports used, including cache hits. During a recognized TWSE peak restriction, the server tries the same date and `ALL` scope once at `exchangeReport/MI_INDEX`. Check `fallback_reason` and notes. An explicitly requested date requires verified reports from every requested exchange.
+- For futures, an explicit unavailable date fails. A default request can fall back up to 14 calendar days. Compare `requested_date`, `date`, `source_dates` and `fallback_reason`. Conflicting duplicate headers, contradictory main positions and malformed position rows fail the request. Long minus short must reconcile exactly in contracts and within one thousand TWD in published monetary amounts. Conflicting option positions and put/call ratios leave affected values unavailable. Missing contracts or groups can make positions, changes and series values null. `previous_observation` gives the previous available date. Evidence of intervening or missing initial trading sessions appears in `position_gaps` and suppresses changes across that gap.
 
 **Prompts and resources**
 
@@ -103,6 +144,8 @@ Conventions:
 ### Technical indicators
 
 Use `get_technical_analysis` for a snapshot at the latest close or a past `date`. Its `daily` fields use the same names as the `indicators` requested from `get_history`. History computes indicators on daily bars even when returning weekly or monthly bars, with each reading as of `end_date`.
+
+Recursive indicators in stock and index history target 274 prior sessions. The `warmup` object reports the target, available earlier bars and total samples. Single-stock analysis can load up to 20 months. The market screen uses 55 closes for RSI and 90 for MACD crosses, so values near a threshold can differ.
 
 | Daily field or history indicator | Meaning | `screen_stocks` filter or signal |
 |---|---|---|

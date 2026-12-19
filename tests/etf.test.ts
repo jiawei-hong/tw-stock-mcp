@@ -160,6 +160,35 @@ describe('get_quote for ETFs', () => {
     expect(calls.some(isNavFeed)).toBe(false)
   })
 
+  it('pairs each listing with the NAV in its trading currency', async () => {
+    const prices = [
+      { a: '0050', e: 90, f: 90.19, g: -0.21, h: '89.5500', i: '20261218' },
+      { a: '006208', e: '202.55', f: '202.92', g: '-0.18', h: '201.49', i: '20261218' },
+      { a: '00636K', e: '7.59', f: '7.58', g: '0.13', h: '7.54', i: '20261218' },
+      { a: '00687C', e: '9.04', f: '9.0483', g: '-0.09', h: '9.0350', i: '20261218' },
+      { a: '00643K', e: '3.10', f: '3.08', g: '0.65', h: '3.09', i: '20261218' },
+    ]
+    const quotes = prices.map(({ a, e, i }) => misRow({ c: a, d: i, z: String(e), ex: a === '00687C' ? 'otc' : 'tse' }))
+    stubFetch({ 'mis.twse.com.tw': misHost(() => ({ a1: [{ msgArray: prices }] }), quotes) })
+    const result = await getQuoteTool.run({ symbols: prices.map((p) => p.a) }, context)
+    expect(result.quotes).toMatchObject(prices.map(({ a, f, g }, i) => ({
+      code: a,
+      nav: { estimated_nav: Number(f), currency: ['TWD', 'TWD', 'USD', 'USD', 'CNY'][i], premium_percent: Number(g) },
+    })))
+    expect(result.warnings).toEqual([])
+  })
+
+  it('preserves both observations but suppresses premiums for stale or conflicting NAVs', async () => {
+    const rows = [misRow({ c: '0050', d: '20261126' }), misRow({ c: '006208', d: '20261125', xf: '100|USD' })]
+    stubFetch({ 'mis.twse.com.tw': misHost(() => feed, rows) })
+    const result = await getQuoteTool.run({ symbols: ['0050', '006208'] }, context)
+    expect(result.quotes).toMatchObject([
+      { currency: 'TWD', nav: { estimated_nav: 90.45, currency: 'TWD', premium_percent: null } },
+      { currency: 'USD', nav: { estimated_nav: 203.53, currency: 'TWD', premium_percent: null } },
+    ])
+    expect(result.warnings).toMatchObject([expect.stringMatching(/0050.*date/), expect.stringMatching(/006208.*currency/)])
+  })
+
   it('has no premium without a trade, and says which ETFs have no published NAV', async () => {
     stubFetch({ 'mis.twse.com.tw': misHost(() => feed, quoteRows) })
     const result = await getQuoteTool.run({ symbols: ['00878', '00743'] }, context)
@@ -253,7 +282,7 @@ describe('get_quote for ETNs', () => {
     expect(etf).not.toHaveProperty('indicative_value')
     expect(etn).toMatchObject({
       code: '020020',
-      indicative_value: { estimated_value: 23.9162, premium_percent: -0.07, previous_value: 23.952, date: '2026-11-27', time: '13:33:25' },
+      indicative_value: { currency: 'TWD', estimated_value: 23.9162, premium_percent: -0.07, previous_value: 23.952, date: '2026-11-27', time: '13:33:25' },
     })
     expect(etn).not.toHaveProperty('nav')
     expect(result.warnings).toEqual([])

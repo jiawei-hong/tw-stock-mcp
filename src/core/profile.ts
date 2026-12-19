@@ -1,5 +1,8 @@
+import { cacheIfPastDay, isCompleteAnswer } from './disk-cache.js'
 import { loadDataset } from './fundamentals.js'
+import { requestJson } from './http.js'
 import { type Market, marketDate } from './market.js'
+import { DailyCache } from './trading-day.js'
 
 /**
  * Company profiles (上市 / 上櫃公司基本資料) from the OpenAPI full-market datasets:
@@ -173,19 +176,116 @@ export function resolveIndustries(inputs: readonly string[]): { names: Set<strin
   return { names, unknown }
 }
 
-/** Industry names by code across markets, loaded one market at a time; a market that fails is listed, not thrown. */
-export async function loadIndustries(
-  markets: readonly Market[],
-  signal?: AbortSignal
-): Promise<{ industries: Map<string, string | null>; failures: { market: Market; message: string }[] }> {
+type IndustryTable = { title?: string; date?: string; fields?: string[]; data?: unknown[][]; totalCount?: number }
+type IndustryReport = { stat?: string; date?: string; tables?: IndustryTable[] }
+
+const industryCache = new DailyCache()
+
+export function resetSectorIndustriesCache(): void {
+  industryCache.clear()
+}
+
+async function industryMembers(market: Market, date: string, type: string, signal?: AbortSignal) {
+  const url = market === 'tse'
+    ? new URL('https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX')
+    : new URL('https://www.tpex.org.tw/www/zh-tw/afterTrading/otc')
+  url.search = new URLSearchParams({ date: date.replaceAll('-', market === 'tse' ? '' : '/'), type, response: 'json' }).toString()
+  const parse = (report: IndustryReport) => {
+    if (report.stat?.includes('沒有符合條件')) return []
+    const table = report.tables?.find((entry) => entry.title?.includes('每日收盤行情'))
+    if (report.stat?.toLowerCase() !== 'ok' || marketDate(report.date) !== date || !Array.isArray(table?.data)
+      || (table.date && marketDate(table.date) !== date)
+      || (table.totalCount !== undefined && table.totalCount !== table.data.length)) {
+      throw new Error('Incomplete or wrong-date industry table')
+    }
+    if (!table.data.length) return []
+    if (market === 'tse' && industryCode(table.title?.match(/每日收盤行情\(([^)]+)\)/)?.[1] ?? '') !== type) {
+      throw new Error('Unexpected industry in MI_INDEX')
+    }
+    if (!/^(證券)?代號$/.test(table.fields?.[0] ?? '')) throw new Error('Missing security code column')
+    return table.data.map((row) => String(row[0] ?? '').trim()).filter(Boolean)
+  }
+  return industryCache.get(url.href, date, async () => {
+    const cache = cacheIfPastDay(date)
+    if (cache?.mode === 'immutable') {
+      cache.complete = (data) => {
+        try {
+          return isCompleteAnswer(data, cache) && parse(data as IndustryReport).length > 0
+        } catch {
+          return false
+        }
+      }
+    }
+    return parse(await requestJson<IndustryReport>(url.href, { signal, cache }))
+  })
+}
+
+export async function loadSectorIndustries(market: Market, date: string, signal?: AbortSignal, requireComplete = false) {
+  const warnings: string[] = []
+  const industries = new Map<string, string>()
+  const profiles = await loadProfiles(market, signal).catch(() => {
+    signal?.throwIfAborted()
+    return null
+  })
+  const asOf = profiles?.values().next().value?.as_of
+  if (profiles && asOf && asOf <= date && [...profiles.values()].every((profile) => profile.as_of === asOf)) {
+    for (const [code, profile] of profiles) {
+      if (profile.industry && (!profile.listing_date || profile.listing_date <= date)) industries.set(code, profile.industry)
+    }
+    return { industries, classification_as_of: asOf, source: market === 'tse' ? 't187ap03_L' : 'mopsfin_t187ap03_O', warnings }
+  }
+
+  const skip = market === 'tse' ? ['32', '33', '80', '91'] : ['01', '09', '12', '18', '19', '91']
+  const groups = [...INDUSTRIES].filter(([code]) => !skip.includes(code))
+  const results = await Promise.allSettled(groups.map(([code]) => industryMembers(market, date, code, signal)))
+  signal?.throwIfAborted()
+  const failed = results.flatMap((result, index) => result.status === 'rejected' ? [index] : [])
+  if (requireComplete && failed.length && failed.length < groups.length) {
+    const retry = await Promise.allSettled(failed.map((index) => industryMembers(market, date, groups[index][0], signal)))
+    signal?.throwIfAborted()
+    failed.forEach((index, i) => { results[index] = retry[i] })
+  }
+  const missing: string[] = []
+  const ambiguous = new Set<string>()
+  results.forEach((result, index) => {
+    const [, industry] = groups[index]
+    if (result.status === 'rejected') {
+      missing.push(industry)
+      return
+    }
+    for (const code of result.value) {
+      if (industries.has(code)) ambiguous.add(code)
+      industries.set(code, industry)
+    }
+  })
+  for (const code of ambiguous) industries.delete(code)
+  const source = market === 'tse' ? 'MI_INDEX' : 'afterTrading/otc'
+  if (!industries.size) throw new Error(`No dated industry membership available from ${source} for ${date}.`)
+  if (missing.length) warnings.push(`${source} membership unavailable for ${date}: ${missing.join(', ')}.`)
+  if (ambiguous.size) warnings.push(`${source} conflicting industries for ${date}: ${[...ambiguous].join(', ')}.`)
+  if (requireComplete && warnings.length) throw new Error(warnings.join(' '))
+  return { industries, classification_as_of: date, source, warnings }
+}
+
+export async function loadIndustries(markets: readonly Market[], signal?: AbortSignal, date?: string) {
   const industries = new Map<string, string | null>()
   const failures: { market: Market; message: string }[] = []
+  const coverage: { market: Market; classification_as_of: string; source: string }[] = []
+  const warnings: string[] = []
   for (const market of markets) {
     try {
-      for (const [code, profile] of await loadProfiles(market, signal)) industries.set(code, profile.industry)
+      if (date) {
+        const snapshot = await loadSectorIndustries(market, date, signal)
+        for (const [code, industry] of snapshot.industries) industries.set(code, industry)
+        coverage.push({ market, classification_as_of: snapshot.classification_as_of, source: snapshot.source })
+        warnings.push(...snapshot.warnings)
+      } else {
+        for (const [code, profile] of await loadProfiles(market, signal)) industries.set(code, profile.industry)
+      }
     } catch (error) {
+      signal?.throwIfAborted()
       failures.push({ market, message: error instanceof Error ? error.message : String(error) })
     }
   }
-  return { industries, failures }
+  return { industries, failures, warnings, coverage }
 }

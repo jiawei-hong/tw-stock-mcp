@@ -11,7 +11,6 @@ const STOCKS = 'tse_2330.tw|otc_2330.tw|tse_6488.tw|otc_6488.tw'
 
 type MisResponse = { rtcode?: unknown; msgArray?: unknown }
 
-/** quotes.ts toNumber(): digits after removing commas; "-" (no trade) is null. */
 const misNumber = (value: unknown) => typeof value === 'string' && (value === '-' || /^-?\d+(\.\d+)?$/.test(value.replace(/,/g, '').trim()))
 /** "_"-separated price or volume levels, e.g. "1050.0000_1055.0000_". */
 const levels = (value: unknown) => typeof value === 'string' && /^(?:-|(?:\d+(?:\.\d+)?_)*)$/.test(value)

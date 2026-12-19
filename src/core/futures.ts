@@ -1,6 +1,7 @@
 import type { CachePolicy } from './disk-cache.js'
 import { requestText } from './http.js'
-import { taipeiToday } from './market.js'
+import { isIsoDate, taipeiToday } from './market.js'
+import { isWeekend, previousDay } from './trading-day.js'
 
 /**
  * Futures and options positioning from TAIFEX (臺灣期貨交易所) CSV downloads.
@@ -40,24 +41,42 @@ export const TAIFEX_BASE = 'https://www.taifex.com.tw/cht/3'
 const THOUSAND = 1000
 const RECENT_TTL_MS = 30 * 60_000
 const PAST_TTL_MS = 6 * 60 * 60_000
+const MAX_FALLBACK_DAYS = 14
 
 export type Csv = { header: string[]; rows: Record<string, string>[] }
+class RefusedRange extends Error {}
 
 /** Parses a TAIFEX CSV download; null for the HTML page sent when there is no data. */
 export function parseTaifexCsv(text: string): Csv | null {
   const lines = text.replace(/^﻿/, '').split(/\r?\n/)
   const header = lines[0]?.split(',').map((cell) => cell.trim()) ?? []
   if (header[0] !== '日期' && header[0] !== '交易日期') {
-    if (/DateTime error/i.test(text)) throw new Error('TAIFEX refused the date range (DateTime error)')
-    if (/<html|<!DOCTYPE|alert\(/i.test(text)) return null
+    if (/alert\([^)]*DateTime error/i.test(text)) throw new RefusedRange('TAIFEX refused the date range (DateTime error)')
+    if (/alert\([^)]*查無資料/.test(text)) return null
     throw new Error(`unexpected TAIFEX download: ${text.slice(0, 80)}`)
   }
+  const duplicates = header.flatMap((name, index) => {
+    const first = header.indexOf(name)
+    return first === index ? [] : [{ name, first, index }]
+  })
   const rows = lines.slice(1).flatMap((line) => {
     const cells = line.split(',').map((cell) => cell.trim())
-    if (!/^\d{4}\/\d{2}\/\d{2}$/.test(cells[0] ?? '')) return []
+    if (!/^\d{4}\/\d{2}\/\d{2}$/.test(cells[0] ?? '')) {
+      if (cells.length > 1 || /^\d{4}/.test(cells[0]) || /<html/i.test(line)) throw new Error('invalid TAIFEX row date')
+      return []
+    }
+    if (!isIsoDate(isoDate(cells[0])) || cells.length < header.length || cells.slice(header.length).some(Boolean)) {
+      throw new Error('invalid TAIFEX row date or length')
+    }
+    for (const { name, first, index } of duplicates) {
+      if (cells[first] !== cells[index]) {
+        const identity = [isoDate(cells[0]), ...['商品名稱', '身份別', '買賣權別'].map((key) => cells[header.indexOf(key)])].filter(Boolean).join(' ')
+        throw new Error(`conflicting TAIFEX columns for ${identity}: ${name}`)
+      }
+    }
     return [Object.fromEntries(header.map((name, index) => [name, cells[index] ?? '']))]
   })
-  return { header, rows }
+  return { header: [...new Set(header)], rows }
 }
 
 /** "2026/12/09" -> "2026-12-09" */
@@ -93,7 +112,23 @@ export type Position = {
   net_oi_value: number | null
 }
 
-function position(row: Record<string, string>, side: { long: string; short: string; net: string }, netTraded: string, netTradedValue: string, netOi: string, netOiValue: string): Position {
+function rowIdentity(row: Record<string, string>): string {
+  return [isoDate(row['日期'] ?? row['交易日期']), row['商品名稱'], row['身份別'], row['買賣權別']].filter(Boolean).join(' ')
+}
+
+function position(row: Record<string, string>, side: { long: string; short: string }, netTraded: string, netTradedValue: string, netOi: string, netOiValue: string): Position {
+  const check = (field: string, netField: string, tolerance = 0) => {
+    const long = taifexNumber(row[side.long + field])
+    const short = taifexNumber(row[side.short + field])
+    const net = taifexNumber(row[netField])
+    if (long !== null && short !== null && net !== null && Math.abs(long - short - net) > tolerance) {
+      throw new Error(`conflicting TAIFEX position for ${rowIdentity(row)}: ${netField} (${long} - ${short} vs ${net})`)
+    }
+  }
+  check('交易口數', netTraded)
+  check('未平倉口數', netOi)
+  check('交易契約金額(千元)', netTradedValue, 1)
+  check('未平倉契約金額(千元)', netOiValue, 1)
   return {
     long_traded: taifexNumber(row[`${side.long}交易口數`]),
     short_traded: taifexNumber(row[`${side.short}交易口數`]),
@@ -111,19 +146,58 @@ function position(row: Record<string, string>, side: { long: string; short: stri
 /** date -> contract name -> group -> position */
 export type FuturesPositions = Map<string, Map<string, Partial<Record<Group, Position>>>>
 
+export const TAIEX_FUTURES = [
+  { name: '臺股期貨', code: 'TX', tx_lots: 1 },
+  { name: '小型臺指期貨', code: 'MTX', tx_lots: 1 / 4 },
+  { name: '微型臺指期貨', code: 'TMF', tx_lots: 1 / 20 },
+] as const
+
+export function taiexFuturesNetOi(
+  contracts: Map<string, Partial<Record<Group, Position>>>, group: Group, date: string, warnings?: Set<string>
+) {
+  let lots = 0
+  let value = 0
+  const missing: string[] = []
+  for (const future of TAIEX_FUTURES) {
+    if (future.code === 'TMF' && date < '2024-07-29') continue
+    const entry = contracts.get(future.name)?.[group]
+    if (entry?.net_oi == null || entry.net_oi_value === null) {
+      missing.push(future.code)
+      continue
+    }
+    lots += entry.net_oi * future.tx_lots
+    value += entry.net_oi_value
+  }
+  if (missing.length) {
+    warnings?.add(`TAIFEX ${date} ${group} is missing ${missing.join(', ')} open interest. TX-equivalent totals are unknown.`)
+    return { tx_equivalent_lots: null, value: null }
+  }
+  return { tx_equivalent_lots: Math.round(lots * 100) / 100, value }
+}
+
 export function parseInstitutionalFutures(csv: Csv): FuturesPositions {
   const result: FuturesPositions = new Map()
+  const seen = new Map<string, Record<string, string>>()
   for (const row of csv.rows) {
-    const group = GROUP_NAMES[row['身份別']]
-    if (!group) continue
     const date = isoDate(row['日期'])
     const contracts = result.get(date) ?? new Map()
     result.set(date, contracts)
+    const group = GROUP_NAMES[row['身份別']]
+    if (!group) continue
+    const key = `${date} ${row['商品名稱']} ${group}`
+    const prior = seen.get(key)
+    if (prior) {
+      if (csv.header.some((column) => column !== '身份別' && prior[column] !== row[column])) {
+        throw new Error(`conflicting TAIFEX futures rows for ${key}`)
+      }
+      continue
+    }
+    seen.set(key, row)
     const entry = contracts.get(row['商品名稱']) ?? {}
     contracts.set(row['商品名稱'], entry)
     entry[group] = position(
       row,
-      { long: '多方', short: '空方', net: '多空' },
+      { long: '多方', short: '空方' },
       '多空交易口數淨額',
       '多空交易契約金額淨額(千元)',
       '多空未平倉口數淨額',
@@ -133,27 +207,70 @@ export function parseInstitutionalFutures(csv: Csv): FuturesPositions {
   return result
 }
 
+function completePositions(csv: Csv, end: string, minimumDays: number): boolean {
+  const positions = parseInstitutionalFutures(csv)
+  if (positions.size < minimumDays) return false
+  for (const [day, contracts] of positions) {
+    if (GROUPS.some((group) => taiexFuturesNetOi(contracts, group, day).tx_equivalent_lots === null)) return false
+  }
+  const first = [...positions.keys()].sort()[0]
+  if (!first) return false
+  for (let day = end; day > first; day = previousDay(day)) {
+    if (!isWeekend(day) && !positions.has(day)) return false
+  }
+  return true
+}
+
 /** date -> group -> call / put positions (lots; values are premiums in TWD) */
 export type OptionsPositions = Map<string, Partial<Record<Group, { call?: Position; put?: Position }>>>
 
-export function parseInstitutionalOptions(csv: Csv): OptionsPositions {
-  const result: OptionsPositions = new Map()
+export type CompanionConflict = { date: string; message: string; traded: boolean }
+
+function groupRows(csv: Csv, keyFor: (row: Record<string, string>) => string) {
+  const grouped = new Map<string, Csv['rows']>()
   for (const row of csv.rows) {
+    const key = keyFor(row)
+    const rows = grouped.get(key) ?? []
+    rows.push(row)
+    grouped.set(key, rows)
+  }
+  return grouped
+}
+
+function differingColumns(rows: Csv['rows'], ignored: string[] = []) {
+  return Object.keys(rows[0]).filter((name) => !ignored.includes(name) && rows.some((row) => row[name] !== rows[0][name]))
+}
+
+export function parseInstitutionalOptions(csv: Csv, conflicts?: CompanionConflict[]): OptionsPositions {
+  const result: OptionsPositions = new Map()
+  const bySide = groupRows(csv, (row) => [row['日期'], row['商品名稱'], GROUP_NAMES[row['身份別']], row['買賣權別'].toUpperCase()].join(' '))
+  for (const rows of bySide.values()) {
+    const row = rows[0]
+    if (row['商品名稱'] !== '臺指選擇權') continue
     const group = GROUP_NAMES[row['身份別']]
     const right = row['買賣權別'].toUpperCase() === 'CALL' ? 'call' : row['買賣權別'].toUpperCase() === 'PUT' ? 'put' : null
     if (!group || !right) continue
     const date = isoDate(row['日期'])
-    const groups = result.get(date) ?? {}
-    result.set(date, groups)
-    const entry = (groups[group] ??= {})
-    entry[right] = position(
-      row,
-      { long: '買方', short: '賣方', net: '買賣' },
-      '交易口數買賣淨額',
-      '交易契約金額買賣淨額(千元)',
-      '未平倉口數買賣淨額',
-      '未平倉契約金額買賣淨額(千元)'
-    )
+    try {
+      const fields = differingColumns(rows, ['身份別', '買賣權別'])
+      if (fields.length) throw new Error(`conflicting TXO rows for ${date} ${group} ${right.toUpperCase()}: ${fields.join(', ')}`)
+      const side = position(
+        row,
+        { long: '買方', short: '賣方' },
+        '交易口數買賣淨額',
+        '交易契約金額買賣淨額(千元)',
+        '未平倉口數買賣淨額',
+        '未平倉契約金額買賣淨額(千元)'
+      )
+      const groups = result.get(date) ?? {}
+      result.set(date, groups)
+      const entry = (groups[group] ??= {})
+      entry[right] = side
+    } catch (error) {
+      if (!conflicts || !(error instanceof Error)) throw error
+      const traded = rows.some((entry) => (taifexNumber(entry['買方交易口數']) ?? 0) > 0 || (taifexNumber(entry['賣方交易口數']) ?? 0) > 0)
+      conflicts.push({ date, message: error.message, traded })
+    }
   }
   return result
 }
@@ -167,20 +284,28 @@ export type PutCallRatio = {
   oi_ratio_percent: number | null
 }
 
-export function parsePutCallRatios(csv: Csv): Map<string, PutCallRatio> {
-  return new Map(
-    csv.rows.map((row) => [
-      isoDate(row['日期']),
-      {
-        put_volume: taifexNumber(row['賣權成交量']),
-        call_volume: taifexNumber(row['買權成交量']),
-        volume_ratio_percent: taifexNumber(row['買賣權成交量比率%']),
-        put_oi: taifexNumber(row['賣權未平倉量']),
-        call_oi: taifexNumber(row['買權未平倉量']),
-        oi_ratio_percent: taifexNumber(row['買賣權未平倉量比率%']),
-      },
-    ])
-  )
+export function parsePutCallRatios(csv: Csv, conflicts?: CompanionConflict[]): Map<string, PutCallRatio> {
+  const result = new Map<string, PutCallRatio>()
+  for (const [date, rows] of groupRows(csv, (row) => isoDate(row['日期']))) {
+    const fields = differingColumns(rows)
+    if (fields.length) {
+      const message = `conflicting put/call ratios for ${date}: ${fields.join(', ')}`
+      if (!conflicts) throw new Error(message)
+      const traded = rows.some((entry) => (taifexNumber(entry['賣權成交量']) ?? 0) > 0 || (taifexNumber(entry['買權成交量']) ?? 0) > 0)
+      conflicts.push({ date, message, traded })
+      continue
+    }
+    const row = rows[0]
+    result.set(date, {
+      put_volume: taifexNumber(row['賣權成交量']),
+      call_volume: taifexNumber(row['買權成交量']),
+      volume_ratio_percent: taifexNumber(row['買賣權成交量比率%']),
+      put_oi: taifexNumber(row['賣權未平倉量']),
+      call_oi: taifexNumber(row['買權未平倉量']),
+      oi_ratio_percent: taifexNumber(row['買賣權未平倉量比率%']),
+    })
+  }
+  return result
 }
 
 export type FuturesQuote = {
@@ -202,6 +327,7 @@ export type FuturesQuote = {
 export function parseNearMonthQuotes(csv: Csv): Map<string, { regular: FuturesQuote; after_hours: FuturesQuote | null }> {
   const byDate = new Map<string, { regular: FuturesQuote[]; afterHours: FuturesQuote[] }>()
   for (const row of csv.rows) {
+    if (row['契約'] !== 'TX') continue
     const month = row['到期月份(週別)']
     // Monthly contracts only: weekly ones look like 202612W2, spreads like 202612/202701.
     if (!/^\d{6}$/.test(month)) continue
@@ -289,6 +415,30 @@ export function parseLargeTraders(csv: Csv, contract = 'TX'): Map<string, LargeT
 
 export type Download = 'futContractsDateDown' | 'callsAndPutsDateDown' | 'pcRatioDown' | 'futDataDown' | 'largeTraderFutDown'
 
+const REQUIRED_FIELDS: Record<Download, string[]> = {
+  futContractsDateDown: ['日期', '商品名稱', '身份別', '多空未平倉口數淨額'],
+  callsAndPutsDateDown: ['日期', '買賣權別', '身份別', '未平倉口數買賣淨額'],
+  pcRatioDown: ['日期', '買賣權成交量比率%', '買賣權未平倉量比率%'],
+  futDataDown: ['交易日期', '到期月份(週別)', '收盤價', '交易時段'],
+  largeTraderFutDown: ['日期', '商品(契約)', '到期月份(週別)', '交易人類別'],
+}
+
+function parseDownload(text: string, download: Download | undefined, end: string, start?: string) {
+  const csv = parseTaifexCsv(text)
+  if (csv && download && !REQUIRED_FIELDS[download].every((field) => csv.header.includes(field))) {
+    throw new Error(`unexpected TAIFEX ${download} columns`)
+  }
+  if (csv && download === 'futContractsDateDown') {
+    for (const row of csv.rows) {
+      const date = isoDate(row['日期'])
+      if ((start && date < start) || date > end) {
+        throw new Error(`TAIFEX position date ${date} outside the requested range ${start ?? ''} through ${end}`)
+      }
+    }
+  }
+  return csv
+}
+
 /** The form for one download over a date range (YYYY-MM-DD). */
 export function downloadForm(download: Download, start: string, end: string): Record<string, string> {
   const range = { queryStartDate: start.replaceAll('-', '/'), queryEndDate: end.replaceAll('-', '/') }
@@ -305,7 +455,7 @@ export function downloadForm(download: Download, start: string, end: string): Re
 }
 
 /** Disk-cache a range only once it ended before today in Asia/Taipei, and only a CSV with rows. */
-export function cacheIfPastRange(end: string, now = new Date()): CachePolicy | undefined {
+export function cacheIfPastRange(end: string, now = new Date(), download?: Download, start?: string, minimumDays = start && start < end ? 2 : 1): CachePolicy | undefined {
   if (end >= taipeiToday(now)) return undefined
   return {
     mode: 'immutable',
@@ -313,12 +463,28 @@ export function cacheIfPastRange(end: string, now = new Date()): CachePolicy | u
     complete: (data) => {
       if (typeof data !== 'string') return false
       try {
-        return (parseTaifexCsv(data)?.rows.length ?? 0) > 0
+        const csv = parseDownload(data, download, end, start)
+        if (!csv?.rows.length) return false
+        return completeDownload(csv, download, end, minimumDays)
       } catch {
         return false
       }
     },
   }
+}
+
+function completeDownload(csv: Csv, download: Download | undefined, end: string, minimumDays: number) {
+  if (download === 'futContractsDateDown' || download === 'callsAndPutsDateDown') {
+    const positionFields = csv.header.filter((name) => /口數|契約金額/.test(name))
+    if (csv.rows.some((row) => positionFields.some((name) => taifexNumber(row[name]) === null))) return false
+  }
+  if (download === 'futContractsDateDown') return completePositions(csv, end, minimumDays)
+  if (download === 'callsAndPutsDateDown' || download === 'pcRatioDown') {
+    const conflicts: CompanionConflict[] = []
+    const parsed = download === 'callsAndPutsDateDown' ? parseInstitutionalOptions(csv, conflicts) : parsePutCallRatios(csv, conflicts)
+    return parsed.size > 0 && !conflicts.length
+  }
+  return true
 }
 
 /** Downloads that take at most a month per request. */
@@ -351,13 +517,53 @@ export async function loadDownload(download: Download, start: string, end: strin
   return found.length ? { header: found[0].header, rows: found.flatMap((part) => part.rows) } : null
 }
 
-function loadRange(download: Download, start: string, end: string, signal?: AbortSignal): Promise<Csv | null> {
+export async function loadFuturesWindow(start: string, end: string, explicit: boolean, signal?: AbortSignal, days = 1) {
+  let reason: 'date_rejected' | 'not_published' | null = null
+  let through = end
+  for (let day = 0; day <= MAX_FALLBACK_DAYS && through >= start; day++, through = previousDay(through)) {
+    if (day && isWeekend(through)) continue
+    signal?.throwIfAborted()
+    let csv
+    try {
+      csv = await loadRange('futContractsDateDown', start, through, signal, Math.max(days, 2))
+    } catch (error) {
+      if (explicit || !(error instanceof RefusedRange)) throw error
+      reason = 'date_rejected'
+      continue
+    }
+    if (!csv?.rows.length) {
+      if (explicit) break
+      reason ??= 'not_published'
+      continue
+    }
+    const futures = parseInstitutionalFutures(csv)
+    const dates = [...futures.keys()].filter((date) => date >= start && date <= through).sort()
+    const latest = dates.at(-1)
+    if (!latest) throw new Error('unexpected TAIFEX futures data: no positions within the requested range')
+    if (latest !== end) {
+      if (explicit) throw new Error(`TAIFEX has no futures data for ${end}. Latest available day is ${latest}.`)
+      if (Date.parse(end) - Date.parse(latest) > MAX_FALLBACK_DAYS * 86_400_000) {
+        throw new Error(`TAIFEX latest positions on ${latest} are more than ${MAX_FALLBACK_DAYS} calendar days before ${end}.`)
+      }
+      reason ??= 'not_published'
+    }
+    return { futures, dates, latest, reason }
+  }
+  throw new Error(`TAIFEX has no futures data from ${start} to ${end} (${reason === 'date_rejected' ? 'date range refused' : 'a holiday period, or not yet published'}).`)
+}
+
+function loadRange(download: Download, start: string, end: string, signal?: AbortSignal, minimumDays = start < end ? 2 : 1): Promise<Csv | null> {
   const form = downloadForm(download, start, end)
-  const key = `${download}?${new URLSearchParams(form)}`
+  const key = `${download}?${new URLSearchParams(form)}#${minimumDays}`
   const hit = cache.get(key)
   if (hit && hit.expiresAt > Date.now()) return hit.csv
-  const policy = cacheIfPastRange(end)
-  const csv = requestText(`${TAIFEX_BASE}/${download}`, { form, encoding: 'big5', signal, cache: policy, timeoutMs: 30_000 }).then(parseTaifexCsv)
+  const policy = cacheIfPastRange(end, new Date(), download, start, minimumDays)
+  const csv = requestText(`${TAIFEX_BASE}/${download}`, { form, encoding: 'big5', signal, cache: policy, timeoutMs: 30_000 })
+    .then((text) => {
+      const table = parseDownload(text, download, end, start)
+      if (!table || !completeDownload(table, download, end, minimumDays)) cache.delete(key)
+      return table
+    })
   cache.set(key, { expiresAt: Date.now() + (policy ? PAST_TTL_MS : RECENT_TTL_MS), csv })
   csv.catch(() => cache.delete(key))
   return csv

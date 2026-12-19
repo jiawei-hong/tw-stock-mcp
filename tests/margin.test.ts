@@ -1,7 +1,9 @@
+import { resetDailyQuotesCache } from '../src/core/daily-quotes.js'
 import { marginUrl, parseMargin, resetMarginCache } from '../src/core/margin.js'
 import { resetSecurityCache } from '../src/core/securities.js'
 import { getMarginTradingTool } from '../src/tools/get-margin-trading.js'
-import { stubFetch, tdccRecords } from './fixtures.js'
+import { withQuality } from '../src/tools/quality.js'
+import { quoteFields, stubFetch, tdccRecords } from './fixtures.js'
 
 // The pause between days only spaces out real requests; skip it in tests.
 vi.mock('node:timers/promises', () => ({ setTimeout: () => Promise.resolve() }))
@@ -18,6 +20,11 @@ const twseTotals = [
   ['融資(交易單位)', '1,701,243', '248,616', '17,534', '8,529,881', '9,964,974'],
   ['融券(交易單位)', '14,004', '30,431', '2,771', '172,957', '186,613'],
   ['融資金額(仟元)', '27,267,479', '6,371,276', '1,198,553', '433,807,523', '453,505,173'],
+]
+const twseTotals1218 = [
+  ['融資(交易單位)', '337,843', '380,785', '13,996', '8,530,791', '8,473,853'],
+  ['融券(交易單位)', '20,817', '29,688', '7,467', '186,581', '187,985'],
+  ['融資金額(仟元)', '22,555,592', '24,050,594', '1,067,139', '424,526,530', '421,964,389'],
 ]
 // 2026-11-13, standing in for 2026-11-23 in the multi-day tests.
 const twseTotalsPrev = [
@@ -36,8 +43,8 @@ const twseResponse = (date: string, rows: string[][], totals = twseTotals) => ({
   stat: 'OK',
   date,
   tables: [
-    { title: '115年11月24日 信用交易統計', fields: ['項目', '買進', '賣出', '現金(券)償還', '前日餘額', '今日餘額'], data: totals },
-    { title: '115年11月24日 融資融券彙總 (全部)', data: rows },
+    { title: `115年${date.slice(4, 6)}月${date.slice(6)}日 信用交易統計`, fields: ['項目', '買進', '賣出', '現金(券)償還', '前日餘額', '今日餘額'], data: totals },
+    { title: `115年${date.slice(4, 6)}月${date.slice(6)}日 融資融券彙總 (全部)`, data: rows },
   ],
 })
 const tpexResponse = (date: string, rows: string[][], summary = tpexTotals) => ({
@@ -56,6 +63,21 @@ const askedDate = (url: URL) => {
 }
 
 describe('parseMargin', () => {
+  it('distinguishes zero from missing or inconsistent daily credit balances', () => {
+    const twse = ['2330', '台積電', '704', '1,326', '10', '28,596', '27,964', '6,483,091', '0', '13', '0', '5', '18', '6,483,091', '1', ' ']
+    const tpex = ['8299', '群聯', '7,270', '171', '176', '11', '7,254', '174', '13.1', '55,359', '267', '39', '4', '24', '278', '3', '0.5', '55,359', '0', '']
+    expect(parseMargin(twseResponse('20261218', [twse]), 'tse')?.rows[0]).toMatchObject({
+      margin: { balance: 27_964_000 }, short: { balance: 18_000, buy: 0 },
+    })
+    expect(parseMargin(tpexResponse('20261218', [tpex]), 'otc')?.rows[0]).toMatchObject({ margin: { balance: 7_254_000 }, short: { balance: 278_000 } })
+    for (const value of ['', '--', 'bad', '27,965']) {
+      const row = Object.assign([...twse], { 6: value })
+      expect(() => parseMargin(twseResponse('20261218', [row]), 'tse')).toThrow(/2330/)
+    }
+    expect(() => parseMargin(twseResponse('20261218', [twse.slice(0, 12)]), 'tse')).toThrow(/2330/)
+    expect(() => parseMargin(tpexResponse('20261218', [Object.assign([...tpex], { 14: '279' })]), 'otc')).toThrow(/8299/)
+  })
+
   it('maps the TWSE layout to shares so the balances reconcile', () => {
     const { rows } = parseMargin(twseResponse('20261124', [twse2330]), 'tse')!
     expect(rows).toEqual([
@@ -239,6 +261,7 @@ describe('get_margin_trading over several days', () => {
   const context = { signal: new AbortController().signal }
 
   beforeEach(() => {
+    resetDailyQuotesCache()
     resetMarginCache()
     resetSecurityCache()
     vi.useFakeTimers({ toFake: ['Date'] })
@@ -261,11 +284,98 @@ describe('get_margin_trading over several days', () => {
     vi.unstubAllGlobals()
   })
 
+  it('ends 1589 coverage at November 17 across single-day, multi-day and repeated requests with quality', async () => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const expired = ['1589', '永冠-KY', '0', '0', '0', '5', '5', '0', '0', '0', '0', '0', '0', '0', '0', 'OX!']
+    const { calls } = stubFetch({
+      'openapi.tdcc.com.tw': () => tdccRecords,
+      'www.twse.com.tw': (url) => {
+        const date = askedDate(url)!
+        return twseResponse(date, date <= '20261117' ? [twse2330, expired] : [twse2330])
+      },
+    })
+    const tool = withQuality(getMarginTradingTool)
+    const args = { date: '2026-11-18', days: 2, market: 'tse', symbols: ['1589', '2330'] }
+    const result = await tool.run(args, context)
+    expect(result.stocks).toMatchObject([{ code: '2330' }])
+    expect(result.unresolved).toMatchObject([{
+      input: '1589', dates: ['2026-11-17'], missing_dates: ['2026-11-18'], reason: expect.stringContaining('2026-11-18'),
+    }])
+    expect(tool.outputSchema?.properties).toHaveProperty('unresolved.items.properties.missing_dates')
+    const { quality, ...warm } = await tool.run({ ...args, include_quality: true }, context)
+    expect(warm).toEqual(result)
+    expect(quality).toMatchObject({ data_date: '2026-11-18', date_scope: 'market', method_version: 4 })
+    const before = await tool.run({ ...args, date: '2026-11-17', days: 1, symbols: ['1589'] }, context)
+    expect(before.stocks).toMatchObject([{ code: '1589', margin: { balance: 5000 }, short: { balance: 0 }, restrictions: ['margin_suspended', 'short_suspended', 'trading_halted'] }])
+    const only = await tool.run({ ...args, symbols: ['1589'] }, context)
+    expect(only.notes).not.toContainEqual(expect.stringMatching(/balance and limit from/))
+    expect(calls).toHaveLength(2)
+    const single = await tool.run({ ...args, days: 1, symbols: ['1589'] }, context)
+    expect(single).toMatchObject({ stocks: [], unresolved: [{ input: '1589', dates: [], missing_dates: ['2026-11-18'] }] })
+    const period = await tool.run({ market: 'tse', symbols: ['1589'], start: '2026-11-16', date: '2026-12-01' }, context)
+    expect(period).toMatchObject({
+      trading_days: 12, stocks: [], unresolved: [{
+        input: '1589', dates: ['2026-11-16', '2026-11-17'],
+        missing_dates: [
+          '2026-11-18', '2026-11-19', '2026-11-20', '2026-11-23', '2026-11-24',
+          '2026-11-25', '2026-11-26', '2026-11-27', '2026-11-30', '2026-12-01',
+        ],
+      }],
+    })
+  })
+
+  it('distinguishes a missing TPEx publication from the available date for a requested stock', async () => {
+    const result = await getMarginTradingTool.run({ symbols: ['6488', '2330'], days: 2 }, context)
+    expect(result.stocks).toMatchObject([{ code: '2330' }])
+    expect(result.unresolved).toMatchObject([{
+      input: '6488', dates: ['2026-11-24'], missing_dates: ['2026-11-23'], reason: expect.stringContaining('TPEx'),
+    }])
+    expect(result.coverage).toMatchObject([{ market: 'tse', missing_dates: [] }, { market: 'otc', missing_dates: ['2026-11-23'] }])
+  })
+
+  it('preserves the verified lot size per stock when mixed lot sizes preclude a market conversion', async () => {
+    const fund = ['00687C', '國泰20年美債+櫃U', ...twse2330.slice(2)]
+    stubFetch({ 'www.twse.com.tw': () => twseResponse('20261124', [twse2330, fund]) })
+    const result = await getMarginTradingTool.run({ market: 'tse', date: '2026-11-24' }, context)
+    expect(result.market_summary).toEqual({ tse: null })
+    expect(result.coverage).toMatchObject([{ missing_summary_dates: ['2026-11-24'] }])
+    expect(result.notes).toContainEqual(expect.stringMatching(/lot sizes.*2026-11-24/i))
+    expect(result.top_increases).toMatchObject([
+      { code: '2330', margin: { balance: 31_287_000 } }, { code: '00687C', margin: { balance: 3_128_700 } },
+    ])
+  })
+
+  it('excludes a stock missing a middle day from totals and both credit rankings', async () => {
+    stubFetch({
+      'www.twse.com.tw': (url) => {
+        const date = askedDate(url)!
+        return twseResponse(date, date === '20261123' ? [twse2330] : [twse2330, twse2317])
+      },
+    })
+    const args = { market: 'tse', date: '2026-11-24', start: '2026-11-20' } as const
+    const result = await getMarginTradingTool.run({ ...args, symbols: ['2317', '2330'] }, context)
+    expect(result.stocks).toMatchObject([{ code: '2330' }])
+    expect(result.unresolved).toMatchObject([{
+      input: '2317', dates: ['2026-11-20', '2026-11-24'], missing_dates: ['2026-11-23'],
+    }])
+    for (const rank_by of ['margin', 'short'] as const) {
+      const ranking = await getMarginTradingTool.run({ ...args, rank_by }, context)
+      for (const side of ['top_increases', 'top_decreases']) {
+        expect(ranking[side]).not.toContainEqual(expect.objectContaining({ code: '2317' }))
+      }
+    }
+  })
+
+  it('rejects duplicate credit rows before they can mask a missing day', async () => {
+    stubFetch({ 'www.twse.com.tw': () => twseResponse('20261124', [twse2330, twse2330]) })
+    await expect(getMarginTradingTool.run({ date: '2026-11-24', market: 'tse' }, context)).rejects.toThrow(/duplicate.*2330/i)
+  })
+
   it('sums flows, keeps the first previous and the last balance, and restates daily balances', async () => {
     const result = await getMarginTradingTool.run({ symbols: ['2330', '2317'], days: 2 }, context)
     expect(result).toMatchObject({ date: '2026-11-24', start_date: '2026-11-23', end_date: '2026-11-24', trading_days: 2 })
 
-    const [tsmc, hon] = result.stocks as {
+    const [tsmc] = result.stocks as {
       margin: Record<string, number>
       short: Record<string, number>
       offset: number
@@ -280,12 +390,12 @@ describe('get_margin_trading over several days', () => {
       ['2026-11-24', 52_000, -2_000],
     ])
     expect(tsmc.daily.reduce((sum, day) => sum + (day.margin_change as number), 0)).toBe(tsmc.margin.change)
-    // 2317 only has a row on 11-24, so its series has one day.
-    expect(hon.daily.map((day) => day.date)).toEqual(['2026-11-24'])
+    expect(result.stocks).toHaveLength(1)
+    expect(result.unresolved).toMatchObject([{ input: '2317', dates: ['2026-11-24'], missing_dates: ['2026-11-23'] }])
     expect(result.notes).toEqual([
       'Latest available trading day: 2026-11-24.',
       'Buys, sells, redemptions and offsets are totals over 2 trading days (2026-11-23 to 2026-11-24); previous_balance is from 2026-11-23, balance and limit from 2026-11-24.',
-      'TPEx margin data was not available for 2026-11-23; TPEx figures leave those days out.',
+      'TPEx margin data was not available for 2026-11-23. TPEx stocks are excluded from period totals and rankings.',
     ])
   })
 
@@ -299,6 +409,127 @@ describe('get_margin_trading over several days', () => {
       otc: null,
     })
     expect(result.notes).toContain('TPEx market totals are not available for every day in the period.')
+    expect(result.top_decreases).not.toContainEqual(expect.objectContaining({ code: '6488' }))
+  })
+
+  it.each([
+    ['summary date', { date: '20261217' }],
+    ['summary title', { title: '115年12月17日 信用交易統計' }],
+    ['dotted ROC title', { title: '115.12.17 信用交易統計' }],
+    ['spaced ROC title', { title: '115 年 12 月 17 日 信用交易統計' }],
+    ['spaced Gregorian title', { title: '信用交易統計 (2026 / 12 / 17)' }],
+    ['full-width dotted title', { title: '２０２６．１２．１７ 信用交易統計' }],
+    ['multiple effective dates around a note', { title: '信用交易統計 115/12/18（註1：115/12/16修正）２０２６．１２．１７' }],
+    ['date after a footnote', { title: '信用交易統計【備註：未含盤後】115.12.17' }],
+    ['date after a separate note clause', { title: '信用交易統計 附註：未含盤後，115.12.17' }],
+    ['date followed by a category number', { title: '信用交易統計 115年12月17日 - 3項' }],
+    ['wrong margin balance', { data: [['融資(交易單位)', '0', '0', '0', '0', '88'], ...twseTotals1218.slice(1)] }],
+    ['wrong short balance', { data: [twseTotals1218[0], ['融券(交易單位)', '1', '2', '0', '2', '1'], twseTotals1218[2]] }],
+    ['duplicate category', { data: [...twseTotals1218, twseTotals1218[1]] }],
+    ['missing category', { data: twseTotals1218.slice(1) }],
+  ] as const)('rejects a bad TWSE %s and retries with the corrected report', async (_, change) => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const valid = twseResponse('20261218', [twse2330], twseTotals1218)
+    const invalid = { ...valid, tables: [{ ...valid.tables[0], ...change }, valid.tables[1]] }
+    let bad = true
+    stubFetch({ 'www.twse.com.tw': () => bad ? invalid : valid })
+    const args = { market: 'tse', date: '2026-12-18' } as const
+    await expect(getMarginTradingTool.run(args, context)).rejects.toThrow(/summary|margin|信用交易統計/i)
+    bad = false
+    const corrected = await getMarginTradingTool.run(args, context)
+    expect(corrected.market_summary).toMatchObject({ tse: {
+      margin: { balance: 8_473_853_000 }, short: { balance: 187_985_000 }, margin_amount: { balance: 421_964_389_000 },
+    } })
+  })
+
+  it('rechecks the effective date after an inline margin note with and without quality', async () => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const wrong = twseResponse('20261218', [twse2330])
+    wrong.tables[0].title = '信用交易統計（附註：未含盤後）115 年 12 月 17 日'
+    const valid = twseResponse('20261218', [twse2330], twseTotals1218)
+    let report = wrong
+    const { calls } = stubFetch({ 'www.twse.com.tw': () => report })
+    const tool = withQuality(getMarginTradingTool)
+    const run = (include_quality: boolean) => tool.run({ date: '2026-12-18', market: 'tse', include_quality }, context)
+    for (const quality of [false, true]) await expect(run(quality)).rejects.toThrow(/1151217.*2026-12-18/)
+    report = valid
+    for (const quality of [true, false]) expect((await run(quality)).market_summary).toMatchObject({ tse: { margin: { balance: 8_473_853_000 } } })
+    expect(calls.filter((url) => url.pathname.endsWith('MI_MARGN'))).toHaveLength(3)
+  })
+
+  it.each([
+    '115.12.18 信用交易統計（註：115/12/17 修正）',
+    '信用交易統計 2026 - 12 - 18，期間 115/12/01 至 115/12/18',
+    '115 年 12 月 18 日 信用交易統計 2026-12-01 - 2026-12-18',
+    '信用交易統計115年12月18日（期間：115年12月1日至17日）',
+    '信用交易統計115年12月18日（註1：115年12月17日修正）',
+    '信用交易統計（註２：２０２６．１２．１７修正）115年12月18日',
+    '信用交易統計（附註：未含（盤後），115年12月17日修正）115年12月18日',
+    '信用交易統計 2026/12/18 期間 2026/12/01 ~ 12/17',
+  ])('distinguishes the effective report date from notes and ranges in %s', async (title) => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const report = twseResponse('20261218', [twse2330], twseTotals1218)
+    report.tables[0].title = title
+    stubFetch({ 'www.twse.com.tw': () => report })
+    const result = await getMarginTradingTool.run({ market: 'tse', date: '2026-12-18' }, context)
+    expect(result.market_summary).toMatchObject({ tse: { margin: { balance: 8_473_853_000 } } })
+  })
+
+  it('rejects an older TWSE totals subtable within a multi-day request', async () => {
+    stubFetch({
+      'www.twse.com.tw': (url) => {
+        const date = askedDate(url)!
+        const report = twseResponse(date, [twse2330])
+        if (date === '20261123') report.tables[0].title = '115年11月20日 信用交易統計'
+        return report
+      },
+    })
+    await expect(getMarginTradingTool.run({ market: 'tse', days: 2 }, context)).rejects.toThrow(/2026-11-23/)
+  })
+
+  it('keeps the reconciled quantities when the November 17 loan amount differs by one reporting unit', async () => {
+    const totals = [
+      ['融資(交易單位)', '393,982', '392,712', '16,305', '9,001,724', '8,986,689'],
+      ['融券(交易單位)', '35,877', '35,065', '8,613', '217,384', '207,959'],
+      ['融資金額(仟元)', '18,708,016', '31,663,630', '2,821,145', '524,497,993', '508,721,233'],
+    ]
+    stubFetch({ 'www.twse.com.tw': (url) => {
+      const date = askedDate(url)!
+      return twseResponse(date, [twse2330], date === '20261117' ? totals : twseTotals)
+    } })
+    const args = { market: 'tse', date: '2026-11-17' } as const
+    const single = await getMarginTradingTool.run(args, context)
+    expect(single.market_summary).toMatchObject({ tse: { margin: { balance: 8_986_689_000 }, short: { balance: 207_959_000 }, margin_amount: null } })
+    const both = await getMarginTradingTool.run({ ...args, date: '2026-11-18', days: 2 }, context)
+    expect(both.market_summary).toMatchObject({ tse: { margin_amount: null } })
+    for (const result of [single, both]) {
+      expect(result.notes).toContainEqual(expect.stringMatching(/margin_amount.*2026-11-17/))
+      expect(result.coverage).toMatchObject([{ dataset: 'MI_MARGN', missing_amount_dates: ['2026-11-17'] }])
+    }
+  })
+
+  it('checks TPEx market balances using the short sale column before the cover column', async () => {
+    const totals = tpexTotals.map((row) => [...row])
+    totals[0][14] = '20,833'
+    stubFetch({
+      'www.twse.com.tw': () => twseResponse('20261124', [twse2330]),
+      'www.tpex.org.tw': () => tpexResponse('20261124', [tpex6488], totals),
+    })
+    await expect(getMarginTradingTool.run({ market: 'otc', date: '2026-11-24' }, context)).rejects.toThrow(/summary/i)
+  })
+
+  it('rejects a period with a missing TWSE margin report on a trading day', async () => {
+    stubFetch({
+      'www.twse.com.tw': (url) => {
+        const date = askedDate(url)!
+        if (url.pathname.endsWith('/MI_MARGN')) return date === '20261123' ? NO_DATA : twseResponse(date, [twse2330])
+        return { stat: 'OK', date, tables: [{
+          fields: quoteFields.tse, title: '每日收盤行情(全部)',
+          data: [['2330', '台積電', '1000', '1', '1000000', '1000', '1000', '1000', '1000', '+', '0']],
+        }] }
+      },
+    })
+    await expect(getMarginTradingTool.run({ market: 'tse', days: 2 }, context)).rejects.toThrow(/TWSE traded on 2026-11-23/)
   })
 
   it('covers every trading day from start and explains invalid periods', async () => {

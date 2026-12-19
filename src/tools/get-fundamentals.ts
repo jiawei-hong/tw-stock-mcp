@@ -5,17 +5,18 @@ import type { Market } from '../core/market.js'
 import { type CompanyProfile, loadProfiles } from '../core/profile.js'
 import { resolveSecurity } from '../core/resolve.js'
 import { classifySecurity } from '../core/securities.js'
-import { loadStatementHistory, type QuarterFigures } from '../core/statement-history.js'
+import { loadStatementHistory, type QuarterFigures, type StatementHistoryOptions } from '../core/statement-history.js'
 import { type Tool } from '../mcp/server.js'
 import { etfSchema } from './etf-schema.js'
+import { revenueGrowthSchema } from './revenue-growth-schema.js'
 import { describeUnresolved } from './shared.js'
-import { statementHistorySchema } from './statement-history-schema.js'
+import { balanceSourceSchema, incomeSourceSchema, statementHistorySchema } from './statement-history-schema.js'
 
 const SECTIONS = ['balance_sheet', 'dividends', 'profile', 'history'] as const
 type Section = (typeof SECTIONS)[number]
 const DEFAULT_QUARTERS = 8
 const MAX_QUARTERS = 12
-type Input = { symbols: string[]; market?: Market; include?: Section[]; quarters?: number }
+type Input = { symbols: string[]; market?: Market; include?: Section[]; quarters?: number; reported_eps?: StatementHistoryOptions['reportedEps'] }
 type Company = Fundamentals & {
   dividends?: Dividends | null
   profile?: CompanyProfile | null
@@ -36,9 +37,10 @@ export const getFundamentalsTool: Tool<Input> = {
     'Optional sections via `include`: "balance_sheet" (latest quarter\'s assets, liabilities, equity, debt ratio, current ratio, ROE and ROA, both year-to-date and annualised), "dividends" (recent dividend resolutions with cash and stock per share, and ex-dividend days since January of last year) and "profile" (company profile: industry, listing and founding dates, paid-in capital in TWD, chairman, general manager, website, full and English names; no business description is published). They are left out unless asked for.',
     `Add "history" to \`include\` for a quarterly trend (EPS, margins, ROE, debt ratio, operating / investing / financing cash flow) over the last \`quarters\` quarters (default ${DEFAULT_QUARTERS}, at most ${MAX_QUARTERS}), each quarter on its own rather than year to date. It reads about three full-market pages per quarter and exchange, so the first call takes about 40 seconds per exchange; later ones are faster.`,
     'Insurers, and holding companies that own one, file under IFRS 17 from 2026, so their quarters before and after are not comparable.',
-    'Only the latest month of revenue is included; for monthly revenue history use get_revenue_history.',
+    'Quarter EPS uses the reported basic figure when available. Check eps_method for estimates based on YTD differences. Reported diluted EPS is separate. From 2026 insurance margins use verified insurance revenue (保險收入). Company statements may be fetched to verify insurance revenue or individual net income independently of reported_eps.',
+    'Only the latest month of revenue is included. For monthly revenue history use get_revenue_history. Compare growth.recomputed across sources to avoid differences in published precision.',
     'ETFs have no statements: their company has an `etf` section instead, with fund type, tracked index (TWSE funds), listing date, the cash distributions of the last 12 months and the trailing yield computed from them (the exchanges publish no ETF yield). ETNs and some other securities have neither; such inputs are listed in `unresolved`.',
-    'Sources: TWSE / TPEx OpenAPI, refreshed daily (valuation, profile) to monthly/quarterly (revenue, financials); ex-dividend days and ETF lists from the TWSE / TPEx websites.',
+    'TWSE and TPEx publish OpenAPI valuations and profiles daily, revenue monthly and financial statements quarterly. History uses MOPS summary and company statements. Ex-dividend days and ETF lists come from the exchanges.',
   ].join(' '),
   inputSchema: {
     type: 'object',
@@ -64,6 +66,11 @@ export const getFundamentalsTool: Tool<Input> = {
         maximum: MAX_QUARTERS,
         default: DEFAULT_QUARTERS,
         description: 'With include "history": how many quarters back from the latest filed one.',
+      },
+      reported_eps: {
+        type: 'string',
+        enum: ['latest', 'all', 'none'],
+        description: 'With history, look up individual or consolidated quarterly EPS for the latest quarter (default), all quarters or none. One MOPS request per company and Q1–Q3 period. Q4 annual reports have no separate quarter column.',
       },
     },
     required: ['symbols'],
@@ -101,6 +108,10 @@ export const getFundamentalsTool: Tool<Input> = {
               properties: {
                 month: { type: ['string', 'null'], description: 'YYYY-MM' },
                 revenue: { ...nullableNumber, description: 'TWD' },
+                previous_month_revenue: nullableNumber,
+                last_year_revenue: nullableNumber,
+                last_year_ytd_revenue: nullableNumber,
+                growth: revenueGrowthSchema,
                 mom_percent: nullableNumber,
                 yoy_percent: nullableNumber,
                 ytd_revenue: { ...nullableNumber, description: 'TWD, year to date' },
@@ -113,10 +124,12 @@ export const getFundamentalsTool: Tool<Input> = {
               properties: {
                 period: { type: 'string', description: 'e.g. "2026 Q3"' },
                 basis: { type: 'string', enum: ['year_to_date'] },
-                revenue: nullableNumber,
+                source: incomeSourceSchema,
+                revenue: { ...nullableNumber, description: 'Year-to-date TWD. Insurer margins use insurance revenue (保險收入) from 2026.' },
+                insurance_service_result: { ...nullableNumber, description: 'Year-to-date insurance service result (保險服務結果), TWD, separate from insurance revenue.' },
                 gross_profit: nullableNumber,
                 operating_income: nullableNumber,
-                net_income: { ...nullableNumber, description: 'Attributable to owners of the parent' },
+                net_income: { ...nullableNumber, description: 'Attributable to owners of the parent or verified individual net income. See source.report_scope.' },
                 eps: { ...nullableNumber, description: 'Basic EPS, TWD, year to date' },
                 gross_margin_percent: nullableNumber,
                 operating_margin_percent: nullableNumber,
@@ -129,6 +142,7 @@ export const getFundamentalsTool: Tool<Input> = {
                 'Only present when include has "balance_sheet". Latest quarter-end balances; null when the exchange publishes none for this company (see warnings).',
               properties: {
                 period: { type: 'string', description: 'e.g. "2026 Q3": balances at the end of this quarter' },
+                source: balanceSourceSchema,
                 total_assets: { ...nullableNumber, description: 'TWD' },
                 total_liabilities: { ...nullableNumber, description: 'TWD' },
                 equity: { ...nullableNumber, description: 'TWD, total equity including non-controlling interests' },
@@ -271,7 +285,7 @@ export const getFundamentalsTool: Tool<Input> = {
   },
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
-  async run({ symbols, market, include = [], quarters = DEFAULT_QUARTERS }, { signal, progress }) {
+  async run({ symbols, market, include = [], quarters = DEFAULT_QUARTERS, reported_eps }, { signal, progress }) {
     const sections = new Set(include)
     const unresolved: { input: string; reason: string }[] = []
     const wanted: { input: string; code: string; name: string | null; markets: Market[] }[] = []
@@ -349,6 +363,7 @@ export const getFundamentalsTool: Tool<Input> = {
         const companies = [...found.values()].filter((company) => company.market === target && !company.etf)
         const history = await loadStatementHistory(companies.map((company) => company.code), target, quarters, {
           signal,
+          reportedEps: reported_eps,
           onStep: (done, total) => progress?.(index * total + done, targets.length * total, `Loaded ${done} of about ${total} quarterly statement pages`),
         })
         warnings.push(...history.warnings)

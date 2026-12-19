@@ -28,7 +28,7 @@ export type StockState = {
   /** Whether the close is above each average, in the order of AVERAGES. */
   above: (boolean | null)[]
   /** Whether the day set a new high or low, in the order of EXTREMES. */
-  extremes: ({ high: boolean; low: boolean } | null)[]
+  extremes: ({ high: boolean | null; low: boolean | null } | null)[]
   /** Position of the close against the preceding 20 and 60 trading days. */
   channel20: ChannelState
   channel60: ChannelState
@@ -82,8 +82,8 @@ function stateOf(prices: readonly Price[]): StockState {
       if (prices.length < period) return null
       const before = prices.slice(-period, -1)
       return {
-        high: before.every((price) => above(high ?? close, price.high ?? price.close)),
-        low: before.every((price) => above(price.low ?? price.close, low ?? close)),
+        high: high === null || before.some((p) => p.high === null) ? null : before.every((p) => above(high, p.high!)),
+        low: low === null || before.some((p) => p.low === null) ? null : before.every((p) => above(p.low!, low)),
       }
     }),
     channel20: channelState(prices, 20),
@@ -105,7 +105,7 @@ export function statesByDay(
   for (const [index, { date, bars }] of [...days].reverse().entries()) {
     const states = new Map<string, StockState>()
     for (const [code, bar] of bars.flatMap((entry) => [...entry])) {
-      if (classifySecurity(code) !== 'stock') continue
+      if (classifySecurity(code, date) !== 'stock') continue
       const factor = factorAt(adjustments.get(code) ?? [], date)
       const prices = series.get(code) ?? []
       prices.push({
@@ -122,7 +122,7 @@ export function statesByDay(
 }
 
 /** Counts the states of one day. The 240-day measures are left out unless `year`. */
-export function countBreadth(states: Iterable<StockState>, year: boolean): BreadthCounts {
+export function countBreadth(states: Iterable<StockState>, year: boolean, incomplete?: Set<string>): BreadthCounts {
   const all = [...states]
   const moved = (direction: number) => all.filter((state) => state.direction === direction).length
   const counts: BreadthCounts = {
@@ -137,8 +137,18 @@ export function countBreadth(states: Iterable<StockState>, year: boolean): Bread
   })
   EXTREMES.forEach((period, index) => {
     if (period === 240 && !year) return
-    counts[`new_highs_${period}`] = all.filter((state) => state.extremes[index]?.high).length
-    counts[`new_lows_${period}`] = all.filter((state) => state.extremes[index]?.low).length
+    let highs = 0
+    let lows = 0
+    for (const state of all) {
+      const extremes = state.extremes[index]
+      if (extremes === null) continue
+      if (extremes.high) highs++
+      if (extremes.low) lows++
+      if (extremes.high === null) incomplete?.add(`new_highs_${period}`)
+      if (extremes.low === null) incomplete?.add(`new_lows_${period}`)
+    }
+    counts[`new_highs_${period}`] = highs
+    counts[`new_lows_${period}`] = lows
   })
   return counts
 }

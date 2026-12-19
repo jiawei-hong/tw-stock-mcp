@@ -60,5 +60,5 @@ export function compactDateToIso(value: string | undefined): string | null {
  */
 export function normaliseCode(input: string): string | null {
   const code = input.trim().replace(/\.(TW|TWO)$/i, '').toUpperCase()
-  return /^[A-Z0-9]{1,16}$/.test(code) ? code : null
+  return /^\d{4}[A-Z0-9]{0,12}$/.test(code) ? code : null
 }

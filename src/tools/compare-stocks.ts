@@ -1,16 +1,19 @@
 import { adjustmentsBetween, cumulativeFactor, shareAdjustmentsBetween } from '../core/adjust.js'
 import { type ExDividend, loadExDividendYears } from '../core/dividends.js'
 import { trailingDistributions } from '../core/etf-funds.js'
-import { type Fundamentals, loadFundamentals } from '../core/fundamentals.js'
+import { type Fundamentals, type IncomeStatement, loadFundamentals } from '../core/fundamentals.js'
 import { type Market, MARKETS, normaliseCode } from '../core/market.js'
 import { type ForeignOwnershipReport, loadForeignOwnership } from '../core/ownership.js'
-import { HORIZONS, type Horizon, loadPriceSnapshots, type PriceSnapshots } from '../core/price-returns.js'
+import { HORIZONS, type Horizon, loadCloses, loadPriceSnapshots, type PriceSnapshots } from '../core/price-returns.js'
+import { listedMarket, transferOf } from '../core/listings.js'
+import { tradingUnitProperties, tradingUnits } from '../core/trading-units.js'
 import { type Resolution, resolveSecurity } from '../core/resolve.js'
 import { classifySecurity, getSecurities, type Security } from '../core/securities.js'
 import { describeShareChanges, loadShareChanges, type ShareChange } from '../core/share-changes.js'
 import { type Tool } from '../mcp/server.js'
 import { securityOutputSchema } from './search-security.js'
 import { describeUnresolved } from './shared.js'
+import { incomeSourceSchema } from './statement-history-schema.js'
 
 type Input = { symbols: string[]; market?: Market }
 
@@ -60,6 +63,7 @@ type Row = {
   operating_margin_percent: number | null
   net_margin_percent: number | null
   margins_period: string | null
+  statement_source?: IncomeStatement['source']
   foreign_ownership_percent: number | null
 }
 
@@ -106,9 +110,9 @@ export const compareStocksTool: Tool<Input> = {
   title: 'Compare Taiwan stocks side by side',
   description: [
     'Compare 2-10 Taiwan stocks side by side in one call, mixing TWSE (上市) and TPEx (上櫃) freely: latest close, 1M / 3M / 1Y price return and total return, P/E, P/B, dividend yield, latest monthly revenue YoY, gross / operating / net margin from the latest quarterly report, and foreign ownership %.',
-    'Use this instead of calling get_stock_overview or get_fundamentals once per stock: it reads full-market snapshots, so its cost does not grow with the number of stocks, and `summary` already gives the highest, lowest and median of every metric, so no arithmetic is needed.',
+    'Reads shared market snapshots and may request company filings for insurance revenue and individual net income. The summary gives the highest, lowest and median of each metric.',
     'return_* are price returns between end-of-day closes; total_return_* also count cash and stock dividends and rights, reinvested on the ex-day (the exchanges\' ex-dividend reference prices). Both are restated for splits, par value changes and capital reductions (`notes` names the stocks). Each starts at the last trading day on or before the same date 1, 3 or 12 months before the latest close; `as_of` gives the dates every source covers, per market.',
-    'Margins are year to date through margins_period, as Taiwan income statements are cumulative. Prices are TWD.',
+    'Margins are year to date through margins_period. Insurer margins from 2026 use verified insurance revenue (保險收入). Prices use each security’s trading currency.',
     'For ETFs, dividend_yield_percent is the trailing 12-month cash distributions / latest close (get_fundamentals lists the payments); the other fundamentals are null.',
     'Accepts codes ("2330", "6488.TWO") or exact names ("台積電"). Inputs that cannot be resolved are listed in `unresolved` with suggestions. A missing value is null with the reason in `notes`; a source that failed is named in `warnings` and the rest is still returned.',
     'End-of-day data only: use get_quote for intraday prices, get_stock_overview for one stock in depth.',
@@ -140,7 +144,8 @@ export const compareStocksTool: Tool<Input> = {
             code: { type: 'string' },
             name: { type: ['string', 'null'] },
             market: { type: 'string', enum: ['tse', 'otc'] },
-            close: { ...nullableNumber, description: 'TWD, closing price on as_of.close' },
+            ...tradingUnitProperties,
+            close: { ...nullableNumber, description: 'Closing price in trading currency on as_of.close' },
             return_1m_percent: { ...nullableNumber, description: 'Price return, %, from the close on as_of.return_1m_start to `close`' },
             return_3m_percent: { ...nullableNumber, description: 'Price return, %, from the close on as_of.return_3m_start' },
             return_1y_percent: { ...nullableNumber, description: 'Price return, %, from the close on as_of.return_1y_start' },
@@ -154,8 +159,9 @@ export const compareStocksTool: Tool<Input> = {
             revenue_month: { type: ['string', 'null'], description: 'YYYY-MM' },
             gross_margin_percent: { ...nullableNumber, description: 'Year to date through margins_period' },
             operating_margin_percent: { ...nullableNumber, description: 'Year to date through margins_period' },
-            net_margin_percent: { ...nullableNumber, description: 'Net income attributable to the parent / revenue, year to date' },
+            net_margin_percent: { ...nullableNumber, description: 'Parent or verified individual net income divided by revenue, year to date' },
             margins_period: { type: ['string', 'null'], description: 'Latest reported quarter, e.g. "2026 Q3"' },
+            statement_source: incomeSourceSchema,
             foreign_ownership_percent: { ...nullableNumber, description: 'Shares held by foreign and mainland investors, % of issued shares' },
           },
           required: ['code', 'name', 'market', 'close', ...METRICS],
@@ -323,6 +329,38 @@ export const compareStocksTool: Tool<Input> = {
         if (changes) shareChanges[target] = changes
       })
     )
+    const unavailableActions = new Set<string>()
+    const unavailableDividends = new Set<string>()
+    for (const { code, market: target } of listed) {
+      const move = transferOf(code)
+      const prices = snapshots[target]
+      if (!move || !prices?.latest || move.to !== target) continue
+      const before = Object.values(prices.starts).filter((start) => start && start.date < move.date)
+      if (!before.length) continue
+      notes.push(`${code} moved from ${move.from} to ${target} on ${move.date}. ${market ? 'Earlier returns are outside the requested market.' : 'Earlier starts use the former exchange.'}`)
+      for (const start of before) {
+        if (!start) continue
+        start.closes.delete(code)
+        if (market) continue
+        const former = await section(`${code} former listing ${start.date}`, () => loadCloses(move.from, start.date, signal))
+        const close = former?.get(code)
+        if (close) start.closes.set(code, close)
+      }
+      if (market) continue
+      const first = before.map((start) => start!.date).sort()[0]
+      const oldShares = await section(`${code} former share changes`, () => loadShareChanges(move.from, first, signal))
+      const oldEvents = await section(`${code} former dividends`, () => loadExDividendYears(move.from, first, move.date, signal))
+      const merge = <T extends { date: string }>(current: Map<string, T[]> | undefined, former: Map<string, T[]> | null) => {
+        if (!current || !former) return false
+        current.set(code, [
+          ...(former.get(code) ?? []).filter((event) => event.date < move.date),
+          ...(current.get(code) ?? []).filter((event) => event.date >= move.date),
+        ])
+        return true
+      }
+      if (!merge(shareChanges[target], oldShares)) unavailableActions.add(code)
+      if (!merge(exDividends[target], oldEvents)) unavailableDividends.add(code)
+    }
     const changesFor = (target: Market, code: string, after: string) =>
       shareAdjustmentsBetween(shareChanges[target]?.get(code) ?? [], after, snapshots[target]!.latest!.date)
 
@@ -335,6 +373,7 @@ export const compareStocksTool: Tool<Input> = {
         const start = prices?.starts[horizon]
         const found = start?.closes.get(entry.code)
         if (close === null || !start || !found || !prices?.latest) return null
+        if (unavailableActions.has(entry.code) && listedMarket(entry.code, start.date, entry.market) !== entry.market) return null
         return { date: start.date, close: found.close * cumulativeFactor(changesFor(entry.market, entry.code, start.date)) }
       }
       const priceReturn = (horizon: Horizon) => {
@@ -345,6 +384,7 @@ export const compareStocksTool: Tool<Input> = {
         const start = startOf(horizon)
         const table = exDividends[entry.market]
         if (!start || !table) return null
+        if (unavailableDividends.has(entry.code) && listedMarket(entry.code, start.date, entry.market) !== entry.market) return null
         const factor = cumulativeFactor(adjustmentsBetween(table.get(entry.code) ?? [], start.date, prices!.latest!.date))
         return round((close! / (start.close * factor) - 1) * 100)
       }
@@ -354,6 +394,7 @@ export const compareStocksTool: Tool<Input> = {
       const income = company?.income_statement ?? null
       // The exchanges publish no ETF yield, so it is computed from the tables loaded above.
       const etfYield = () => {
+        if (tradingUnits(entry.code, prices?.latest?.date ?? null).currency !== 'TWD') return null
         const events = exDividends[entry.market]
         const changes = shareChanges[entry.market]
         // Without the 1-year start the tables may not reach back twelve months.
@@ -364,6 +405,7 @@ export const compareStocksTool: Tool<Input> = {
         code: entry.code,
         name: entry.name ?? latest?.name ?? company?.name ?? null,
         market: entry.market,
+        ...tradingUnits(entry.code, prices?.latest?.date ?? null),
         close,
         return_1m_percent: priceReturn('1m'),
         return_3m_percent: priceReturn('3m'),
@@ -380,6 +422,7 @@ export const compareStocksTool: Tool<Input> = {
         operating_margin_percent: income?.operating_margin_percent ?? null,
         net_margin_percent: income?.net_margin_percent ?? null,
         margins_period: income?.period ?? null,
+        ...(income && { statement_source: income.source }),
         foreign_ownership_percent: foreign[entry.market]?.rows.get(entry.code)?.ownership.foreign_percent ?? null,
       }
     })

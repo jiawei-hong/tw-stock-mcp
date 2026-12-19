@@ -1,4 +1,4 @@
-
+import { loadTwseDaily } from '../core/daily-quotes.js'
 import {
   type CreditFlow,
   type CreditSummary,
@@ -18,6 +18,7 @@ import { listedElsewhere, resolveSecurity } from '../core/resolve.js'
 import { classifySecurity, DEFAULT_SECURITY_TYPES } from '../core/securities.js'
 import { findTradingDay, noTradingDataMessage, previousTradingDays } from '../core/trading-day.js'
 import { type Tool, ToolError } from '../mcp/server.js'
+import { type FlowCoverage, flowCoverageSchema, recordFlowDay } from './flow-coverage.js'
 import { describeOtherMarket, describeUnresolved } from './shared.js'
 
 type RankBy = 'margin' | 'short' | 'sbl'
@@ -72,6 +73,7 @@ type StockMargin = {
   short_margin_ratio_percent: number | null
   restrictions: Restriction[]
   sbl?: SblSide | null
+  sbl_missing_dates?: string[]
   total_short_balance?: number | null
   daily?: DailyMargin[]
 }
@@ -148,6 +150,10 @@ const rowSchema = {
       items: { type: 'string', enum: Object.values(RESTRICTIONS) },
     },
     sbl: sblSchema,
+    sbl_missing_dates: {
+      type: 'array', items: { type: 'string' },
+      description: 'Trading days without an SBL row for this security. SBL totals and combined short interest are unavailable if any day is missing.',
+    },
     total_short_balance: {
       type: ['number', 'null'],
       description: 'Only with include "sbl": short.balance + sbl.balance (融券 + 借券賣出), the complete short interest in shares; null when sbl is null',
@@ -177,7 +183,7 @@ const summarySchema = {
   properties: {
     margin: { ...flowSchema('shares'), description: '融資, shares' },
     short: { ...flowSchema('shares'), description: '融券, shares' },
-    margin_amount: { ...flowSchema('TWD'), description: '融資金額: margin loans drawn (buy), repaid (sell, redemption) and outstanding (balance), TWD' },
+    margin_amount: { ...flowSchema('TWD'), type: ['object', 'null'], description: 'Margin loans in TWD, scaled from thousands. Null when a daily amount does not reconcile.' },
     short_margin_ratio_percent: { type: ['number', 'null'], description: '券資比 for the whole market' },
     sbl: {
       type: ['object', 'null'],
@@ -254,6 +260,7 @@ function stockMargin(days: StockDay[], withDaily: boolean, withSbl = false): Sto
   }
   if (withSbl) {
     entry.sbl = lending(days)
+    if (!entry.sbl) entry.sbl_missing_dates = days.filter((day) => !day.sbl).map((day) => day.date)
     entry.total_short_balance = entry.sbl ? short.balance + entry.sbl.balance : null
   }
   if (withDaily) {
@@ -298,6 +305,7 @@ function byCode(days: LoadedDay[], only?: Set<string>): Map<string, StockDay[]> 
     for (const row of day.rows) {
       if (only && !only.has(row.code)) continue
       const entry = result.get(row.code) ?? []
+      if (entry.at(-1)?.date === day.date) throw new ToolError(`Duplicate margin row for ${row.code} on ${day.date} across exchanges.`)
       entry.push({ date: day.date, index, row, sbl: day.sbl?.rows.get(sblKey(row.market, row.code)) })
       result.set(row.code, entry)
     }
@@ -309,17 +317,18 @@ function byCode(days: LoadedDay[], only?: Set<string>): Map<string, StockDay[]> 
 function marketSummary(summaries: CreditSummary[], lent?: (SblFlow | null)[]) {
   const margin = combine(summaries.map((summary) => summary.margin))
   const short = combine(summaries.map((summary) => summary.short))
+  const amounts = summaries.map((summary) => summary.margin_amount)
   const summary: {
     margin: Change
     short: Change
-    margin_amount: Change
+    margin_amount: Change | null
     short_margin_ratio_percent: number | null
     sbl?: SblChange | null
     total_short_balance?: number | null
   } = {
     margin,
     short,
-    margin_amount: combine(summaries.map((summary) => summary.margin_amount)),
+    margin_amount: amounts.every((amount) => amount !== null) ? combine(amounts) : null,
     short_margin_ratio_percent: percent(short.balance, margin.balance),
   }
   if (lent) {
@@ -337,8 +346,8 @@ export const getMarginTradingTool: Tool<Input> = {
   description: [
     'Margin trading (融資) and short selling (融券) for TWSE and TPEx stocks and ETFs: buys, sells, redemptions, balances and limits for each side, 資券互抵 (offset), 券資比 (short/margin ratio) and 融資使用率 (margin utilisation).',
     'Covers one trading day by default. For a period, set `start` (e.g. the 1st of the month for "this month") or `days` (number of trading days, e.g. 5 for "recently"), up to 23 trading days; buys, sells, redemptions and offsets become totals, previous_balance is from the first day, balance and limit from the last, and each stock gets a `daily` series.',
-    'With `symbols`: per-stock figures. Without `symbols`: market-wide totals per exchange, including 融資金額 (margin loan amount, TWD), plus the stocks and ETFs with the largest balance increases and decreases ranked by `rank_by`.',
-    'Share counts are in shares (the exchanges\' lots x 1000) and amounts in TWD. The latest day\'s balance is provisional: the exchanges finalise it as the next day\'s previous_balance.',
+    'With `symbols`, a stock missing any trading day is listed in unresolved with its dates and missing_dates. Without `symbols`, returns market totals and ranks stocks and ETFs with complete periods by `rank_by`.',
+    'Lots are converted to shares using the security’s trading unit on that day. Loan amounts are in TWD. The latest balance is provisional until the next trading day reports its previous_balance.',
     'Rankings are by shares, so low-priced stocks rank higher than their TWD value suggests.',
     'Optional `include: ["sbl"]` adds 借券賣出 (short sales of borrowed shares, SBL) next to 融券 for each stock and market: sold, returned, adjustment, balance and the next day\'s SBL sell limit, plus total_short_balance (融券 + 借券賣出) so short interest is complete. rank_by "sbl" ranks by the 借券賣出 balance change and implies the include. It costs one more request per exchange per day.',
     `Without \`date\`, the period ends on the most recent trading day with published data; the exchanges publish in the evening, around ${PUBLISHED_AROUND} Taipei, later than prices and institutional trading.`,
@@ -395,7 +404,19 @@ export const getMarginTradingTool: Tool<Input> = {
       trading_days: { type: 'integer', description: 'Trading days actually covered' },
       unit: { type: 'string', enum: ['shares'], description: 'Unit of every share count; margin_amount is in TWD' },
       stocks: { type: 'array', items: rowSchema },
-      unresolved: { type: 'array', items: { type: 'object' } },
+      coverage: flowCoverageSchema,
+      unresolved: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            input: { type: 'string' }, reason: { type: 'string' },
+            dates: { type: 'array', items: { type: 'string' }, description: 'Trading dates with a margin and short sale row for the symbol.' },
+            missing_dates: { type: 'array', items: { type: 'string' }, description: 'Trading dates missing for this symbol. A missing balance is unknown.' },
+          },
+          required: ['input', 'reason'],
+        },
+      },
       market_summary: {
         type: 'object',
         description: 'Market-wide totals over the period per requested market; null for a market without totals for every day',
@@ -440,7 +461,11 @@ export const getMarginTradingTool: Tool<Input> = {
       days,
       async (day) => {
         await pacer.beforeStep(signal)
-        return loadMargin(day, 'tse', signal, pacer.onNetwork)
+        const report = await loadMargin(day, 'tse', signal, pacer.onNetwork)
+        if (!report && await loadTwseDaily(day, signal, 'throw')) {
+          throw new ToolError(`TWSE traded on ${day} but its margin table is missing. Cannot verify the period.`)
+        }
+        return report
       },
       start
     )
@@ -449,6 +474,8 @@ export const getMarginTradingTool: Tool<Input> = {
     }
     const markets: Market[] = market ? [market] : ['tse', 'otc']
     const loaded: LoadedDay[] = []
+    const coverage: FlowCoverage[] = []
+    const summaryWarnings: string[] = []
     const unpublished: string[] = []
     const unlent: string[] = []
     for (const day of tseDays) {
@@ -457,11 +484,18 @@ export const getMarginTradingTool: Tool<Input> = {
       const sbl = withSbl ? { rows: new Map<string, SblRow>(), summaries: new Map<Market, SblFlow | null>() } : undefined
       for (const entry of markets) {
         const data = entry === 'tse' ? day.data : await loadMargin(day.date, entry, signal)
+        const report = recordFlowDay(coverage, entry, 'margin', day.date, data !== null)
+        if (!symbols && !data?.summary) (report.missing_summary_dates ??= []).unshift(day.date)
+        if (!symbols && !data?.summary?.margin_amount) (report.missing_amount_dates ??= []).unshift(day.date)
+        if (!symbols && data?.summary_issue) summaryWarnings.push(`${EXCHANGE[entry]} ${data.summary_issue} on ${day.date}.`)
         if (!data) unpublished.push(day.date)
         rows.push(...(data?.rows ?? []))
         summaries.set(entry, data?.summary ?? null)
         if (sbl) {
           const lent = await loadSbl(day.date, entry, signal)
+          const lending = recordFlowDay(coverage, entry, 'sbl', day.date, lent !== null)
+          if (!symbols && !lent?.summary) (lending.missing_summary_dates ??= []).unshift(day.date)
+          if (!symbols && lent && !lent.summary) summaryWarnings.push(`${EXCHANGE[entry]} SBL totals are missing for ${day.date}.`)
           if (!lent) unlent.push(`${EXCHANGE[entry]} ${day.date}`)
           for (const row of lent?.rows ?? []) sbl.rows.set(sblKey(entry, row.code), row)
           sbl.summaries.set(entry, lent?.summary ?? null)
@@ -475,20 +509,23 @@ export const getMarginTradingTool: Tool<Input> = {
     const notes: string[] = []
     if (found.fellBack) notes.push(`Latest available trading day: ${endDate}.`)
     if (start === undefined && loaded.length < days) notes.push(`Only ${loaded.length} trading days with data were found; figures cover ${startDate} to ${endDate}.`)
-    if (loaded.length > 1) {
-      notes.push(`Buys, sells, redemptions and offsets are totals over ${loaded.length} trading days (${startDate} to ${endDate}); previous_balance is from ${startDate}, balance and limit from ${endDate}.`)
+    const missing = `TPEx margin data was not available for ${unpublished.join(', ')}. TPEx stocks are excluded from period totals and rankings.`
+    function addPeriodNotes(hasBalances: boolean) {
+      if (hasBalances && loaded.length > 1) {
+        notes.push(`Buys, sells, redemptions and offsets are totals over ${loaded.length} trading days (${startDate} to ${endDate}); previous_balance is from ${startDate}, balance and limit from ${endDate}.`)
+      }
+      if (unpublished.length) notes.push(missing)
+      if (withSbl) {
+        if (hasBalances && loaded.length > 1) notes.push(`借券賣出 sell, returned and adjustment are totals over the period too; its previous_balance is from ${startDate}, balance and limit from ${endDate}.`)
+        if (unlent.length) notes.push(`借券賣出 data was not available for ${unlent.join(', ')}; sbl is null for stocks and market totals missing a day.`)
+        if (endDate === taipeiToday()) notes.push(`借券賣出 for ${endDate} is updated twice in the evening (around 20:30 and 22:30 Taipei) and may still change.`)
+      }
     }
-    if (unpublished.length) notes.push(`TPEx margin data was not available for ${unpublished.join(', ')}; TPEx figures leave those days out.`)
-    if (withSbl) {
-      if (loaded.length > 1) notes.push(`借券賣出 sell, returned and adjustment are totals over the period too; its previous_balance is from ${startDate}, balance and limit from ${endDate}.`)
-      if (unlent.length) notes.push(`借券賣出 data was not available for ${unlent.join(', ')}; sbl is null for stocks and market totals missing a day.`)
-      if (endDate === taipeiToday()) notes.push(`借券賣出 for ${endDate} is updated twice in the evening (around 20:30 and 22:30 Taipei) and may still change.`)
-    }
-    const period ={ date: endDate, start_date: startDate, end_date: endDate, trading_days: loaded.length, unit: 'shares' }
+    const period = { date: endDate, start_date: startDate, end_date: endDate, trading_days: loaded.length, unit: 'shares', coverage }
 
     if (symbols) {
       const codes: string[] = []
-      const unresolved: { input: string; reason: string }[] = []
+      const unresolved: { input: string; reason: string; dates?: string[]; missing_dates?: string[] }[] = []
       const inputByCode = new Map<string, string>()
       for (const raw of symbols) {
         const input = raw.trim()
@@ -508,24 +545,41 @@ export const getMarginTradingTool: Tool<Input> = {
       }
       const rowsByCode = byCode(loaded, new Set(codes))
       const stocks: StockMargin[] = []
+      const expected = loaded.map((day) => day.date).reverse()
       for (const code of codes) {
         const days = rowsByCode.get(code)
-        if (days) {
-          stocks.push(stockMargin(days, loaded.length > 1, withSbl))
+        const input = inputByCode.get(code) ?? code
+        if (days?.length === loaded.length) {
+          const stock = stockMargin(days, loaded.length > 1, withSbl)
+          if (stock.sbl_missing_dates) {
+            notes.push(`${code} has no SBL row for ${stock.sbl_missing_dates.join(', ')}. SBL totals and combined short interest are unavailable.`)
+          }
+          stocks.push(stock)
           continue
         }
-        const input = inputByCode.get(code) ?? code
+        if (days) {
+          const dates = days.map((day) => day.date)
+          const missing_dates = expected.filter((day) => !dates.includes(day))
+          const reason = days[0].row.market === 'otc' && unpublished.length
+            ? missing
+            : `No margin or short sale row for ${code} on ${missing_dates.join(', ')}. A complete period cannot be calculated.`
+          unresolved.push({ input, dates, missing_dates, reason })
+          continue
+        }
         const elsewhere = market ? await listedElsewhere(code, market) : []
         unresolved.push({
-          input,
+          input, dates: [], missing_dates: expected,
           reason: elsewhere.length
             ? describeOtherMarket(input, market!, elsewhere)
-            : 'No margin trading data for this code in the period: not eligible for margin trading (e.g. newly listed, 全額交割 or a warrant), or not listed. Use search_security to check the code.',
+            : unpublished.length ? missing : 'No margin trading data for this code in the period: not eligible for margin trading (e.g. newly listed, 全額交割 or a warrant), or not listed. Use search_security to check the code.',
         })
       }
+      addPeriodNotes(stocks.length > 0)
       return { ...period, stocks, unresolved, notes }
     }
 
+    addPeriodNotes(true)
+    notes.push(...summaryWarnings)
     const market_summary: Partial<Record<Market, ReturnType<typeof marketSummary> | null>> = {}
     for (const entry of markets) {
       const summaries = loaded.map((day) => day.summaries.get(entry)).reverse()
@@ -533,9 +587,13 @@ export const getMarginTradingTool: Tool<Input> = {
       const lent = withSbl ? loaded.map((day) => day.sbl?.summaries.get(entry) ?? null).reverse() : undefined
       market_summary[entry] = complete ? marketSummary(summaries as CreditSummary[], lent) : null
       if (!complete) notes.push(`${EXCHANGE[entry]} market totals are not available for every day in the period.`)
+      const conflicts = loaded.filter((day) => day.summaries.get(entry)?.margin_amount === null)
+      if (conflicts.length) {
+        notes.push(`${EXCHANGE[entry]} margin_amount is null because loan balances in thousands of TWD do not reconcile on ${conflicts.map((day) => day.date).join(', ')}.`)
+      }
     }
     const eligible = [...byCode(loaded).values()]
-      .filter((days) => DEFAULT_SECURITY_TYPES.includes(classifySecurity(days[0].row.code)))
+      .filter((days) => days.length === loaded.length && DEFAULT_SECURITY_TYPES.includes(classifySecurity(days[0].row.code, endDate)))
       .map((days) => stockMargin(days, false, withSbl))
     // Stocks without 借券賣出 for every day are left out of an "sbl" ranking.
     const changeOf = (row: StockMargin) => (rank_by === 'sbl' ? row.sbl?.change ?? null : row[rank_by].change)

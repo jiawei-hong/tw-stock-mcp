@@ -10,6 +10,7 @@ import {
   defaultDailyInterval,
   endInput,
   finishDaily,
+  warmupSchema,
   indicatorsInput,
   inputWindow,
   movingAveragesInput,
@@ -83,6 +84,7 @@ export const getIndexHistoryTool: Tool<Input> = {
       interval: { type: 'string', enum: ['day', 'week', 'month', 'year'] },
       start: { type: 'string' },
       end: { type: 'string' },
+      warmup: warmupSchema,
       summary: {
         type: ['object', 'null'],
         description:
@@ -136,6 +138,7 @@ export const getIndexHistoryTool: Tool<Input> = {
       start: span.start,
       end: span.end,
       summary: summaryWithoutVolume(result.summary),
+      warmup: result.warmup,
       bars: result.bars.map(withoutVolume),
       notes: result.notes,
     }

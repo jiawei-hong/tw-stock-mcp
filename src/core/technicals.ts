@@ -1,19 +1,7 @@
-import { kd, lastCross, macd, rsi } from './indicators.js'
+import { kdSeries, lastCross, macd, rsi } from './indicators.js'
 import { alignment, ALIGNMENT_PERIODS } from './technical-analysis.js'
 import { bandwidthPercentile, cmf, donchian, efficiencyRatio, historicalVolatility, ichimoku, maxDrawdown, mfi, priceAbove, supertrend } from './technical-metrics.js'
 
-/**
- * Technical measures for screening the whole market, computed from
- * the exchanges' all-market daily quotes (one request per market and trading day)
- * rather than per-stock history. The caller restates prices for share changes
- * (share-changes.ts); they are not dividend-adjusted.
- */
-
-/**
- * Trading days of quotes rsi14 is computed from: Wilder's averages start from the
- * first 14 changes and keep (13/14)^40 ≈ 5% of that start after the other 40,
- * so it lands within about a point of get_history, which warms up for 60.
- */
 export const RSI_DEPTH = 55
 
 export const RANK_PERIODS = [20, 60] as const
@@ -174,8 +162,10 @@ export function technicals(bars: readonly TechnicalBar[], requested: readonly Te
   for (const days of [20, 240] as const) {
     if (bars.length < days) continue
     const recent = bars.slice(0, days)
-    result[`from_${days}d_high`] = percent(close, Math.max(...recent.map((bar) => bar.high ?? bar.close)))
-    result[`from_${days}d_low`] = percent(close, Math.min(...recent.map((bar) => bar.low ?? bar.close)))
+    const highs = recent.map((bar) => bar.high)
+    const lows = recent.map((bar) => bar.low)
+    if (highs.every((high) => high !== null)) result[`from_${days}d_high`] = percent(close, Math.max(...highs))
+    if (lows.every((low) => low !== null)) result[`from_${days}d_low`] = percent(close, Math.min(...lows))
   }
   const volumes = bars.slice(0, 6).map((bar) => bar.volume)
   if (volumes.length === 6 && volumes.every((volume) => volume !== null)) {
@@ -222,7 +212,7 @@ export function signalsOf(bars: readonly TechnicalBar[], requested: readonly Sig
   }
   if (requested.includes('kd_golden_cross') || requested.includes('kd_death_cross')) {
     const recent = bars.slice(0, KD_DEPTH).reverse()
-    const kdValues = kd(recent.map((bar) => bar.high ?? bar.close), recent.map((bar) => bar.low ?? bar.close), recent.map((bar) => bar.close))
+    const kdValues = kdSeries(recent)
     const kdCross = crossedToday(kdValues.map((value) => value.k), kdValues.map((value) => value.d))
     if (kdCross) result.add(`kd_${kdCross}_cross`)
   }

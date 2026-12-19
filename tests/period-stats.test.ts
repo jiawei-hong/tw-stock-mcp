@@ -103,6 +103,16 @@ describe('statistics parsers', () => {
     expect(row).toEqual({ period: '2026-01', high: 101, low: 91, volume: 500_000, turnover: 50_000_000, trades: 2000, turnover_rate: 2.5 })
   })
 
+  it('keeps the same 00687C lot size for monthly and yearly statistics as for daily bars', () => {
+    const month = [115, 1, '9.47', '9.32', '9.39', '118', '6,608', '7,036', '32.69']
+    const year = [115, '64,135', '59,137', '1', '9.22', '9.79', '3/02', '8.55', '10/08', '9.21']
+    const report = (row: unknown[]) => ({ stat: 'ok', tables: [{ data: [row] }] })
+    expect(parseMonthlyStats(report(month), 2026, 'otc', '00687C')[0]).toMatchObject({ volume: 703_600, turnover: 6_608_000, trades: 118 })
+    const stats = parseYearlyStats(report(year), 'otc', '00687C')[0]
+    expect(stats).toMatchObject({ volume: 6_413_500, turnover: 59_137_000, trades: 1000 })
+    expect(stats.turnover! / stats.volume!).toBeCloseTo(9.22, 2)
+  })
+
   it('treats both exchanges\' "no data" as empty and rejects another year', () => {
     expect(parseMonthlyStats({ stat: '很抱歉，沒有符合條件的資料!', total: 0 }, 2010, 'tse')).toEqual([])
     expect(parseMonthlyStats({ tables: [], stat: '查無該筆資料,請重新查詢!!' }, 2010, 'otc')).toEqual([])

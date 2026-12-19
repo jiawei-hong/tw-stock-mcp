@@ -4,7 +4,9 @@ import { tdccRecords } from './fixtures.js'
 describe('classifySecurity', () => {
   it.each([
     ['2330', 'stock'],
-    ['9103', 'stock'],
+    ['9103', 'tdr'],
+    ['911608', 'tdr'],
+    ['9101', 'stock'],
     ['0050', 'etf'],
     ['00878', 'etf'],
     ['00631L', 'etf'],
@@ -25,6 +27,11 @@ describe('classifySecurity', () => {
 })
 
 describe('rankSecurities', () => {
+  it('normalises width, whitespace and case for ranking while preserving the official name', () => {
+    const security = { code: '006208', name: '富邦台５０', market: 'tse', type: 'etf' } as const
+    expect(rankSecurities([security], ' 富邦 台50 ')).toEqual([security])
+    expect(rankSecurities([security], '００６２０８')).toEqual([security])
+  })
   const securities = parseSecurityRecords(tdccRecords)
 
   it('puts the stock ahead of warrants with the same prefix', () => {

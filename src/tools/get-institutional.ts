@@ -1,4 +1,3 @@
-
 import {
   currentStreak,
   type InstitutionalRow,
@@ -8,12 +7,14 @@ import {
   type MarketSummary,
   type Streak,
 } from '../core/institutional.js'
+import { loadTwseDaily } from '../core/daily-quotes.js'
 import { RequestPacer } from '../core/http.js'
 import { isIsoDate, type Market, normaliseCode } from '../core/market.js'
 import { listedElsewhere, resolveSecurity } from '../core/resolve.js'
 import { classifySecurity, DEFAULT_SECURITY_TYPES } from '../core/securities.js'
 import { findTradingDay, noTradingDataMessage, previousTradingDays } from '../core/trading-day.js'
 import { type Tool, ToolError } from '../mcp/server.js'
+import { type FlowCoverage, flowCoverageSchema, recordFlowDay } from './flow-coverage.js'
 import { describeOtherMarket, describeUnresolved } from './shared.js'
 
 type RankBy = 'total' | 'foreign' | 'trust' | 'dealer'
@@ -65,14 +66,20 @@ type LabelledStreak = Streak & { label: string }
 type Aggregate = InstitutionalRow & { daily?: DailyNet[]; streaks?: Record<StreakGroup, LabelledStreak> }
 
 /** One trading day's rows for the markets loaded, indexed by code. */
-type Day = { date: string; rows: InstitutionalRow[]; byCode: Map<string, InstitutionalRow> }
+type Day = { date: string; rows: InstitutionalRow[]; byCode: Map<string, InstitutionalRow>; markets: readonly Market[]; missingOtc: boolean }
+
+function recordDays(coverage: FlowCoverage[], days: readonly Day[]) {
+  for (const day of days) {
+    for (const market of day.markets) recordFlowDay(coverage, market, 'institutional', day.date, market === 'tse' || !day.missingOtc)
+  }
+}
 
 const streakSchema = {
   type: 'object',
   properties: {
     direction: { type: ['string', 'null'], enum: ['buy', 'sell', null], description: 'null: zero net on end_date, so no streak' },
     days: { type: 'integer', description: 'Consecutive trading days of net buying (or selling) ending on end_date' },
-    at_least: { type: 'boolean', description: `True when the streak reached the ${STREAK_DAYS}-trading-day lookback, so it may be longer` },
+    at_least: { type: 'boolean', description: 'True when the streak reached the available lookback or a missing table, so it may be longer' },
     net: { type: 'number', description: 'Net shares over the streak' },
     start_date: { type: ['string', 'null'], description: 'First trading day of the streak' },
     label: { type: 'string', description: 'e.g. 「外資連買 5 天」, 「投信連賣 ≥ 20 天」' },
@@ -171,11 +178,9 @@ async function loadDay(
   signal: AbortSignal,
   onNetwork?: () => void
 ): Promise<Day> {
-  const tables = await Promise.all(
-    markets.map(async (entry) => (entry === 'tse' ? tseRows : (await loadInstitutional(date, entry, signal, onNetwork)) ?? []))
-  )
-  const rows = tables.flat()
-  return { date, rows, byCode: new Map(rows.map((row) => [row.code, row])) }
+  const otcRows = markets.includes('otc') ? await loadInstitutional(date, 'otc', signal, onNetwork) : []
+  const rows = [...(markets.includes('tse') ? tseRows : []), ...(otcRows ?? [])]
+  return { date, rows, byCode: new Map(rows.map((row) => [row.code, row])), markets, missingOtc: otcRows === null }
 }
 
 /**
@@ -199,7 +204,11 @@ async function extendDays(
       2,
       async (date) => {
         await pacer.beforeStep(signal)
-        return loadInstitutional(date, 'tse', signal, pacer.onNetwork)
+        const rows = await loadInstitutional(date, 'tse', signal, pacer.onNetwork)
+        if (!rows && await loadTwseDaily(date, signal, 'throw')) {
+          throw new ToolError(`TWSE traded on ${date} but its institutional table is missing. Cannot verify the period or streak.`)
+        }
+        return rows
       },
       notBefore
     )
@@ -209,10 +218,11 @@ async function extendDays(
   }
 }
 
-function streakOf(days: readonly Day[], code: string, group: StreakGroup): LabelledStreak {
+function streakOf(days: readonly Day[], stock: Aggregate, group: StreakGroup): LabelledStreak {
   const { field, label } = STREAK_GROUPS[group]
-  // A stock missing from a day's table had no institutional trades: zero net.
-  const streak = currentStreak(days.map((day) => ({ date: day.date, net: day.byCode.get(code)?.[field] ?? 0 })))
+  const gap = stock.market === 'otc' ? days.findIndex((day) => day.missingOtc) : -1
+  const available = gap < 0 ? days : days.slice(0, gap)
+  const streak = currentStreak(available.map((day) => ({ date: day.date, net: day.byCode.get(stock.code)?.[field] ?? 0 })))
   const verb = streak.direction === 'buy' ? '買' : '賣'
   return {
     ...streak,
@@ -220,8 +230,9 @@ function streakOf(days: readonly Day[], code: string, group: StreakGroup): Label
   }
 }
 
-function hasOpenStreak(days: readonly Day[], code: string): boolean {
-  return (Object.keys(STREAK_GROUPS) as StreakGroup[]).some((group) => streakOf(days, code, group).at_least)
+function hasOpenStreak(days: readonly Day[], stock: Aggregate): boolean {
+  if (stock.market === 'otc' && days.some((day) => day.missingOtc)) return false
+  return (Object.keys(STREAK_GROUPS) as StreakGroup[]).some((group) => streakOf(days, stock, group).at_least)
 }
 
 /**
@@ -229,14 +240,14 @@ function hasOpenStreak(days: readonly Day[], code: string): boolean {
  * further back only while some streak is still unbroken, up to STREAK_DAYS trading days, loading only the markets
  * of the stocks whose streaks are still open. The full-market tables serve every stock at once.
  */
-async function addStreaks(stocks: Aggregate[], period: readonly Day[], signal: AbortSignal, pacer: RequestPacer, onDay?: () => void) {
+async function addStreaks(stocks: Aggregate[], period: readonly Day[], signal: AbortSignal, pacer: RequestPacer, notes: string[], onDay?: () => void) {
   const days = period.slice(0, STREAK_DAYS)
   await extendDays(
     days,
     (loaded) =>
       loaded.length >= STREAK_DAYS
         ? []
-        : [...new Set(stocks.filter((stock) => hasOpenStreak(loaded, stock.code)).map((stock) => stock.market))],
+        : [...new Set(stocks.filter((stock) => hasOpenStreak(loaded, stock)).map((stock) => stock.market))],
     signal,
     pacer,
     undefined,
@@ -244,10 +255,14 @@ async function addStreaks(stocks: Aggregate[], period: readonly Day[], signal: A
   )
   for (const stock of stocks) {
     stock.streaks = Object.fromEntries(
-      (Object.keys(STREAK_GROUPS) as StreakGroup[]).map((group) => [group, streakOf(days, stock.code, group)])
+      (Object.keys(STREAK_GROUPS) as StreakGroup[]).map((group) => [group, streakOf(days, stock, group)])
     ) as Record<StreakGroup, LabelledStreak>
   }
-  return { start_date: days.at(-1)!.date, end_date: days[0].date, trading_days: days.length, max_trading_days: STREAK_DAYS }
+  const earlier = days.slice(period.length)
+  const gap = earlier.find((day) => day.missingOtc)
+  if (gap) notes.push(`TPEx institutional data unavailable for ${gap.date}. Open TPEx streaks stop there and are lower bounds.`)
+  const streakWindow = { start_date: days.at(-1)!.date, end_date: days[0].date, trading_days: days.length, max_trading_days: STREAK_DAYS }
+  return { streakWindow, earlier }
 }
 
 export const getInstitutionalTool: Tool<Input> = {
@@ -312,6 +327,7 @@ export const getInstitutionalTool: Tool<Input> = {
       end_date: { type: 'string' },
       trading_days: { type: 'integer', description: 'Trading days actually covered' },
       unit: { type: 'string', enum: ['shares'] },
+      coverage: flowCoverageSchema,
       stocks: { type: 'array', items: rowSchema },
       streak_window: {
         type: 'object',
@@ -326,7 +342,7 @@ export const getInstitutionalTool: Tool<Input> = {
       unresolved: { type: 'array', items: { type: 'object' } },
       market_summary: {
         type: ['object', 'null'],
-        description: 'TWSE market-wide totals in TWD over the period',
+        description: 'TWSE BFI82U totals in TWD over the full period. Foreign dealers are included in dealer amounts and are not added separately to total. Null for an unavailable or unreconciled day.',
         properties: {
           foreign: flowSchema, foreign_dealer: flowSchema, trust: flowSchema,
           dealer_proprietary: flowSchema, dealer_hedge: flowSchema, total: flowSchema,
@@ -387,7 +403,15 @@ export const getInstitutionalTool: Tool<Input> = {
     if (found.fellBack) notes.push(`Latest available trading day: ${endDate}.`)
     if (start === undefined && loaded.length < days) notes.push(`Only ${loaded.length} trading days with data were found; figures cover ${startDate} to ${endDate}.`)
     if (loaded.length > 1) notes.push(`Figures are net totals over ${loaded.length} trading days (${startDate} to ${endDate}).`)
-    const period = { date: endDate, start_date: startDate, end_date: endDate, trading_days: loaded.length, unit: 'shares' }
+    const gaps = loaded.filter((day) => day.missingOtc).map((day) => day.date)
+    const missing = `TPEx institutional data unavailable for ${gaps.join(', ')}. TPEx stocks are excluded from period totals and rankings.`
+    if (gaps.length) {
+      notes.push(missing)
+      for (const day of loaded) day.rows = day.rows.filter((row) => row.market !== 'otc')
+    }
+    const coverage: FlowCoverage[] = []
+    recordDays(coverage, loaded)
+    const period = { date: endDate, start_date: startDate, end_date: endDate, trading_days: loaded.length, unit: 'shares', coverage }
 
     if (symbols) {
       const codes: string[] = []
@@ -423,25 +447,31 @@ export const getInstitutionalTool: Tool<Input> = {
           input,
           reason: elsewhere.length
             ? describeOtherMarket(input, market!, elsewhere)
-            : 'No institutional trading reported for this code in the period (not listed, suspended, or a warrant).',
+            : gaps.length ? missing : 'No institutional trading reported for this code in the period (not listed, suspended, or a warrant).',
         })
       }
       if (!streak || !stocks.length) return { ...period, stocks, unresolved, notes }
-      const streakWindow = await addStreaks(stocks, loaded, signal, pacer, onDay)
+      const { streakWindow, earlier } = await addStreaks(stocks, loaded, signal, pacer, notes, onDay)
+      recordDays(coverage, earlier)
       notes.push(
-        `Streaks count consecutive trading days of net buying (or selling) ending ${streakWindow.end_date}, examined back to ${streakWindow.start_date} (${streakWindow.trading_days} of at most ${STREAK_DAYS} trading days). Weekends and holidays are skipped; a day with zero net ends a streak; at_least marks a streak that reached the ${STREAK_DAYS}-day lookback.`
+        `Streaks count consecutive trading days of net buying (or selling) ending ${streakWindow.end_date}, examined back to ${streakWindow.start_date} (${streakWindow.trading_days} of at most ${STREAK_DAYS} trading days). Weekends and holidays are skipped; a day with zero net ends a streak. at_least indicates the run reached the available lookback.`
       )
       return { ...period, stocks, streak_window: streakWindow, unresolved, notes }
     }
 
     const field = RANK_FIELD[rank_by]
     const eligible = [...aggregate(loaded, false).values()].filter((row) =>
-      DEFAULT_SECURITY_TYPES.includes(classifySecurity(row.code))
+      DEFAULT_SECURITY_TYPES.includes(classifySecurity(row.code, endDate))
     )
     const sorted = [...eligible].sort((left, right) => right[field] - left[field])
     let summary: MarketSummary | null = null
     if (!market || market === 'tse') {
-      const summaries = await Promise.all(loaded.map((day) => loadSummary(day.date, signal)))
+      const summaries = await Promise.all(loaded.map((day) => loadSummary(day.date, signal).catch((error: unknown) => {
+        signal.throwIfAborted()
+        notes.push(`BFI82U unavailable for ${day.date}: ${error instanceof Error ? error.message : String(error)}`)
+        return null
+      })))
+      summaries.forEach((entry, index) => recordFlowDay(coverage, 'tse', 'summary', loaded[index].date, entry !== null))
       summary = summaries.every((entry) => entry !== null) ? sumSummaries(summaries as MarketSummary[]) : null
       if (!summary) notes.push('Market summary not available for every day in the period.')
     } else {

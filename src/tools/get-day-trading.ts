@@ -4,6 +4,7 @@ import { listedElsewhere, resolveSecurity } from '../core/resolve.js'
 import { classifySecurity, DEFAULT_SECURITY_TYPES } from '../core/securities.js'
 import { findTradingDay, isWeekend, previousDay } from '../core/trading-day.js'
 import { type Tool, ToolError } from '../mcp/server.js'
+import { type FlowCoverage, flowCoverageSchema, recordFlowDay } from './flow-coverage.js'
 import { describeOtherMarket, describeUnresolved } from './shared.js'
 
 type RankBy = 'volume' | 'amount' | 'percent'
@@ -122,6 +123,7 @@ export const getDayTradingTool: Tool<Input> = {
       date: { type: 'string', description: 'Trading date of the data, YYYY-MM-DD' },
       unit: { type: 'string', enum: ['shares'], description: 'Unit of every share count; amounts are TWD' },
       stocks: { type: 'array', items: rowSchema },
+      coverage: flowCoverageSchema,
       unresolved: { type: 'array', items: { type: 'object' } },
       market_summary: {
         type: 'object',
@@ -170,6 +172,9 @@ export const getDayTradingTool: Tool<Input> = {
       notes.push(`Figures for ${date} may still change: brokers can correct day trades until two trading days later, when the exchanges publish the final numbers.`)
     }
 
+    const coverage: FlowCoverage[] = []
+    for (const [market, day] of days) recordFlowDay(coverage, market, 'dayTrading', date, day !== null)
+
     /** Adds each stock's total volume, one full-market request per exchange that has rows. */
     const withVolumes = async (rows: DayTradeRow[]): Promise<StockDayTrade[]> => {
       const volumes = new Map<Market, Map<string, number> | null>()
@@ -185,6 +190,7 @@ export const getDayTradingTool: Tool<Input> = {
         }
         if (!volumes.get(entry)) notes.push(`${EXCHANGE[entry]} total volumes for ${date} are not available; volume_percent is null there.`)
       }
+      for (const [market, table] of volumes) recordFlowDay(coverage, market, 'volumes', date, table !== null)
       return rows.map((row) => {
         const total = volumes.get(row.market)?.get(row.code) ?? null
         return { ...row, total_volume: total, volume_percent: percent(row.volume, total) }
@@ -192,7 +198,7 @@ export const getDayTradingTool: Tool<Input> = {
     }
 
     const allRows = markets.flatMap((entry) => days.get(entry)?.rows ?? [])
-    const period = { date, unit: 'shares' }
+    const period = { date, unit: 'shares', coverage }
 
     if (symbols) {
       const codes: string[] = []
@@ -242,7 +248,7 @@ export const getDayTradingTool: Tool<Input> = {
       const totals = days.get(entry)?.totals
       market_summary[entry] = totals ? totalsOf(totals) : null
     }
-    const eligible = allRows.filter((row) => DEFAULT_SECURITY_TYPES.includes(classifySecurity(row.code)))
+    const eligible = allRows.filter((row) => DEFAULT_SECURITY_TYPES.includes(classifySecurity(row.code, date)))
     const rows = await withVolumes(eligible)
     const value = RANK_VALUE[rank_by]
     const ranked = rows

@@ -1,6 +1,7 @@
 import { type CachePolicy, getDiskCache } from './disk-cache.js'
 import { requestJson } from './http.js'
-import type { Market } from './market.js'
+import { type Market, normaliseCode } from './market.js'
+import { recordSource } from './provenance.js'
 
 // Ported from tw-stock-cli src/services/security-directory.ts. Keep behaviour in sync.
 
@@ -26,6 +27,7 @@ export const SECURITY_TYPES = [
   'etf',
   'preferred',
   'etn',
+  'tdr',
   'other',
   'convertible_bond',
   'warrant',
@@ -39,6 +41,7 @@ export const DEFAULT_SECURITY_TYPES: readonly SecurityType[] = [
   'etf',
   'preferred',
   'etn',
+  'tdr',
   'other',
 ]
 
@@ -54,7 +57,12 @@ export type Security = {
  * 2330 stock, 0050 / 00878 / 00631L ETF, 2881A preferred, 020000 / 02001L ETN,
  * 23301 convertible bond, 030156 / 7xxxxx warrant. Best effort.
  */
-export function classifySecurity(code: string): SecurityType {
+export function classifySecurity(code: string, date?: string): SecurityType {
+  const tdr = tdrListings.get(code)
+  if (tdr) {
+    const [first, delisted] = tdr
+    if (date ? date >= first && (!delisted || date < delisted) : !delisted) return 'tdr'
+  }
   if (/^00\d{2,4}[A-Z]?$/.test(code)) return 'etf'
   if (/^020\d{2}[0-9A-Z]$/.test(code)) return 'etn'
   if (/^[1-9]\d{3}$/.test(code)) return 'stock'
@@ -63,6 +71,47 @@ export function classifySecurity(code: string): SecurityType {
   if (/^(0[3-8]\d{3}|7\d{4})[0-9A-Z]$/.test(code)) return 'warrant'
   return 'other'
 }
+
+const tdrListings = new Map<string, [first: string, delisted?: string]>([
+  ['9101', ['1998-01-08', '2008-07-14']],
+  ['9102', ['2001-04-25', '2011-01-17']],
+  ['9103', ['2002-12-13']],
+  ['9104', ['2003-01-20', '2012-08-28']],
+  ['9105', ['2003-09-22']],
+  ['9151', ['2009-04-28', '2013-10-15']],
+  ['9136', ['2009-05-25']],
+  ['9188', ['2009-10-08', '2022-03-18']],
+  ['9106', ['2009-10-12', '2017-06-27']],
+  ['9110', ['2009-12-03']],
+  ['9157', ['2009-12-11', '2019-11-12']],
+  ['910322', ['2009-12-16']],
+  ['910482', ['2009-12-18', '2020-06-15']],
+  ['911868', ['2009-12-22']],
+  ['910579', ['2009-12-31', '2013-07-30']],
+  ['911201', ['2010-02-04', '2014-12-30']],
+  ['911602', ['2010-02-08', '2013-12-03']],
+  ['912398', ['2010-03-18', '2021-12-13']],
+  ['913889', ['2010-03-25', '2015-12-29']],
+  ['911609', ['2010-09-08', '2015-06-17']],
+  ['911606', ['2010-09-09', '2012-11-06']],
+  ['911611', ['2010-10-06', '2016-11-29']],
+  ['911608', ['2010-10-20']],
+  ['911610', ['2010-10-22', '2014-01-28']],
+  ['911612', ['2010-10-28', '2016-01-26']],
+  ['910861', ['2010-11-24']],
+  ['910948', ['2010-12-03', '2015-03-01']],
+  ['910801', ['2011-01-24', '2017-12-13']],
+  ['916665', ['2011-02-25', '2012-03-28']],
+  ['911616', ['2011-03-09', '2021-08-31']],
+  ['912000', ['2011-04-25']],
+  ['911619', ['2011-06-24', '2019-08-19']],
+  ['910708', ['2011-07-19', '2019-06-10']],
+  ['911622', ['2011-09-29']],
+  ['910069', ['2011-10-05', '2015-05-13']],
+  ['911626', ['2011-12-30', '2016-11-01']],
+])
+
+export const searchKey = (text: string) => text.normalize('NFKC').replace(/\s+/gu, '').toUpperCase()
 
 type TdccRecord = Record<string, unknown>
 
@@ -126,7 +175,9 @@ async function loadDirectory(): Promise<Directory> {
   const cached = await getDiskCache()?.read(DIRECTORY_CACHE_KEY, DIRECTORY_POLICY)
   if (cached !== undefined) {
     try {
-      return { securities: parseSecurityRecords(cached), fromDisk: true }
+      const securities = parseSecurityRecords(cached)
+      recordSource(TDCC_SECURITIES_URL, 'disk')
+      return { securities, fromDisk: true }
     } catch {
       // Not a directory after all: download it.
     }
@@ -161,20 +212,13 @@ export async function getSecurities(): Promise<Security[]> {
   return (await sharedDirectory()).securities
 }
 
-/**
- * For a lookup that found nothing: when the shared directory came from the disk
- * cache (up to a day old), replaces it with TDCC's current one and returns that,
- * so a security listed since is found. Null when the shared one is already from
- * TDCC, or TDCC cannot be reached.
- */
 export async function reloadIfFromDisk(): Promise<Security[] | null> {
-  const shared = sharedDirectory()
-  if (!(await shared).fromDisk) return null
-  // Several lookups that miss at once share one download.
-  const reload = directoryRequest === shared ? share(fetchDirectory) : sharedDirectory()
   try {
-    const directory = await reload
-    return directory.fromDisk ? null : directory.securities
+    const shared = sharedDirectory()
+    const directory = await shared
+    if (!directory.fromDisk) return directory.securities
+    const current = await (directoryRequest === shared ? share(fetchDirectory) : sharedDirectory())
+    return current.fromDisk ? null : current.securities
   } catch {
     return null
   }
@@ -195,14 +239,16 @@ export function rankSecurities(
   query: string,
   { market, types = DEFAULT_SECURITY_TYPES }: SearchFilter = {}
 ): Security[] {
-  const needle = query.trim().toLocaleUpperCase()
+  const needle = searchKey(query)
   if (!needle) return []
+  const explicit = normaliseCode(needle)
   const allowed = new Set(types)
 
   const rank = (security: Security): number => {
-    const code = security.code.toLocaleUpperCase()
-    const name = security.name.toLocaleUpperCase()
-    if (code === needle || name === needle) return 0
+    const code = searchKey(security.code)
+    const name = searchKey(security.name)
+    if (code === needle) return -1
+    if (name === needle) return 0
     if (code.startsWith(needle) || name.startsWith(needle)) return 1
     return 2
   }
@@ -211,9 +257,10 @@ export function rankSecurities(
     .filter((security) => {
       if (market && security.market !== market) return false
       if (!allowed.has(security.type)) return false
+      if (explicit && explicit !== needle) return security.code === explicit
       return (
-        security.code.toLocaleUpperCase().includes(needle) ||
-        security.name.toLocaleUpperCase().includes(needle)
+        searchKey(security.code).includes(needle) ||
+        searchKey(security.name).includes(needle)
       )
     })
     .sort(
@@ -231,10 +278,14 @@ export async function searchSecurities(
   query: string,
   filter: SearchFilter = {}
 ): Promise<Security[]> {
-  const found = rankSecurities(await getSecurities(), query, filter)
-  if (found.length) return found
+  const securities = await getSecurities()
+  const found = rankSecurities(securities, query, filter)
+  const key = searchKey(query)
+  const code = normaliseCode(key)
+  const nameOnly = code && found.length && found[0].code !== code && searchKey(found[0].name) === key
+  if (found.length && !nameOnly) return found
   const current = await reloadIfFromDisk()
-  return current ? rankSecurities(current, query, filter) : found
+  return current && current !== securities ? rankSecurities(current, query, filter) : found
 }
 
 /**

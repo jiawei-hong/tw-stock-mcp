@@ -1,5 +1,6 @@
 import { requestJson } from './http.js'
-import { type Market, marketDate, strictNumber } from './market.js'
+import { type Market, marketDate, strictNumber, taipeiToday } from './market.js'
+import { DailyCache } from './trading-day.js'
 
 /**
  * Ownership structure: the TDCC shareholder distribution (集保戶股權分散表) and
@@ -226,6 +227,9 @@ export function parseForeignOwnership(data: unknown, market: Market): ForeignOwn
 
   const date = marketDate(response.date) ?? marketDate(table.date)
   if (!date) throw new Error(`${label} foreign ownership report has no date`)
+  if ([response.date, table.date].some((value) => value !== undefined && marketDate(value) !== date)) {
+    throw new Error(`${label} foreign ownership report has conflicting dates: ${response.date} and ${table.date}`)
+  }
   if (!table.data.length) throw new Error(`${label} foreign ownership report for ${date} has no rows`)
 
   const rows = new Map<string, { name: string | null; ownership: ForeignOwnership }>()
@@ -263,7 +267,7 @@ export function parseForeignOwnership(data: unknown, market: Market): ForeignOwn
 let distributionCache:
   | { expiresAt: number; value: Promise<ReturnType<typeof parseShareholderDistribution>> }
   | undefined
-const foreignCache = new Map<Market, { expiresAt: number; value: Promise<ForeignOwnershipReport> }>()
+const foreignCache = new DailyCache(FOREIGN_TTL_MS, FOREIGN_TTL_MS)
 
 export function resetOwnershipCache(): void {
   distributionCache = undefined
@@ -285,16 +289,15 @@ export function loadShareholderDistribution() {
   return value
 }
 
-/** The latest trading day's foreign ownership report for one exchange. */
-export function loadForeignOwnership(market: Market, signal?: AbortSignal): Promise<ForeignOwnershipReport> {
-  const hit = foreignCache.get(market)
-  if (hit && hit.expiresAt > Date.now()) return hit.value
-  const value = requestJson<unknown>(FOREIGN_OWNERSHIP_URL[market], { signal, timeoutMs: 30_000 }).then((data) =>
-    parseForeignOwnership(data, market)
-  )
-  foreignCache.set(market, { expiresAt: Date.now() + FOREIGN_TTL_MS, value })
-  value.catch(() => foreignCache.delete(market))
-  return value
+export function loadForeignOwnership(market: Market, signal?: AbortSignal, date?: string, retain?: (value: ForeignOwnershipReport) => boolean): Promise<ForeignOwnershipReport> {
+  const url = new URL(FOREIGN_OWNERSHIP_URL[market])
+  if (date) url.searchParams.set('date', date.replaceAll('-', market === 'tse' ? '' : '/'))
+  return foreignCache.get(url.href, date ?? taipeiToday(), async () => {
+    const data = await requestJson<unknown>(url.href, { signal, timeoutMs: 30_000 })
+    const report = parseForeignOwnership(data, market)
+    if (date && report.date !== date) throw new Error(`Ownership report for ${report.date} instead of ${date}`)
+    return report
+  }, retain)
 }
 
 /** What a dataset covers, so a missing week or day is not mistaken for no change. */

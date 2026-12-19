@@ -42,7 +42,7 @@ const SBL_FIELDS = ['代號', '名稱', '前日餘額', '賣出', '買進', '現
 const twseSbl = (date: string, rows: string[][]) => ({
   stat: 'OK',
   date,
-  title: '115年11月24日 信用額度總量管制餘額表',
+  title: `115年${date.slice(4, 6)}月${date.slice(6)}日 信用額度總量管制餘額表`,
   hints: '單位：股',
   fields: SBL_FIELDS,
   data: rows,
@@ -78,6 +78,13 @@ const askedDate = (url: URL) => {
 }
 
 describe('parseSbl', () => {
+  it('checks the daily SBL balance equation and refuses missing cells', () => {
+    for (const value of ['--', '1']) {
+      const row = Object.assign([...sbl2330], { 11: value })
+      expect(() => parseSbl(twseSbl('20261124', [row]), 'tse')).toThrow(/2330/)
+    }
+  })
+
   it('reads TWSE rows in shares, with the 合計 row as the market total', () => {
     const day = parseSbl(twseSbl('20261124', [sbl2330, sbl0053, sblTotal]), 'tse', '2026-11-24')!
     expect(day.rows).toEqual([
@@ -224,10 +231,43 @@ describe('get_margin_trading with include "sbl"', () => {
     expect(result.notes).toContain('借券賣出 sell, returned and adjustment are totals over the period too; its previous_balance is from 2026-11-23, balance and limit from 2026-11-24.')
   })
 
+  it('does not publish partial SBL totals or rankings when a stock is missing from a published report', async () => {
+    stubFetch({
+      'www.twse.com.tw': (url) => {
+        const date = askedDate(url)!
+        if (url.pathname.endsWith('TWT93U')) return twseSbl(date, date === '20261124' ? [sbl2317, sblTotal] : [sbl2330Prev, sblTotalPrev])
+        return twseMargin(date, [twse2330])
+      },
+    })
+    const args = { market: 'tse', date: '2026-11-24', days: 2, rank_by: 'sbl' } as const
+    const result = await getMarginTradingTool.run({ ...args, symbols: ['2330'], include: ['sbl'] }, context)
+    expect(result.stocks).toMatchObject([{
+      code: '2330', sbl: null, total_short_balance: null, sbl_missing_dates: ['2026-11-24'],
+      daily: [{ date: '2026-11-23', sbl_balance: 24_556_000 }, { date: '2026-11-24', sbl_balance: null }],
+    }])
+    expect(result.notes).toContainEqual(expect.stringMatching(/2330.*2026-11-24/))
+    const ranking = await getMarginTradingTool.run(args, context)
+    expect(ranking).toMatchObject({ top_increases: [], top_decreases: [] })
+  })
+
+  it('rejects duplicate loan rows', async () => {
+    stubFetch({
+      'www.twse.com.tw': (url) => url.pathname.endsWith('TWT93U')
+        ? twseSbl('20261124', [sbl2330, sbl2330, sblTotal]) : twseMargin('20261124', [twse2330]),
+    })
+    await expect(getMarginTradingTool.run({ date: '2026-11-24', market: 'tse', include: ['sbl'] }, context)).rejects.toThrow(/duplicate.*2330/i)
+  })
+
   it('reports null rather than a partial period when a day is missing', async () => {
     routes({ twseSbl1123: false })
     const stocks = await getMarginTradingTool.run({ symbols: ['2330'], date: '2026-11-24', days: 2, include: ['sbl'] }, context)
     expect(stocks.stocks).toMatchObject([{ code: '2330', sbl: null, total_short_balance: null }])
+    expect(stocks.coverage).toEqual(expect.arrayContaining([
+      expect.objectContaining({ market: 'tse', dataset: 'MI_MARGN', original_unit: 'lots', dates: ['2026-11-23', '2026-11-24'] }),
+      expect.objectContaining({ market: 'tse', dataset: 'TWT93U', original_unit: 'shares', dates: ['2026-11-24'], missing_dates: ['2026-11-23'] }),
+      expect.objectContaining({ market: 'otc', dataset: 'margin_sbl_result', missing_dates: ['2026-11-23'] }),
+    ]))
+    expect(getMarginTradingTool.outputSchema?.properties).toHaveProperty('coverage.items.properties.original_unit')
     expect(stocks.notes).toContain('借券賣出 data was not available for TWSE 2026-11-23, TPEx 2026-11-23; sbl is null for stocks and market totals missing a day.')
 
     const market = await getMarginTradingTool.run({ date: '2026-11-24', days: 2, market: 'tse', include: ['sbl'] }, context)

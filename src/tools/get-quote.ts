@@ -1,29 +1,30 @@
 import { type EtfNav, loadEtfNavs, loadEtnValues, premiumPercent } from '../core/etf.js'
 import { normaliseCode, type Market } from '../core/market.js'
 import { fetchQuotes, type Quote } from '../core/quotes.js'
-import { listedElsewhere } from '../core/resolve.js'
+import { tradingUnitProperties, tradingUnits } from '../core/trading-units.js'
+import { type Resolution, resolveSecurity } from '../core/resolve.js'
+import { describeUnresolved } from './shared.js'
 import {
   classifySecurity,
-  DEFAULT_SECURITY_TYPES,
-  SECURITY_TYPES,
   type Security,
+  searchKey,
   searchSecurities,
 } from '../core/securities.js'
-import { type Tool, ToolError } from '../mcp/server.js'
+import type { Tool } from '../mcp/server.js'
 import { securityOutputSchema } from './search-security.js'
 
 type Input = { symbols: string[]; market?: Market; odd_lot?: boolean }
 
 type Unresolved = {
   input: string
-  reason: 'name_not_found' | 'ambiguous_name' | 'no_quote' | 'other_market'
+  reason: 'name_not_found' | 'ambiguous_name' | 'no_quote' | 'other_market' | 'lookup_failed'
   suggestions: Security[]
+  name_matches?: Security[]
 }
 
-type QuoteNav = Omit<EtfNav, 'code'> & { premium_percent: number | null }
-type QuoteIndicativeValue = Omit<EtfNav, 'code' | 'estimated_nav' | 'previous_nav'> & {
+type QuoteNav = Omit<EtfNav, 'code'> & { currency: string | null; premium_percent: number | null }
+type QuoteIndicativeValue = Omit<QuoteNav, 'estimated_nav' | 'previous_nav'> & {
   estimated_value: number | null
-  premium_percent: number | null
   previous_value: number | null
 }
 
@@ -39,6 +40,7 @@ const navSchema = {
   type: ['object', 'null'],
   description: 'ETFs only (absent for other securities). null when the issuer publishes no estimate or the NAV feed failed (see warnings).',
   properties: {
+    currency: { ...tradingUnitProperties.currency, description: 'Per-unit NAV currency for this listing on the estimate date' },
     estimated_nav: { ...nullableNumber, description: '投信或總代理人預估淨值: the issuer\'s intraday estimate, per unit' },
     premium_percent: {
       ...nullableNumber,
@@ -61,6 +63,7 @@ const indicativeValueSchema = {
   type: ['object', 'null'],
   description: 'ETNs only (absent for other securities). null when the issuer publishes no value or the feed failed (see warnings).',
   properties: {
+    currency: { ...tradingUnitProperties.currency, description: 'Indicative value currency for this listing on the estimate date' },
     estimated_value: { ...nullableNumber, description: '發行人預估指標價值: the issuer\'s intraday estimate of the indicative value, per unit' },
     premium_percent: {
       ...nullableNumber,
@@ -89,6 +92,17 @@ function errorText(error: unknown): string {
 }
 
 type Loader = (signal?: AbortSignal) => Promise<Map<string, EtfNav>>
+
+function quotePremium(quote: Quote, estimate: EtfNav, warnings: string[]) {
+  const { currency } = tradingUnits(estimate.code, estimate.date)
+  const sameCurrency = currency !== null && currency === quote.currency
+  const sameDate = estimate.date !== null && estimate.date === quote.trade_date
+  if (!sameCurrency || !sameDate) {
+    warnings.push(`${quote.code}: quote and estimate ${sameCurrency ? 'date' : 'currency'} missing or inconsistent. Premium is null.`)
+    return { currency, premium_percent: null }
+  }
+  return { currency, premium_percent: premiumPercent(quote.price, estimate.estimated_nav) }
+}
 
 /**
  * Adds `nav` to ETF quotes and `indicative_value` to ETN quotes, one shared request per
@@ -133,7 +147,7 @@ async function withNav(
         ...quote,
         nav: {
           estimated_nav: nav.estimated_nav,
-          premium_percent: premiumPercent(quote.price, nav.estimated_nav),
+          ...quotePremium(quote, nav, warnings),
           previous_nav: nav.previous_nav,
           date: nav.date,
           time: nav.time,
@@ -151,7 +165,7 @@ async function withNav(
         ...quote,
         indicative_value: {
           estimated_value: value.estimated_nav,
-          premium_percent: premiumPercent(quote.price, value.estimated_nav),
+          ...quotePremium(quote, value, warnings),
           previous_value: value.previous_nav,
           date: value.date,
           time: value.time,
@@ -173,13 +187,14 @@ export const getQuoteTool: Tool<Input> = {
   title: 'Get realtime Taiwan stock quotes',
   description: [
     'Near-realtime quotes for Taiwan stocks and ETFs from TWSE MIS, covering both TWSE (上市) and TPEx (上櫃).',
-    'Accepts codes ("2330", "2330.TW", "6488.TWO") or exact Traditional Chinese names ("台積電"); the market is detected automatically.',
-    'Prices are TWD. `volume` is the day\'s accumulated volume in lots (1 lot = 1,000 shares), or shares when odd_lot is true, for the regular session only: end-of-day tools such as get_history report the exchange\'s daily total, which also includes odd-lot, after-hours fixed-price and other trades, so it is usually a few percent higher.',
-    '`price` is null when there has been no trade yet; check `status` and the best bid/ask instead.',
+    'Accepts codes ("2330", "2330.TW", "6488.TWO") or exact names ("台積電", "M31"). Name matching ignores width, case and whitespace. Each quote lists its original inputs.',
+    'A .TW or .TWO suffix requests that exact code. Only market restricts the exchange. Omit market to check both.',
+    'Prices use the reported currency. Volume is in lots of lot_size units for the regular session, or in shares for odd_lot. End-of-day totals in get_history also include odd-lot and after-hours trades.',
+    'price_source identifies MIS z or a corroborated earlier regular-session trade.z. A missing price with zero volume means no_trade. Otherwise unknown_trade means the last trade could not be confirmed.',
     'Inputs that cannot be resolved are listed in `unresolved` with suggestions rather than failing the whole call.',
     'Outside trading hours (09:00-13:30 Asia/Taipei, weekdays) the last session\'s values are returned with status "previous_session".',
     'ETF quotes (TWSE and TPEx) also carry `nav`: the issuer\'s estimated NAV (預估淨值), premium_percent of `price` against it (positive = premium, negative = discount) and the previous business day\'s NAV.',
-    'The estimate comes from the TWSE MIS ETF disclosure feed, which issuers update during the session on their own schedule (the exchange\'s page refreshes every 15 seconds) and leave at their last value after the close, so check nav.date and nav.time.',
+    'The issuer updates its estimate on its own schedule. Compare nav.date and nav.time to the quote. Premium requires matching dates and currencies.',
     'For ETFs whose underlying trades outside Taiwan hours (underlying_zone not "domestic"), the estimate may not move during the Taiwan session.',
     'ETN quotes (codes 020xxx, e.g. 020020 or 02001L) carry `indicative_value` instead: the issuer\'s estimated indicative value (預估指標價值), premium_percent of `price` against it and the previous business day\'s value, from the TWSE MIS ETN disclosure feed, with the same timing caveats.',
   ].join(' '),
@@ -216,27 +231,32 @@ export const getQuoteTool: Tool<Input> = {
           type: 'object',
           properties: {
             code: { type: 'string' },
+            inputs: { type: 'array', items: { type: 'string' }, description: 'Original codes and names resolved to this quote' },
             name: { type: 'string' },
             full_name: { type: ['string', 'null'] },
             market: { type: 'string', enum: ['tse', 'otc'] },
+            ...tradingUnitProperties,
+            session: { type: 'string', enum: ['regular', 'odd_lot'] },
             price: nullableNumber,
+            price_source: { type: ['string', 'null'], enum: ['z', 'trade.z', null] },
             previous_close: nullableNumber,
             change: nullableNumber,
             change_percent: nullableNumber,
             open: nullableNumber,
             high: nullableNumber,
             low: nullableNumber,
-            limit_up: nullableNumber,
+            limit_up: { ...nullableNumber, description: 'null if missing or MIS reports the 99999.95 system ceiling' },
             limit_down: nullableNumber,
             volume: { ...nullableNumber, description: 'Regular session only; lower than the end-of-day daily total' },
             volume_unit: { type: 'string', enum: ['lots', 'shares'] },
             best_bids: { type: 'array', items: levelSchema },
             best_asks: { type: 'array', items: levelSchema },
             trade_date: { type: ['string', 'null'], description: 'YYYY-MM-DD (Asia/Taipei)' },
-            trade_time: { type: ['string', 'null'], description: 'HH:MM:SS (Asia/Taipei)' },
+            quote_time: { type: ['string', 'null'], description: 'Time of the MIS quote update, HH:MM:SS (Asia/Taipei)' },
+            trade_time: { type: ['string', 'null'], description: 'Time of the trade that supplied price, HH:MM:SS (Asia/Taipei)' },
             status: {
               type: 'string',
-              enum: ['traded_today', 'previous_session', 'no_trade', 'unknown_date'],
+              enum: ['traded_today', 'previous_session', 'no_trade', 'unknown_trade', 'unknown_date'],
             },
             nav: navSchema,
             indicative_value: indicativeValueSchema,
@@ -252,10 +272,11 @@ export const getQuoteTool: Tool<Input> = {
             input: { type: 'string' },
             reason: {
               type: 'string',
-              enum: ['name_not_found', 'ambiguous_name', 'no_quote', 'other_market'],
+              enum: ['name_not_found', 'ambiguous_name', 'no_quote', 'other_market', 'lookup_failed'],
               description: 'other_market: not listed on the requested `market`; suggestions show where it is listed.',
             },
             suggestions: { type: 'array', items: securityOutputSchema },
+            name_matches: { type: 'array', items: securityOutputSchema, description: 'Other securities in the requested market whose name matches the exact code. Query their own codes to select them.' },
           },
           required: ['input', 'reason', 'suggestions'],
         },
@@ -269,57 +290,68 @@ export const getQuoteTool: Tool<Input> = {
 
   async run({ symbols, market, odd_lot = false }, { signal }) {
     const unresolved: Unresolved[] = []
-    const inputByCode = new Map<string, string>()
+    const inputsByCode = new Map<string, string[]>()
+    const warnings: string[] = []
+    const report = (input: string, resolution: Extract<Resolution, { ok: false }>) => {
+      const reason = resolution.reason === 'not_listed' ? 'name_not_found' : resolution.reason
+      const names = resolution.reason === 'other_market' && resolution.name_matches
+      if (names) warnings.push(describeUnresolved(input, resolution))
+      unresolved.push({ input, reason, suggestions: resolution.suggestions, ...(names && { name_matches: names }) })
+    }
 
-    for (const raw of symbols) {
-      const input = raw.trim()
-      const code = normaliseCode(input)
-      if (code) {
-        if (!inputByCode.has(code)) inputByCode.set(code, input)
-        continue
-      }
-      // Not code-shaped: treat it as a name and require an exact match.
-      // Exact names may be any type; suggestions skip warrants and bonds.
-      const matches = await searchSecurities(input, { market, types: SECURITY_TYPES }).catch(
-        (error: unknown) => {
-          throw new ToolError(
-            `Could not look up name "${input}": ${error instanceof Error ? error.message : String(error)}. Retry with a security code instead.`
-          )
+    for (const input of symbols) {
+      let code = normaliseCode(searchKey(input))
+      if (!code) {
+        try {
+          const resolution = await resolveSecurity(input, market)
+          if (!resolution.ok) {
+            report(input, resolution)
+            continue
+          }
+          code = resolution.code
+        } catch (error) {
+          warnings.push(`Could not look up "${input}": ${errorText(error)}`)
+          unresolved.push({ input, reason: 'lookup_failed', suggestions: [] })
+          continue
         }
-      )
-      const exact = matches.filter((security) => security.name === input)
-      const elsewhere = exact.length === 0 && market ? await listedElsewhere(input, market) : []
-      if (exact.length === 1) {
-        if (!inputByCode.has(exact[0].code)) inputByCode.set(exact[0].code, input)
-      } else if (elsewhere.length) {
-        unresolved.push({ input, reason: 'other_market', suggestions: elsewhere })
-      } else {
-        const suggestions =
-          exact.length > 1
-            ? exact
-            : matches.filter((security) => DEFAULT_SECURITY_TYPES.includes(security.type))
-        unresolved.push({
-          input,
-          reason: exact.length > 1 ? 'ambiguous_name' : 'name_not_found',
-          suggestions: suggestions.slice(0, MAX_SUGGESTIONS),
-        })
+      }
+      inputsByCode.set(code, [...(inputsByCode.get(code) ?? []), input])
+    }
+
+    const options = { market, oddLot: odd_lot, signal }
+    const result = await fetchQuotes([...inputsByCode.keys()], options)
+    const retry: string[] = []
+    const missing: string[] = []
+    for (const code of result.missing) {
+      for (const input of inputsByCode.get(code)!) {
+        const resolution = await resolveSecurity(input, market)
+        if (resolution.ok && resolution.code !== code) {
+          if (result.missing.includes(resolution.code)) {
+            missing.push(input)
+            continue
+          }
+          const aliases = inputsByCode.get(resolution.code)
+          if (!aliases) retry.push(resolution.code)
+          inputsByCode.set(resolution.code, [...(aliases ?? []), input].sort((a, b) => symbols.indexOf(a) - symbols.indexOf(b)))
+        } else if (!resolution.ok && (resolution.reason === 'other_market' || resolution.reason === 'ambiguous_name')) {
+          report(input, resolution)
+        } else {
+          missing.push(input)
+        }
       }
     }
-
-    const result = inputByCode.size
-      ? await fetchQuotes([...inputByCode.keys()], { market, oddLot: odd_lot, signal })
-      : { quotes: [], missing: [], warnings: [] }
-
-    for (const code of result.missing) {
-      const input = inputByCode.get(code) ?? code
-      const elsewhere = market ? await listedElsewhere(code, market) : []
-      if (elsewhere.length) unresolved.push({ input, reason: 'other_market', suggestions: elsewhere })
-      else unresolved.push({ input, reason: 'no_quote', suggestions: await suggest(input, market) })
+    if (retry.length) {
+      const extra = await fetchQuotes(retry, options)
+      result.quotes.push(...extra.quotes)
+      result.warnings.push(...extra.warnings)
+      for (const code of extra.missing) missing.push(...inputsByCode.get(code)!)
     }
+    for (const input of missing) unresolved.push({ input, reason: 'no_quote', suggestions: await suggest(input, market) })
 
-    const warnings = [...result.warnings]
+    warnings.push(...result.warnings)
+    const quotes = await withNav(result.quotes, warnings, signal)
     return {
-      quotes: await withNav(result.quotes, warnings, signal),
+      quotes: quotes.map((quote) => ({ ...quote, inputs: inputsByCode.get(quote.code) })),
       unresolved,
       warnings,
       retrieved_at: new Date().toISOString(),

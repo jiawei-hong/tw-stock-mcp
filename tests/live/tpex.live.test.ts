@@ -95,7 +95,13 @@ describe('www.tpex.org.tw', () => {
     const summary = Array.isArray(table.summary) ? (table.summary as unknown[][]) : []
     expect(summary.map((row) => String(row[1]).trim())).toEqual(expect.arrayContaining(['合計(張)', '融資金(仟元)']))
     // parseMargin refuses an answer for another day.
-    expect(parseMargin(report, 'otc', session.date)?.summary, 'parsed market totals').not.toBeNull()
+    const parsed = parseMargin(report, 'otc', session.date)?.summary
+    const credit = summary.find((row) => String(row[1]).trim() === '合計(張)')!
+    const loans = summary.find((row) => String(row[1]).trim() === '融資金(仟元)')!
+    const end = (row: unknown[], i: number) => shares(row, i) + shares(row, i + 1) - shares(row, i + 2) - shares(row, i + 3)
+    expect(parsed?.margin.balance).toBe(end(credit, 2) * 1_000)
+    expect(parsed?.short.balance).toBe(end(credit, 10) * 1_000)
+    expect(parsed?.margin_amount?.balance ?? null).toBe(end(loans, 2) === shares(loans, 6) ? shares(loans, 6) * 1_000 : null)
   })
 
   test('www/zh-tw/bulletin/exDailyQ (ex-dividend results)', async () => {

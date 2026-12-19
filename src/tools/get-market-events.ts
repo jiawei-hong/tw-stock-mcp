@@ -38,7 +38,8 @@ export const getMarketEventsTool: Tool<Input> = {
     'and governance records: penalties for breaking securities laws and rules (penalty, 違反證券法令受處罰), exchange penalties for late or faulty disclosures (disclosure_violation, 違反資訊申報及重大訊息規定) and changes of control (control_change, 經營權異動).',
     `Filter by \`symbols\`, \`kinds\` and a date window; events whose period overlaps the window are included, and a listing application still under way counts as current. Default window: ${DEFAULT_PAST_DAYS} days ago to ${DEFAULT_FUTURE_DAYS} days ahead; giving only \`start\` or \`end\` keeps the other default. Without \`start\`, governance kinds look back ${GOVERNANCE_LOOKBACK_DAYS} days instead (see governance_start).`,
     `Default kinds: all of them when \`symbols\` is given; otherwise all but ${BROAD_KINDS.join(', ')}, which can each add a hundred rows or more (ask for them in \`kinds\`).`,
-    'Each exchange dataset covers only a limited period, reported in `coverage` per kind and market: attention notices and disposition_watch are for the latest trading day only, dispositions are recent announcements, ex-dividend schedules run a few weeks ahead, altered_trading is the current list, shareholder meetings, penalties and disclosure violations cover the current calendar year, control changes about two years, and holidays cover only the calendar year TWSE currently publishes. No event outside a dataset\'s from/to range means no data, not that nothing happened.',
+    'Specifying start or end searches TWSE attention history. By default and on TPEx, attention covers the latest trading day only. Check coverage.availability and warnings before interpreting an empty result.',
+    'Each dataset covers a limited period, reported in coverage by kind and market. disposition_watch is for the latest trading day, dispositions are recent announcements, ex-dividend schedules run a few weeks ahead, altered_trading is the current list, shareholder meetings, penalties and disclosure violations cover the current calendar year, and control changes about two years. TWSE publishes an annual holiday schedule. Multi-year schedules only cover listed dates. Conflicting trading statuses are marked unknown before applying limit.',
   ].join(' '),
   inputSchema: {
     type: 'object',
@@ -89,7 +90,7 @@ export const getMarketEventsTool: Tool<Input> = {
             details: {
               type: 'object',
               description:
-                'holiday: description, market_open. dividend: type (cash/stock/cash_and_stock), cash_dividend_per_share (TWD), stock_dividend_ratio. disposition: reason, measure, announced. attention: reason. halt: halted_on, resumes_on. ' +
+                'holiday: description, market_open (null when unknown), trading_status (open, settlement_only, closed, unknown). dividend: type (cash/stock/cash_and_stock), cash_dividend_per_share (TWD), stock_dividend_ratio. disposition: reason, measure, announced. attention: reason. halt: halted_on, resumes_on. ' +
                 'disposition_watch: situation (the notices counted so far). ' +
                 'altered_trading: altered_trading (變更交易, settled in full), periodic_call_auction (分盤交易), managed_stock and suspended (TPEx only, null for TWSE), matching_frequency (TPEx, as published, e.g. "030"). ' +
                 'margin_suspension: reason (TWSE 停資停券 does not say whether margin purchases, short sales or both stop; TPEx lists short-sale suspensions). day_trade_suspension: reason, resumes_on (TPEx). ' +
@@ -114,6 +115,9 @@ export const getMarketEventsTool: Tool<Input> = {
             from: { type: ['string', 'null'] },
             to: { type: ['string', 'null'] },
             records: { type: 'integer' },
+            availability: { type: 'string', enum: ['available', 'partial', 'out_of_range', 'unpublished', 'confirmed_empty', 'unavailable'] },
+            source: { type: 'string', description: 'Exchange endpoint for this coverage record' },
+            retrieved_at: { type: 'string', description: 'ISO 8601 time of the source response, retained on cache hits' },
           },
           required: ['kind', 'market', 'scope', 'from', 'to', 'records'],
         },
@@ -161,7 +165,7 @@ export const getMarketEventsTool: Tool<Input> = {
     const markets: Market[] = market ? [market] : ['tse', 'otc']
     let loaded
     try {
-      loaded = await loadEvents(kinds, markets, signal)
+      loaded = await loadEvents(kinds, markets, signal, { from, to, latestOnly: !start && !end })
     } catch (error) {
       throw new ToolError(error instanceof Error ? error.message : String(error))
     }
@@ -174,7 +178,8 @@ export const getMarketEventsTool: Tool<Input> = {
     const events = loaded.events
       .filter((event) => event.date <= to && finish(event) >= since(event))
       .filter((event) => !codes || event.code === null || codes.has(event.code))
-      .sort((left, right) => left.date.localeCompare(right.date) || (left.code ?? '').localeCompare(right.code ?? ''))
+      .sort((left, right) => left.date.localeCompare(right.date) || (left.code ?? '').localeCompare(right.code ?? '') ||
+        (left.kind === 'holiday' && right.kind === 'holiday' ? left.name.localeCompare(right.name) || String(left.details.description).localeCompare(String(right.details.description)) : 0))
 
     return {
       start: from,

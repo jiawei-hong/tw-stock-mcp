@@ -1,10 +1,15 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import { resetDailyQuotesCache } from '../src/core/daily-quotes.js'
+import { CACHE_DIR_ENV, DiskCache, resetDiskCache } from '../src/core/disk-cache.js'
 import { resetFundamentalsCache } from '../src/core/fundamentals.js'
 import { resetSecurityCache } from '../src/core/securities.js'
-import { latestEndedQuarter, loadStatementHistory, parseStatementPage, resetStatementHistoryCache } from '../src/core/statement-history.js'
+import { latestEndedQuarter, loadStatementHistory, loadStatementPage, parseStatementPage, resetStatementHistoryCache, statementForm, statementUrl } from '../src/core/statement-history.js'
 import { getFundamentalsTool } from '../src/tools/get-fundamentals.js'
 import { screenStocksTool } from '../src/tools/screen-stocks.js'
-import { shareTable, splitTable, stubFetch, tdccRecords } from './fixtures.js'
+import { quoteFields, shareTable, splitTable, stubFetch, tdccRecords } from './fixtures.js'
 
 const ciIncome = {
   年度: '115', 季別: '3', 公司代號: '2330', 公司名稱: '台積電', 營業收入: '3898726974.00', '營業毛利（毛損）淨額': '2603984766.00',
@@ -46,6 +51,7 @@ const asked = (url: URL, init?: RequestInit) => {
 const mops = (override: (request: ReturnType<typeof asked>) => string | null = () => null) => {
   const requests: string[] = []
   const route = (url: URL, init?: RequestInit) => {
+    if (url.pathname.endsWith('t164sb04')) return new Response(NONE)
     const request = asked(url, init)
     requests.push(`${request.report} ${request.year}Q${request.season} ${request.board}`)
     const html = override(request) ?? table(HEADERS[request.report], [['2330', '台積電', ...values[request.report](request.season)]])
@@ -67,6 +73,36 @@ afterEach(() => {
 })
 
 describe('MOPS statement pages', () => {
+  it.each(['predecessor', 'unprojected duplicate'])('rechecks older cached summary pages with invalid %s evidence', async (problem) => {
+    const dir = await mkdtemp(join(tmpdir(), 'tw-mops-'))
+    try {
+      vi.stubEnv(CACHE_DIR_ENV, dir)
+      resetDiskCache()
+      const q = { year: 2025, season: 3 }
+      const body = new URLSearchParams(statementForm('tse', q)).toString()
+      const headers = ['公司代號', '營業收入', '本期淨利（淨損）', '淨利（淨損）歸屬於非控制權益', '淨利（淨損）歸屬於共同控制下前手權益', '營業費用']
+      const row = ['2330', '3898726974', '2042923054', '-100', '817042', '500']
+      const good = table(headers, [row])
+      const bad = problem === 'predecessor' ? good.replace('817042', '--') : good + good.replace('500', '700')
+      const cache = new DiskCache({ dir })
+      const url = statementUrl('income')
+      const legacy = { mode: 'immutable', date: '2025 Q3', complete: () => true } as const
+      expect(await cache.write(url, legacy, bad, body)).toBe(true)
+      const { calls } = stubFetch({ 'mopsov.twse.com.tw': () => new Response(good) })
+      const read = () => loadStatementPage('income', 'tse', q)
+      expect((await read()).rows.get('2330')).toMatchObject({ '淨利（淨損）歸屬於共同控制下前手權益': '817042' })
+      expect(await cache.read(url, legacy, body)).toBe(good)
+      resetStatementHistoryCache()
+      resetDiskCache()
+      expect((await read()).rows.size).toBe(1)
+      expect(calls).toHaveLength(1)
+    } finally {
+      vi.unstubAllEnvs()
+      resetDiskCache()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('reads rows under each table\'s own headers', () => {
     const html =
       table(['公司代號', '公司名稱', '利息淨收益', '', '基本每股盈餘（元）'], [['2801', '彰銀', '1,000', 'x', '1.20']]) +
@@ -107,9 +143,8 @@ describe('quarterly history', () => {
       cash_and_equivalents: 7_000_000,
     })
     expect(warnings).toEqual([])
-    // Four quarters, plus the income and cash flow before the oldest.
-    expect(requests).toHaveLength(14)
-    expect(requests.filter((request) => request.includes('2025Q3'))).toEqual(['sb04 2025Q3 sii', 'sb20 2025Q3 sii'])
+    expect(requests).toHaveLength(15)
+    expect(requests.filter((request) => request.includes('2025Q3'))).toEqual(['sb04 2025Q3 sii', 'sb20 2025Q3 sii', 'sb05 2025Q3 sii'])
   })
 
   it('starts a quarter earlier when the last one is not filed yet', async () => {
@@ -131,6 +166,26 @@ describe('quarterly history', () => {
     expect(results.get('2330')![0].revenue).toBe(1_000_000)
     expect(warnings).toHaveLength(1)
     expect(warnings[0]).toContain('2330: single-quarter eps is left out')
+  })
+
+  it('checks the prior balance for a changed share count even with a single requested quarter', async () => {
+    const { routes } = mops(({ report, season }) => report === 'sb05'
+      ? table(['公司代號', '股本'], [['2330', season === 3 ? '259,323,650' : '259,323,701']])
+      : null)
+    stubFetch(routes)
+    const { results, warnings } = await loadStatementHistory(['2330'], 'tse', 1, { reportedEps: 'none' })
+    expect(results.get('2330')![0]).toMatchObject({ revenue: 1_000_000, eps: null, eps_estimated: null, eps_method: 'unavailable' })
+    expect(warnings).toContainEqual(expect.stringContaining('share capital changed'))
+  })
+
+  it('does not subtract incompatible cumulative reporting templates', async () => {
+    const { routes } = mops(({ report, season }) => report === 'sb04' && season === 2
+      ? table(['公司代號', '利息淨收益', '利息以外淨損益', '基本每股盈餘'], [['2330', '1900', '100', '2.00']])
+      : null)
+    stubFetch(routes)
+    const { results, warnings } = await loadStatementHistory(['2330'], 'tse', 2)
+    expect(results.get('2330')![0]).toMatchObject({ revenue: null, eps_estimated: null, operating_cash_flow: null, total_assets: 10_000_000 })
+    expect(warnings).toContainEqual(expect.stringContaining('changed statement template'))
   })
 
   it('returns what had loaded when a page is refused', async () => {
@@ -167,7 +222,7 @@ describe('get_fundamentals history', () => {
     )
     const [company] = result.companies as { history: { period: string }[] }[]
     expect(company.history.map((entry) => entry.period)).toEqual(['2026 Q3', '2026 Q2'])
-    expect(steps.at(-1)).toEqual([8, 8])
+    expect(steps.at(-1)).toEqual([10, 10])
     expect(result.warnings).toEqual([])
   })
 })
@@ -186,7 +241,7 @@ describe('screen_stocks profitability', () => {
   it('filters and sorts on the latest quarter\'s statements', async () => {
     stubFetch({
       'openapi.tdcc.com.tw': () => tdccRecords,
-      'www.twse.com.tw': () => ({ stat: 'OK', date: '20261211', tables: [{ title: '每日收盤行情(全部)', data: [quote('2330', '100.00'), quote('2317', '50.00')] }] }),
+      'www.twse.com.tw': () => ({ stat: 'OK', date: '20261211', tables: [{ fields: quoteFields.tse, title: '每日收盤行情(全部)', data: [quote('2330', '100.00'), quote('2317', '50.00')] }] }),
       'openapi.twse.com.tw': (url) => {
         if (url.pathname.endsWith('t187ap06_L_ci')) return [income('2330', '600', '450'), income('2317', '60', '30')]
         if (url.pathname.endsWith('t187ap07_L_ci')) return [balance('2330', '3000'), balance('2317', '6000')]

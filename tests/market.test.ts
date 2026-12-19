@@ -4,7 +4,7 @@ import { resetInstitutionalCache } from '../src/core/institutional.js'
 import { getMarketIndexTool, sample } from '../src/tools/get-market-index.js'
 import { getMarketMoversTool } from '../src/tools/get-market-movers.js'
 import { getMarketOverviewTool } from '../src/tools/get-market-overview.js'
-import { stubFetch } from './fixtures.js'
+import { quoteFields, stubFetch } from './fixtures.js'
 
 const RED_PLUS = '<p style= color:red>+</p>'
 const GREEN_MINUS = '<p style= color:green>-</p>'
@@ -16,12 +16,14 @@ const twseQuote = (code: string, name: string, close: string, sign: string, chan
 ]
 const indexRow = (name: string, close: string, sign: string, points: string, pct: string) => [name, close, sign, points, pct, '']
 
-function twseResponse() {
+function twseResponse(date = '20261113') {
+  const label = `${Number(date.slice(0, 4)) - 1911}年${date.slice(4, 6)}月${date.slice(-2)}日`
   return {
     stat: 'OK',
+    date,
     tables: [
       {
-        title: '115年11月13日 價格指數(臺灣證券交易所)',
+        title: label + ' 價格指數(臺灣證券交易所)',
         data: [
           indexRow('發行量加權股價指數', '43,675.12', RED_PLUS, '583.25', '1.35'),
           indexRow('臺灣50指數', '40,820.37', RED_PLUS, '491.00', '1.22'),
@@ -39,7 +41,7 @@ function twseResponse() {
         ],
       },
       {
-        title: '115年11月13日 大盤統計資訊',
+        title: label + ' 大盤統計資訊',
         data: [
           ['1.一般股票', '856,049,429,190', '4,653,337,676', '3,260,695'],
           ['4.ETF', '90,605,828,329', '4,502,275,737', '883,637'],
@@ -55,7 +57,7 @@ function twseResponse() {
         ],
       },
       {
-        title: '115年11月13日 每日收盤行情(全部(不含權證、牛熊證、可展延牛熊證))',
+        fields: quoteFields.tse, title: label + ' 每日收盤行情(全部(不含權證、牛熊證、可展延牛熊證))',
         data: [
           twseQuote('2330', '台積電', '2,350.00', RED_PLUS, '10.00'),
           twseQuote('2002', '中鋼', '20.00', GREEN_MINUS, '1.00', '5,000,000,000'),
@@ -77,7 +79,7 @@ const tpexQuote = (code: string, close: string, change: string, turnover: string
 const tpexResponse = () => ({
   stat: 'ok',
   date: '20261113',
-  tables: [{ data: [tpexQuote('6488', '630.00', '+8.00', '5,692,722,244'), tpexQuote('712345', '1.00', '+0.50', '1,000')] }],
+  tables: [{ fields: quoteFields.otc, data: [tpexQuote('6488', '630.00', '+8.00', '5,692,722,244'), tpexQuote('712345', '1.00', '+0.50', '1,000')] }],
 })
 
 const NO_DATA = { stat: '很抱歉，沒有符合條件的資料!' }
@@ -172,10 +174,47 @@ describe('market tools', () => {
     ])
   })
 
+  it('never presents TWSE-only movers as the combined ranking when TPEx has no report', async () => {
+    stubFetch({
+      'www.twse.com.tw': (url) => twseResponse(url.searchParams.get('date')!),
+      'www.tpex.org.tw': (url) => url.searchParams.get('date') === '2026/11/13'
+        ? { stat: 'ok', tables: [{ data: [] }] }
+        : { ...tpexResponse(), date: '20261112' },
+    })
+    await expect(getMarketMoversTool.run({ date: '2026-11-13' }, context)).rejects.toThrow(/TPEx.*2026-11-13/)
+    const result = await getMarketMoversTool.run({}, context)
+    expect(result).toMatchObject({ date: '2026-11-12', considered: 4 })
+    expect(result.movers).toContainEqual(expect.objectContaining({ code: '6488', market: 'otc' }))
+    expect(result.notes).toContainEqual(expect.stringMatching(/TPEx.*2026-11-13.*2026-11-12/))
+  })
+
   it('filters by turnover and sorts losers', async () => {
     routes()
     const result = await getMarketMoversTool.run({ sort_by: 'losers', min_turnover: 6_000_000_000 }, context)
     expect((result.movers as { code: string }[]).map((row) => row.code)).toEqual(['2330', '0050'])
+  })
+
+  it('omits unknown amounts from the requested ranking or filter and keeps published zeroes', async () => {
+    const unknownVolume = tpexQuote('6488', '630', '+8', '0')
+    unknownVolume[8] = '--'
+    const unknownTurnover = tpexQuote('8299', '1055', '+10', '--')
+    unknownTurnover[8] = '0'
+    const report = tpexResponse()
+    report.tables[0].data = [unknownVolume, unknownTurnover]
+    stubFetch({ 'www.tpex.org.tw': () => report })
+    const input = { market: 'otc' as const, date: '2026-11-13' }
+    expect(await getMarketMoversTool.run({ ...input, sort_by: 'volume' }, context)).toMatchObject({
+      considered: 1, movers: [{ rank: 1, code: '8299', volume: 0, turnover: null }],
+      notes: [expect.stringContaining('missing volume')],
+    })
+    expect(await getMarketMoversTool.run({ ...input, sort_by: 'turnover' }, context)).toMatchObject({
+      considered: 1, movers: [{ rank: 1, code: '6488', volume: null, turnover: 0 }],
+      notes: [expect.stringContaining('missing turnover')],
+    })
+    expect(await getMarketMoversTool.run({ ...input, min_turnover: 0 }, context)).toMatchObject({
+      considered: 1, movers: [{ rank: 1, code: '6488', turnover: 0 }],
+      notes: [expect.stringContaining('missing turnover')],
+    })
   })
 
   it('builds the overview and notes a missing institutional summary', async () => {
@@ -198,10 +237,94 @@ describe('market tools', () => {
     expect(result.notes).toContain('Institutional summary not published yet for this date (usually around 15:00-16:30 Taipei).')
   })
 
+  it('distinguishes missing figures from zero and omits a residual based on incomplete categories', async () => {
+    const report = twseResponse()
+    const breadth = report.tables.find((table) => table.title === '漲跌證券數合計')!
+    breadth.data.find(([label]) => label === '持平')![2] = '--'
+    const turnover = report.tables.find((table) => table.title.includes('大盤統計資訊'))!
+    turnover.data.find(([label]) => label === '4.ETF')![1] = '--'
+    turnover.data.find(([label]) => label === '7.認購(售)權證')!.splice(1, 3, '0', '0', '0')
+    stubFetch({
+      'www.twse.com.tw': (url) => url.pathname.endsWith('BFI82U') ? NO_DATA : report,
+      'openapi.taifex.com.tw': () => [usdRow('20261113', '32.435')],
+    })
+    const result = await getMarketOverviewTool.run({ date: '2026-11-13' }, context)
+    expect(result.breadth).toBeNull()
+    expect(result.turnover).toMatchObject({ warrants: { turnover: 0, volume: 0, trades: 0 } })
+    expect(result.turnover).not.toHaveProperty('etf')
+    expect(result.turnover).not.toHaveProperty('other')
+    expect(result.notes).toContainEqual(expect.stringContaining('breadth'))
+    expect(result.notes).toContainEqual(expect.stringContaining('etf'))
+  })
+
+  it('rejects inconsistent BFI82U totals and counts foreign dealers exactly once after correction', async () => {
+    const groups = ['自營商(自行買賣)', '自營商(避險)', '投信', '外資及陸資(不含外資自營商)', '外資自營商']
+    const data = groups.map((label) => [label, '99', '0', '99'])
+    let total = '0'
+    stubFetch({
+      'www.twse.com.tw': (url) => url.pathname.endsWith('BFI82U')
+        ? { stat: 'OK', date: '20261113', data: [...data, ['合計', total, '0', total]] } : twseResponse(),
+      'openapi.taifex.com.tw': () => [usdRow('20261113', '32.435')],
+    })
+    const args = { date: '2026-11-13' }
+    const rejected = await getMarketOverviewTool.run(args, context)
+    expect(rejected.institutional).toBeNull()
+    expect(rejected.notes).toContainEqual(expect.stringMatching(/BFI82U.*2026-11-13/))
+    total = '396'
+    const corrected = await getMarketOverviewTool.run(args, context)
+    expect(corrected.institutional).toMatchObject({
+      date: args.date, dataset: 'BFI82U', unit: 'TWD', foreign_net: 99, foreign_dealer_net: 99,
+      dealer_net: 198, trust_net: 99, total_net: 396,
+    })
+    expect(getMarketOverviewTool.outputSchema?.properties).toHaveProperty('institutional.properties.foreign_dealer_net')
+  })
+
+  it.each(['115.12.17', '115 年 12 月 17 日'])('excludes a wrong BFI82U title date %s from the overview', async (date) => {
+    vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+    const groups = ['自營商(自行買賣)', '自營商(避險)', '投信', '外資及陸資(不含外資自營商)', '外資自營商', '合計']
+    const data = groups.map((label) => [label, '0', '0', '0'])
+    let title = date + ' 三大法人買賣金額統計表'
+    stubFetch({
+      'www.twse.com.tw': (url) => url.pathname.endsWith('BFI82U')
+        ? { stat: 'OK', date: '20261218', title, data } : twseResponse('20261218'),
+      'openapi.taifex.com.tw': () => [usdRow('20261218', '33.105')],
+    })
+    const args = { date: '2026-12-18' }
+    const result = await getMarketOverviewTool.run(args, context)
+    expect(result.institutional).toBeNull()
+    expect(result.notes).toContainEqual(expect.stringMatching(/BFI82U.*2026-12-18/))
+    title = '2026.12.18 三大法人買賣金額統計表（備註：2026/12/15 至 2026/12/17）'
+    expect((await getMarketOverviewTool.run(args, context)).institutional).toMatchObject({ total_net: 0 })
+  })
+
+  it.each(['115年12月18日（期間：115年12月1日至17日）', '115年12月18日（註1：115年12月17日修正）'])(
+    'keeps the BFI82U date separate from footnotes and ranges in the overview for %s', async (valid) => {
+      vi.setSystemTime(new Date('2026-12-19T04:00:00Z'))
+      const data = [
+        ['自營商(自行買賣)', '11,710,520,799', '8,772,269,976', '2,938,250,823'],
+        ['自營商(避險)', '2,444,210,480', '3,601,108,875', '-1,156,898,395'],
+        ['投信', '77,017,785,288', '78,100,257,823', '-1,082,472,535'],
+        ['外資及陸資(不含外資自營商)', '488,326,664,632', '467,555,806,425', '20,770,858,207'],
+        ['外資自營商', '100', '0', '100'],
+        ['合計', '579,499,181,199', '558,029,443,099', '21,469,738,100'],
+      ]
+      let title = '三大法人買賣金額統計表（附註：未含盤後）115 年 12 月 17 日'
+      stubFetch({
+        'www.twse.com.tw': (url) => url.pathname.endsWith('BFI82U')
+          ? { stat: 'OK', date: '20261218', title, data } : twseResponse('20261218'),
+        'openapi.taifex.com.tw': () => [usdRow('20261218', '33.105')],
+      })
+      const args = { date: '2026-12-18' }
+      expect((await getMarketOverviewTool.run(args, context)).institutional).toBeNull()
+      title = '三大法人買賣金額統計表' + valid
+      expect((await getMarketOverviewTool.run(args, context)).institutional).toMatchObject({ total_net: 21_469_738_100, foreign_dealer_net: 100 })
+    }
+  )
+
   it('takes the institutional summary for the requested day, not the latest one', async () => {
     const summary = (net: string) => [
-      ['自營商(自行買賣)', '1', '1', '0'], ['自營商(避險)', '1', '1', '0'], ['投信', '1', '1', '0'],
-      ['外資及陸資(不含外資自營商)', '1', '1', '0'], ['外資自營商', '0', '0', '0'], ['合計', '1', '1', net],
+      ['自營商(自行買賣)', '0', '0', '0'], ['自營商(避險)', '0', '0', '0'], ['投信', '0', '0', '0'],
+      ['外資及陸資(不含外資自營商)', '0', net.slice(1), net], ['外資自營商', '0', '0', '0'], ['合計', '0', net.slice(1), net],
     ]
     stubFetch({
       'www.twse.com.tw': (url) => {

@@ -128,8 +128,8 @@ describe('tw-stock resources', () => {
       from: '2027-01-01',
       to: '2027-01-04',
       days: [
-        { date: '2027-01-01', name: '中華民國開國紀念日', description: '依規定放假1日。', market_open: false },
-        { date: '2027-01-04', name: '國曆新年開始交易日', description: '國曆新年開始交易。', market_open: true },
+        { date: '2027-01-01', name: '中華民國開國紀念日', description: '依規定放假1日。', market_open: false, trading_status: 'closed' },
+        { date: '2027-01-04', name: '國曆新年開始交易日', description: '國曆新年開始交易。', market_open: true, trading_status: 'open' },
       ],
     })
     await read('tw-stock://calendar/holidays')
@@ -148,7 +148,7 @@ describe('tw-stock resources', () => {
     expect(await read('tw-stock://securities')).toEqual({
       source: 'TDCC open data (openapi.tdcc.com.tw, dataset 1-1)',
       market: null,
-      types: ['stock', 'etf', 'preferred', 'etn', 'other'],
+      types: ['stock', 'etf', 'preferred', 'etn', 'tdr', 'other'],
       count: 4,
       columns: ['code', 'name', 'market', 'type'],
       rows: [

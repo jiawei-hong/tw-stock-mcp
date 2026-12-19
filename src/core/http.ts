@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { type CachePolicy, getDiskCache } from './disk-cache.js'
+import { recordSource } from './provenance.js'
 
 // Ported from tw-stock-cli src/utils/http.ts. Timeouts, retries, backoff and error
 // messages still match it and should stay in sync. Diverges in two places:
@@ -156,6 +157,7 @@ export type RequestJsonOptions = {
    * Multi-request loops use it to pace real requests only (see RequestPacer).
    */
   onNetwork?: () => void
+  onAttempt?: () => void
 }
 
 /**
@@ -284,10 +286,14 @@ async function cachedRequest(
   const disk = options.cache ? getDiskCache() : null
   if (disk && options.cache) {
     const hit = await disk.read(url, options.cache, body)
-    if (hit !== undefined) return hit
+    if (hit !== undefined) {
+      recordSource(url, 'disk')
+      return hit
+    }
   }
   options.onNetwork?.()
   const data = await fetchFresh()
+  recordSource(url, 'network')
   // The cache keeps only complete answers for the requested period; see disk-cache.ts.
   if (disk && options.cache) await disk.write(url, options.cache, data, body)
   return data
@@ -341,6 +347,7 @@ async function fetchWithRetries(
     let wait = 0
 
     try {
+      options.onAttempt?.()
       const response = await fetch(
         url,
         body

@@ -68,16 +68,36 @@ const positive = (value: string) => {
   return number === null || number === 0 ? null : number
 }
 
-export function parseHolidays(rows: Row[]): MarketEvent[] {
-  return rows.flatMap((row): MarketEvent[] => {
+function tradingStatus(name: string, description: string) {
+  if (/開始交易|最後交易|^開市$/.test(name)) return 'open'
+  const firstSentence = description.split('。')[0]
+  const text = name + firstSentence
+  if (/僅辦理結算交割|僅交割/.test(text)) return 'settlement_only'
+  if (/休市|無交易|放假|補假|例假/.test(text)) return 'closed'
+  return 'unknown'
+}
+
+export function parseHolidays(rows: Row[], conflicts = new Set<string>()): MarketEvent[] {
+  const opening = new Map<string, boolean>()
+  const events = rows.flatMap((row): MarketEvent[] => {
     const date = marketDate(str(row, 'Date'))
     if (!date) return []
     const name = str(row, 'Name')
     const description = str(row, 'Description').replace(/<br\s*\/?>\s*/gi, ' ')
-    // "開始交易" / "最後交易" mark trading days around the Lunar New Year break.
-    const marketOpen = /開始交易|最後交易/.test(name) && !/無交易/.test(description)
-    return [{ kind: 'holiday', date, end_date: null, code: null, name, market: null, details: { description, market_open: marketOpen } }]
+    const status = tradingStatus(name, description)
+    const marketOpen = status === 'unknown' ? null : status === 'open'
+    if (marketOpen !== null) {
+      if (opening.has(date) && opening.get(date) !== marketOpen) conflicts.add(date)
+      opening.set(date, marketOpen)
+    }
+    return [{ kind: 'holiday', date, end_date: null, code: null, name, market: null, details: { description, market_open: marketOpen, trading_status: status } }]
   })
+  for (const event of events) {
+    if (!conflicts.has(event.date)) continue
+    event.details.market_open = null
+    event.details.trading_status = 'unknown'
+  }
+  return events
 }
 
 export function parseDividends(rows: Row[], market: Market): MarketEvent[] {
@@ -122,7 +142,6 @@ export function parseAttention(rows: Row[], market: Market): MarketEvent[] {
   return rows.flatMap((row): MarketEvent[] => {
     const code = str(row, market === 'tse' ? 'Code' : 'SecuritiesCompanyCode').toUpperCase()
     const date = marketDate(str(row, 'Date'))
-    // TWSE returns a placeholder row with an empty code when there are no notices.
     if (!code || !date) return []
     return [{
       kind: 'attention', date, end_date: null, code,
@@ -572,7 +591,7 @@ type Source = {
   scope: string
   /** Rows from the response; default: an OpenAPI array of objects. */
   extract?: (data: unknown) => Row[]
-  parse: (rows: Row[]) => MarketEvent[]
+  parse: (rows: Row[], conflicts: Set<string>) => MarketEvent[]
 }
 
 // On 2026-12-13 both exchanges' penalty lists started in January 2026, and their control changes went back to 2024-11 (TWSE) and 2025-03 (TPEx).
@@ -580,7 +599,7 @@ const PENALTY_SCOPE = 'Decisions of the current calendar year, dated by the deci
 const CONTROL_CHANGE_SCOPE = 'Changes of control the exchange still lists (about the last two years), dated when control changed.'
 
 const SOURCES: Source[] = [
-  { kind: 'holiday', market: null, url: 'https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule', scope: 'The calendar year TWSE currently publishes; the rest of the current year may be missing.', parse: parseHolidays },
+  { kind: 'holiday', market: null, url: 'https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule', scope: 'TWSE annual schedule. If multiple years appear, only the listed dates are verified.', parse: parseHolidays },
   { kind: 'dividend', market: 'tse', url: 'https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL', scope: 'Upcoming ex-dividend/ex-rights schedule, a few weeks ahead.', parse: (rows) => parseDividends(rows, 'tse') },
   { kind: 'disposition', market: 'tse', url: 'https://openapi.twse.com.tw/v1/announcement/punish', scope: 'Recently announced dispositions only.', parse: (rows) => parseDispositions(rows, 'tse') },
   { kind: 'attention', market: 'tse', url: 'https://openapi.twse.com.tw/v1/announcement/notice', scope: 'Latest trading day only.', parse: (rows) => parseAttention(rows, 'tse') },
@@ -615,23 +634,39 @@ const SOURCES: Source[] = [
 ]
 
 const TTL_MS = 30 * 60_000
-const cache = new Map<string, { expiresAt: number; events: Promise<MarketEvent[]> }>()
+const EMPTY_CALENDAR_TTL_MS = 60_000
+type EventReport = { events: MarketEvent[]; retrieved_at: string; conflicts: Set<string>; emptyFeed: boolean }
+const cache = new Map<string, { expiresAt: number; report: Promise<EventReport> }>()
 
 export function resetEventsCache(): void {
   cache.clear()
 }
 
-function loadSource(source: Source, signal?: AbortSignal): Promise<MarketEvent[]> {
+function loadSource(source: Source, signal?: AbortSignal): Promise<EventReport> {
+  const now = Date.now()
   const hit = cache.get(source.url)
-  if (hit && hit.expiresAt > Date.now()) return hit.events
-  const events = requestJson<unknown>(source.url, { signal, timeoutMs: 30_000 }).then((data) => {
-    if (source.extract) return source.parse(source.extract(data))
-    if (!Array.isArray(data)) throw new Error('response is not an array')
-    return source.parse(data.filter((row): row is Row => !!row && typeof row === 'object' && !Array.isArray(row)))
+  if (hit && hit.expiresAt > now) return hit.report
+  for (const [url, entry] of cache) if (entry.expiresAt <= now) cache.delete(url)
+  const report: Promise<EventReport> = requestJson<unknown>(source.url, { signal, timeoutMs: 30_000 }).then((data) => {
+    const retrieved_at = new Date().toISOString()
+    let rows: Row[]
+    if (source.extract) rows = source.extract(data)
+    else if (Array.isArray(data)) rows = data.filter((row): row is Row => !!row && typeof row === 'object' && !Array.isArray(row))
+    else throw new Error('response is not an array')
+    const conflicts = new Set<string>()
+    const events = source.parse(rows, conflicts)
+    const entry = cache.get(source.url)
+    if (entry?.report === report) {
+      if (conflicts.size) cache.delete(source.url)
+      else if (source.kind === 'holiday' && !events.length) entry.expiresAt = Date.now() + EMPTY_CALENDAR_TTL_MS
+    }
+    return { events, retrieved_at, conflicts, emptyFeed: Array.isArray(data) && !data.length }
   })
-  cache.set(source.url, { expiresAt: Date.now() + TTL_MS, events })
-  events.catch(() => cache.delete(source.url))
-  return events
+  cache.set(source.url, { expiresAt: now + TTL_MS, report })
+  report.catch(() => {
+    if (cache.get(source.url)?.report === report) cache.delete(source.url)
+  })
+  return report
 }
 
 /** The date range a dataset actually contained, so "none found" can be read correctly. */
@@ -643,25 +678,145 @@ export type Coverage = {
   from: string | null
   to: string | null
   records: number
+  availability?: 'available' | 'partial' | 'out_of_range' | 'unpublished' | 'confirmed_empty' | 'unavailable'
+  source: string
+  retrieved_at?: string
+}
+
+type EventWindow = { from: string; to: string; latestOnly?: boolean }
+
+function noticeHistory(window: EventWindow): Source {
+  const startDate = window.from.replaceAll('-', '')
+  const endDate = window.to.replaceAll('-', '')
+  return {
+    kind: 'attention', market: 'tse',
+    url: `https://www.twse.com.tw/rwd/zh/announcement/notice?startDate=${startDate}&endDate=${endDate}&response=json`,
+    scope: `TWSE notices from ${window.from} through ${window.to}.`,
+    extract(data) {
+      const report = data as { params?: Row; total?: number; data?: unknown[]; fields?: string[] }
+      const rows = tableRows(data)
+      if (report.params && (report.params.startDate !== startDate || report.params.endDate !== endDate)) {
+        throw new Error('unexpected notice date range')
+      }
+      if (!report.fields?.includes('證券代號') || !report.fields.includes('日期') || !report.fields.includes('注意交易資訊')) {
+        throw new Error('unrecognised notice table')
+      }
+      if (report.data?.length !== rows.length || (report.total !== undefined && report.total !== rows.length)) {
+        throw new Error('incomplete notice table')
+      }
+      if (!rows.length && (!report.params || report.total !== 0)) throw new Error('unconfirmed empty notice response')
+      return rows.map((row) => ({
+        Code: cell(row, '證券代號'),
+        Date: cell(row, '日期').replaceAll('.', '/'),
+        Name: cell(row, '證券名稱'),
+        TradingInfoForAttention: cell(row, '注意交易資訊').replace(/<[^>]+>/g, ''),
+      }))
+    },
+    parse(rows) {
+      const events = parseAttention(rows, 'tse')
+      if (events.length !== rows.length || events.some((event) => event.date < window.from || event.date > window.to || !event.details.reason)) {
+        throw new Error('invalid notice date, code or reason')
+      }
+      return events
+    },
+  }
+}
+
+function message(error: unknown) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+async function querySource(source: Source, today: string, window?: EventWindow, signal?: AbortSignal) {
+  let warning: string | undefined
+  if (source.kind === 'attention' && source.market === 'tse' && window && !window.latestOnly && window.from <= today) {
+    const range = { from: window.from, to: window.to > today ? today : window.to }
+    const history = noticeHistory(range)
+    try {
+      return { source: history, ...await loadSource(history, signal), range, warning }
+    } catch (error) {
+      signal?.throwIfAborted()
+      warning = `TWSE attention history unavailable: ${message(error)}. Using the latest feed only.`
+    }
+  }
+  try {
+    return { source, ...await loadSource(source, signal), range: undefined, warning }
+  } catch (error) {
+    if (warning) throw new Error(`${warning} Latest feed unavailable: ${message(error)}`)
+    throw error
+  }
+}
+
+function coverageStatus(
+  source: Source, dates: string[], window: EventWindow | undefined, range: EventWindow | undefined, warnings: string[], emptyFeed: boolean
+): Coverage['availability'] {
+  if (source.kind === 'holiday') {
+    const years = [...new Set(dates.map((date) => date.slice(0, 4)))]
+    if (!years.length) {
+      const status = emptyFeed ? 'returned an empty list' : 'has no dated entries and may be unpublished'
+      warnings.push(`TWSE holiday schedule ${status}. Annual coverage and trading status are unknown. Retry after ${EMPTY_CALENDAR_TTL_MS / 1000} seconds.`)
+      return emptyFeed ? 'confirmed_empty' : 'unpublished'
+    }
+    if (years.length > 1) {
+      const overlaps = !window || years.some((year) => year >= window.from.slice(0, 4) && year <= window.to.slice(0, 4))
+      warnings.push(`TWSE holiday schedule includes entries for ${years.join(', ')}. Trading status on unlisted dates is unknown.`)
+      return overlaps ? 'partial' : 'out_of_range'
+    }
+    const [year] = years
+    if (window && (window.from.slice(0, 4) !== year || window.to.slice(0, 4) !== year)) {
+      warnings.push(`TWSE holiday schedule for ${window.from} through ${window.to} covers only ${year}. Trading status outside that year is unknown.`)
+      return window.to.slice(0, 4) < year || window.from.slice(0, 4) > year ? 'out_of_range' : 'partial'
+    }
+    return 'available'
+  }
+  if (source.kind !== 'attention') return undefined
+  const label = `${source.market!.toUpperCase()} attention`
+  if (window && window.from > taipeiToday()) {
+    warnings.push(`${label} dates are in the future.`)
+    return 'out_of_range'
+  }
+  if (!dates.length && (!range || range.to >= taipeiToday())) {
+    warnings.push(`${label} data may be unpublished. No notices could be verified.`)
+    return 'unpublished'
+  }
+  const from = range?.from ?? dates[0]
+  const to = range?.to ?? dates.at(-1)!
+  if (window && (from > window.from || to < window.to)) {
+    warnings.push(`${label} only covers ${from} through ${to}.`)
+    return from > window.to || to < window.from ? 'out_of_range' : 'partial'
+  }
+  return dates.length ? 'available' : 'confirmed_empty'
 }
 
 /** Loads the requested kinds for the requested markets; failed sources become warnings. */
 export async function loadEvents(
   kinds: readonly EventKind[],
   markets: readonly Market[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  window?: EventWindow
 ): Promise<{ events: MarketEvent[]; coverage: Coverage[]; warnings: string[] }> {
   const selected = SOURCES.filter(
     (source) => kinds.includes(source.kind) && (source.market === null || markets.includes(source.market))
   )
-  const results = await Promise.allSettled(selected.map((source) => loadSource(source, signal)))
+  const today = taipeiToday()
+  const results = await Promise.allSettled(selected.map((source) => querySource(source, today, window, signal)))
+  signal?.throwIfAborted()
   const warnings: string[] = []
   const coverage: Coverage[] = []
   const events = results.flatMap((result, index) => {
-    const source = selected[index]
     if (result.status === 'fulfilled') {
-      const dates = result.value.map((event) => event.date).sort()
+      const { source, events, range, warning, retrieved_at, conflicts } = result.value
+      if (warning) warnings.push(warning)
+      const dates = events.map((event) => event.date).sort()
+      let availability = coverageStatus(source, dates, window, range, warnings, result.value.emptyFeed)
+      for (const date of [...conflicts].sort()) {
+        if (window && (date < window.from || date > window.to)) continue
+        warnings.push(`TWSE holiday schedule has conflicting trading statuses on ${date}. Market opening is unknown.`)
+        availability = 'partial'
+      }
       coverage.push({
+        ...(availability && { availability }),
+        source: source.url,
+        retrieved_at,
         kind: source.kind,
         market: source.market,
         scope: source.scope,
@@ -669,16 +824,19 @@ export async function loadEvents(
         to: dates.at(-1) ?? null,
         records: dates.length,
       })
-      return result.value
+      return events
     }
-    warnings.push(
-      `${source.market ? source.market.toUpperCase() : 'Market'} ${source.kind} data unavailable: ${
-        result.reason instanceof Error ? result.reason.message : String(result.reason)
-      }`
-    )
+    const source = selected[index]
+    if (source.kind === 'attention') {
+      coverage.push({
+        kind: source.kind, market: source.market, scope: source.scope, source: source.url,
+        from: null, to: null, records: 0, availability: 'unavailable',
+      })
+    }
+    warnings.push(`${source.market ? source.market.toUpperCase() : 'Market'} ${source.kind} data unavailable: ${message(result.reason)}`)
     return []
   })
-  if (selected.length && warnings.length === selected.length) {
+  if (selected.length && !coverage.length) {
     throw new Error(`All event sources failed: ${warnings.join('; ')}`)
   }
   return { events, coverage, warnings }

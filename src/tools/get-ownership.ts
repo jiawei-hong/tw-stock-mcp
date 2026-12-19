@@ -65,6 +65,10 @@ async function loadInsiderData(markets: readonly Market[], signal: AbortSignal |
       ),
     ])
   )
+  coverage.sort((a, b) => a.market === b.market
+    ? a.dataset.localeCompare(b.dataset)
+    : a.market === 'tse' ? -1 : 1)
+  warnings.sort()
   return { holdings, major }
 }
 

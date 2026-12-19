@@ -110,11 +110,16 @@ describe('indicator bars', () => {
     expect(Object.keys(first)).toEqual(['rsi', 'bollinger'])
   })
 
-  it('treats a missing high as the close', () => {
-    // Eight days at 100 (99-101), then 110 with no high: the 9-day range is 99-110, so RSV = 100.
-    const days = Array.from({ length: 9 }, (_, index) => bar(`2026-11-${String(index + 2).padStart(2, '0')}`, 100))
-    days[8] = bar('2026-11-10', 110, { high: null, low: 105 })
-    expect(indicatorSeries(days, ['kd'])[8]).toEqual({ kd: { k: 66.67, d: 55.56 } })
+  it('restarts only the range indicators after an unknown high', () => {
+    const days = Array.from({ length: 60 }, (_, index) => bar(new Date(Date.UTC(2026, 8, index + 1)).toISOString().slice(0, 10), 100))
+    days[30].high = null
+    const values = indicatorSeries(days, ['rsi', 'kd', 'atr', 'dmi'])
+    expect(values[29]).toMatchObject({ kd: { k: 50, d: 50 }, atr: 2, dmi: { adx: 0 } })
+    expect(values[30]).toEqual({ rsi: 50, kd: { k: null, d: null }, atr: null, dmi: { plus_di: null, minus_di: null, adx: null } })
+    expect(values[38].kd).toEqual({ k: null, d: null })
+    expect(values[39].kd).toEqual({ k: 50, d: 50 })
+    expect(values[45].atr).toBe(2)
+    expect(values[58].dmi?.adx).toBe(0)
   })
 
   it('reports values at each week end, computed on daily data including warm-up days', () => {
@@ -170,6 +175,7 @@ describe('lastCross', () => {
     expect(lastCross([null, 3, 2, 3], [2, 2, 2, 2])).toBeNull()
     // Below, level, then above: the cross is the day it gets above.
     expect(lastCross([1, 2, 3, 4], [2, 2, 2, 2])).toEqual({ type: 'golden', index: 2 })
+    expect(lastCross([1, 3, null, 1], [2, 2, null, 2])).toBeNull()
   })
 })
 
@@ -188,11 +194,9 @@ describe('indicators against TA-Lib', () => {
     for (const { date, ...expected } of golden.reference) {
       const { rsi, macd, bollinger, atr, dmi, obv } = ours[bars.findIndex((entry) => entry.date === date)]
       const values: Record<string, number | null | undefined> = { rsi, ...macd, ...bollinger, atr, ...dmi, obv }
-      delete values.macd
       for (const [name, reference] of Object.entries(expected)) {
-        const value = name === 'macd' ? macd!.macd : values[name]
-        // Ours are rounded to 2 or 4 decimals.
-        expect(Math.abs(value! - reference), `${date} ${name}`).toBeLessThan(0.0051)
+        const digits = ['rsi', 'plus_di', 'minus_di', 'adx'].includes(name) ? 2 : 4
+        expect(values[name], `${date} ${name}`).toBe(Number(reference.toFixed(digits)))
       }
     }
   })
@@ -253,9 +257,9 @@ describe('get_history indicators', () => {
       context
     )
 
-    // October (22 days) comes with the reference close; MACD wants 85 earlier days: +Sep 22, Aug 21, Jul 23.
     const months = calls.filter((url) => url.hostname === 'www.twse.com.tw').map((url) => url.searchParams.get('date'))
-    expect(months).toEqual(['20261101', '20261001', '20260901', '20260801', '20260701'])
+    expect(months.at(-1)).toBe('20251001')
+    expect(result.warmup).toMatchObject({ target: 274, available: expect.any(Number) })
     expect(result.notes).toEqual([])
 
     const bars = result.bars as { date: string; indicators: Record<string, unknown> }[]
@@ -267,6 +271,40 @@ describe('get_history indicators', () => {
       expect(fields.every((field) => typeof field === 'number')).toBe(true)
     }
     expect(bars[0]).not.toHaveProperty('moving_averages')
+    expect(validate(getHistoryTool.outputSchema as JsonSchema, result, 'result')).toEqual([])
+  })
+
+  it('looks past a whole month without trades when warming up an indicator', async () => {
+    stubFetch({
+      'openapi.tdcc.com.tw': () => tdccRecords,
+      'www.twse.com.tw': (url) => {
+        const month = url.searchParams.get('date')!.slice(0, 6)
+        if (month === '202610') return { stat: '很抱歉，沒有符合條件的資料!' }
+        return { stat: 'OK', data: tradingDays(`${month.slice(0, 4)}-${month.slice(4)}`)
+          .map((day) => twseRow(day, month === '202611' ? 110 : 100)) }
+      },
+    })
+    const result = await getHistoryTool.run({ symbol: '2330', start: '2026-11-02', indicators: ['rsi'], moving_averages: [5] }, context)
+    expect(result.summary).toMatchObject({ reference_date: '2026-09-30', reference_close: 100 })
+    expect((result.bars as Record<string, unknown>[])[0]).toMatchObject({ moving_averages: { ma5: 102 }, indicators: { rsi: 100 } })
+    expect(result.notes).toEqual([])
+  })
+
+  it('reports a missing intraday high without corrupting the low or close-based values', async () => {
+    stubFetch({
+      'openapi.tdcc.com.tw': () => tdccRecords,
+      'www.twse.com.tw': (url) => {
+        const page = twseRoute(url)
+        for (const row of page.data) if (row[0] === '115/11/13') row[4] = '--'
+        return page
+      },
+    })
+    const result = await getHistoryTool.run({ symbol: '2330', start: '2026-11-02', indicators: ['kd', 'rsi'] }, context)
+    expect(result.summary).toMatchObject({ high: null, low: { price: 980 } })
+    expect((result.bars as Record<string, unknown>[]).at(-1)).toMatchObject({
+      high: null, indicators: { kd: { k: null, d: null }, rsi: expect.any(Number) },
+    })
+    expect(result.notes).toEqual([expect.stringContaining('2026-11-13')])
     expect(validate(getHistoryTool.outputSchema as JsonSchema, result, 'result')).toEqual([])
   })
 
@@ -336,7 +374,10 @@ describe('get_history indicators', () => {
     })
     const result = await getHistoryTool.run({ symbol: '6488', indicators: ['kd', 'rsi'], moving_averages: [5] }, context)
 
-    expect(result.notes).toEqual(['Not enough earlier data for ma5, rsi, kd at the start of the window; early values are null.'])
+    expect(result.notes).toEqual([
+      'Not enough earlier data for ma5, rsi, kd at the start of the window; early values are null.',
+      expect.stringContaining('excludes block trades'),
+    ])
     const bars = result.bars as { indicators: { rsi: number | null; kd: { k: number | null } } }[]
     expect(bars[0].indicators).toEqual({ rsi: null, kd: { k: null, d: null } })
     expect(bars[8].indicators.kd.k).not.toBeNull() // 9th trading day

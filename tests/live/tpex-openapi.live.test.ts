@@ -61,9 +61,10 @@ describe('www.tpex.org.tw/openapi', () => {
       '累計營業收入-當月累計營收', '累計營業收入-前期比較增減(%)', '備註',
     ])).toEqual([])
     expect(rows.filter((row) => !/^\d{5}$/.test(String(row['資料年月']))).slice(0, 3), 'rows without an ROC 資料年月').toEqual([])
-    const revenue = parseRevenue(rows.find((row) => row['公司代號'] === '6488'))
+    const revenue = parseRevenue(rows.find((row) => row['公司代號'] === '6488'), 'otc')
     expect(revenue?.month, '6488 month').toMatch(/^\d{4}-\d{2}$/)
     expect(revenue?.revenue, '6488 revenue').toBeGreaterThan(0)
+    expect(revenue?.growth.recomputed.yoy_percent, '6488 YoY from amounts').not.toBeNull()
   })
 
   test.each(INDUSTRIES)('mopsfin_t187ap06_O_%s (income statements)', async (industry) => {
