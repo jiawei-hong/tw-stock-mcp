@@ -1,6 +1,6 @@
 {
   "name": "tw-stock-mcp",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Zero-dependency MCP server for Taiwan stock market data (TWSE / TPEx)",
   "mcpName": "io.github.jiawei-hong/tw-stock-mcp",
   "type": "module",
