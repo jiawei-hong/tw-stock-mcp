@@ -1,4 +1,4 @@
-import { errorDetail, getJson, isTransient, RETRY_DELAYS_MS } from './live/support.js'
+import { errorDetail, EXCHANGE_UNAVAILABLE, getJson, isTransient, RETRY_DELAYS_MS } from './live/support.js'
 
 // The live helper's retry rules, checked offline: a contract run should ride out a
 // dropped connection, but never hide a real change in what the exchanges send.
@@ -40,9 +40,28 @@ describe('live test helper', () => {
   it('gives up after three attempts at a 5xx, naming the cause', async () => {
     const fetch = vi.fn().mockImplementation(async () => new Response('busy', { status: 503 }))
     vi.stubGlobal('fetch', fetch)
-    await expect(getJson('https://b.example/report')).rejects.toThrow(/HTTP 503 .*3 attempts/)
+    await expect(getJson('https://b.example/report')).rejects.toMatchObject({
+      code: EXCHANGE_UNAVAILABLE,
+      message: expect.stringMatching(/HTTP 503 .*3 attempts/),
+    })
     expect(fetch).toHaveBeenCalledTimes(3)
     expect(retryPauses()).toEqual(RETRY_DELAYS_MS)
+  })
+
+  it('uses the same deadline across retries and reports its expiry', async () => {
+    const controller = new AbortController()
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal)
+    const fetch = vi.fn().mockRejectedValueOnce(connectTimeout()).mockImplementationOnce(async () => {
+      controller.abort(new DOMException('The operation timed out.', 'TimeoutError'))
+      controller.signal.throwIfAborted()
+    })
+    vi.stubGlobal('fetch', fetch)
+
+    await expect(getJson('https://deadline.example/report')).rejects.toMatchObject({ code: EXCHANGE_UNAVAILABLE })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch).toHaveBeenNthCalledWith(1, expect.any(String), { signal: controller.signal })
+    expect(fetch).toHaveBeenNthCalledWith(2, expect.any(String), { signal: controller.signal })
+    expect(retryPauses()).toEqual([RETRY_DELAYS_MS[0]])
   })
 
   it('fails at once on a 4xx or a body that is not JSON', async () => {
@@ -51,14 +70,19 @@ describe('live test helper', () => {
       .mockResolvedValueOnce(new Response('gone', { status: 404 }))
       .mockResolvedValueOnce(new Response('<html>maintenance</html>'))
     vi.stubGlobal('fetch', fetch)
-    await expect(getJson('https://c.example/report')).rejects.toThrow('HTTP 404')
-    await expect(getJson('https://c.example/report')).rejects.toThrow('is not JSON')
+    const missing = getJson('https://c.example/report')
+    await expect(missing).rejects.toThrow('HTTP 404')
+    await expect(missing).rejects.not.toMatchObject({ code: EXCHANGE_UNAVAILABLE })
+    const invalid = getJson('https://c.example/report')
+    await expect(invalid).rejects.toThrow('is not JSON')
+    await expect(invalid).rejects.not.toMatchObject({ code: EXCHANGE_UNAVAILABLE })
     expect(fetch).toHaveBeenCalledTimes(2)
     expect(retryPauses()).toEqual([])
   })
 
   it('treats only connection failures and 429/5xx as transient', () => {
     expect(isTransient(connectTimeout())).toBe(true)
+    expect(isTransient(new TypeError('Invalid URL'))).toBe(false)
     expect(isTransient(new Error('stat is not ok'))).toBe(false)
     expect(isTransient(new DOMException('The operation timed out.', 'TimeoutError'))).toBe(false)
     expect(errorDetail(connectTimeout())).toBe('fetch failed (UND_ERR_CONNECT_TIMEOUT)')

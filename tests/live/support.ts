@@ -21,12 +21,18 @@ export type Report = Table & { stat?: unknown; tables?: Table[] }
 const GAP_MS = 2_000
 const lastRequest = new Map<string, number>()
 
-/**
- * Pauses before the second and third attempt at a transient failure. The runners
- * are outside Taiwan, and a connection to the exchanges occasionally times out
- * (2026-11-27: one UND_ERR_CONNECT_TIMEOUT to www.tpex.org.tw, fine 2 minutes later).
- */
+/** Pauses before the second and third attempt at a transient failure. */
 export const RETRY_DELAYS_MS = [5_000, 15_000]
+export const EXCHANGE_UNAVAILABLE = 'EXCHANGE_UNAVAILABLE'
+
+const NETWORK_ERROR_CODES = new Set([
+  'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'ETIMEDOUT',
+  'UND_ERR_BODY_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_SOCKET',
+])
+
+class ExchangeUnavailableError extends Error {
+  readonly code = EXCHANGE_UNAVAILABLE
+}
 
 class HttpError extends Error {
   constructor(readonly status: number, message: string) {
@@ -34,14 +40,12 @@ class HttpError extends Error {
   }
 }
 
-/**
- * Worth another attempt: the connection failed (fetch's TypeError, e.g. a connect
- * timeout or reset), or the exchange answered 429 or 5xx. A wrong shape, a 4xx, a
- * body that is not JSON or a slow answer hitting `timeoutMs` is a real finding.
- */
+/** Retry a known network failure, rate limit, or server error. */
 export function isTransient(error: unknown): boolean {
   if (error instanceof HttpError) return error.status === 429 || error.status >= 500
-  return error instanceof TypeError
+  if (!(error instanceof TypeError)) return false
+  const cause = error.cause as { code?: string } | undefined
+  return cause?.code !== undefined && NETWORK_ERROR_CODES.has(cause.code)
 }
 
 /** "fetch failed (UND_ERR_CONNECT_TIMEOUT)": the message with the underlying cause. */
@@ -54,12 +58,12 @@ export function errorDetail(error: unknown): string {
 
 type TextRequest = { timeoutMs?: number; form?: Record<string, string>; encoding?: string }
 
-async function getTextOnce(url: string, { timeoutMs = 90_000, form, encoding = 'utf-8' }: TextRequest): Promise<string> {
+async function getTextOnce(url: string, { form, encoding = 'utf-8' }: TextRequest, signal: AbortSignal): Promise<string> {
   const host = new URL(url).hostname
   const wait = (lastRequest.get(host) ?? 0) + GAP_MS - Date.now()
-  if (wait > 0) await delay(wait)
+  if (wait > 0) await delay(wait, undefined, { signal })
+  signal.throwIfAborted()
   try {
-    const signal = AbortSignal.timeout(timeoutMs)
     // A form body is sent the way src/core/http.ts requestText sends it.
     const response = await fetch(
       url,
@@ -67,56 +71,50 @@ async function getTextOnce(url: string, { timeoutMs = 90_000, form, encoding = '
         ? { signal, method: 'POST', body: new URLSearchParams(form).toString(), headers: { 'content-type': 'application/x-www-form-urlencoded' } }
         : { signal }
     )
-    const body = new TextDecoder(encoding).decode(await response.arrayBuffer())
-    if (!response.ok) throw new HttpError(response.status, `HTTP ${response.status} for ${url}: ${body.slice(0, 200)}`)
-    return body
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {})
+      throw new HttpError(response.status, `HTTP ${response.status} for ${url}`)
+    }
+    return new TextDecoder(encoding).decode(await response.arrayBuffer())
   } finally {
     lastRequest.set(host, Date.now())
   }
 }
 
-async function getJsonOnce<T>(url: string, timeoutMs: number): Promise<T> {
-  const body = await getTextOnce(url, { timeoutMs })
+/** All attempts and pauses share one deadline. */
+export async function getText(url: string, request: TextRequest = {}): Promise<string> {
+  const signal = AbortSignal.timeout(request.timeoutMs ?? 90_000)
+  let attempts = 0
+  let lastError: unknown
+  try {
+    for (const pause of [0, ...RETRY_DELAYS_MS]) {
+      if (pause > 0) {
+        console.warn(`Retrying ${url} in ${pause / 1_000} s after ${errorDetail(lastError)}`)
+        await delay(pause, undefined, { signal })
+      }
+      signal.throwIfAborted()
+      attempts += 1
+      try {
+        return await getTextOnce(url, request, signal)
+      } catch (error) {
+        if (!isTransient(error)) throw error
+        lastError = error
+      }
+    }
+  } catch (error) {
+    if (!signal.aborted || (error !== signal.reason && !(error instanceof Error && error.cause === signal.reason))) throw error
+    lastError = signal.reason
+  }
+  throw new ExchangeUnavailableError(`${errorDetail(lastError)} for ${url}, ${attempts} attempt${attempts === 1 ? '' : 's'}`, { cause: lastError })
+}
+
+export async function getJson<T = unknown>(url: string, timeoutMs = 90_000): Promise<T> {
+  const body = await getText(url, { timeoutMs })
   try {
     return JSON.parse(body) as T
   } catch {
     throw new Error(`Response for ${url} is not JSON: ${body.slice(0, 200)}`)
   }
-}
-
-/** Retries `attempt` on a transient failure, after RETRY_DELAYS_MS. */
-async function withRetries<T>(url: string, attempt: () => Promise<T>): Promise<T> {
-  for (let tries = 0; ; tries += 1) {
-    try {
-      return await attempt()
-    } catch (error) {
-      if (!isTransient(error)) throw error
-      if (tries >= RETRY_DELAYS_MS.length) {
-        throw new Error(`${errorDetail(error)} for ${url}, ${tries + 1} attempts`, { cause: error })
-      }
-      const pause = RETRY_DELAYS_MS[tries]
-      console.warn(`Retrying ${url} in ${pause / 1000} s after ${errorDetail(error)}`)
-      await delay(pause)
-    }
-  }
-}
-
-/**
- * Fetches a text body (MOPS HTML, TAIFEX CSV) as requestText does: a GET, or a
- * POST of `form`, decoded with `encoding` (default UTF-8). Retried like getJson.
- */
-export function getText(url: string, request: TextRequest = {}): Promise<string> {
-  return withRetries(url, () => getTextOnce(url, request))
-}
-
-/**
- * GETs `url` with a plain fetch and no custom headers, as the server does, and
- * parses the body as JSON. Transient failures (see isTransient) are retried after
- * RETRY_DELAYS_MS; anything else throws at once, with the status and the start of
- * the body on a non-2xx answer or a body that is not JSON.
- */
-export async function getJson<T = unknown>(url: string, timeoutMs = 90_000): Promise<T> {
-  return withRetries(url, () => getJsonOnce<T>(url, timeoutMs))
 }
 
 export const compact = (date: string) => date.replaceAll('-', '')
