@@ -1,4 +1,4 @@
-import { errorDetail, EXCHANGE_UNAVAILABLE, getJson, isTransient, RETRY_DELAYS_MS } from './live/support.js'
+import { errorDetail, EXCHANGE_UNAVAILABLE, getJson, getText, isTransient, RETRY_DELAYS_MS } from './live/support.js'
 
 // The live helper's retry rules, checked offline: a contract run should ride out a
 // dropped connection, but never hide a real change in what the exchanges send.
@@ -76,6 +76,20 @@ describe('live test helper', () => {
     const invalid = getJson('https://c.example/report')
     await expect(invalid).rejects.toThrow('is not JSON')
     await expect(invalid).rejects.not.toMatchObject({ code: EXCHANGE_UNAVAILABLE })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(retryPauses()).toEqual([])
+  })
+
+  it.each([
+    ['a browser check', { 'cf-mitigated': 'challenge' }, 'HTTP 403 (Cloudflare browser check) for https://e.example/report'],
+    ['an outright block', undefined, 'HTTP 403 for https://e.example/report'],
+  ])('leaves %s inconclusive only for data with a stand-in, and never retries it', async (_label, headers, message) => {
+    const fetch = vi.fn().mockImplementation(async () => new Response('refused', { status: 403, headers }))
+    vi.stubGlobal('fetch', fetch)
+    await expect(getText('https://e.example/report', { hasStandIn: true })).rejects.toMatchObject({ code: EXCHANGE_UNAVAILABLE, message })
+    const noStandIn = getText('https://e.example/report')
+    await expect(noStandIn).rejects.toThrow(message)
+    await expect(noStandIn).rejects.not.toMatchObject({ code: EXCHANGE_UNAVAILABLE })
     expect(fetch).toHaveBeenCalledTimes(2)
     expect(retryPauses()).toEqual([])
   })

@@ -85,9 +85,10 @@ describe('www.tpex.org.tw/openapi', () => {
     // TWSE names the subject "主旨 " with a trailing space; the parser trims keys.
     const rows = (data as Row[]).map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [key.trim(), value])))
     expect(missingKeys(rows, ['Date', '發言日期', '發言時間', 'SecuritiesCompanyCode', 'CompanyName', '主旨', '符合條款', '事實發生日', '說明'])).toEqual([])
-    expect(rows.filter((row) => !marketDate(row['發言日期']) || !/^\d{5,6}$/.test(String(row['發言時間']))).slice(0, 3), 'rows without an ROC date and HHMMSS time').toEqual([])
+    expect(rows.filter((row) => !marketDate(row['發言日期'])).slice(0, 3), 'rows without an ROC date').toEqual([])
     const parsed = parseAnnouncements(data as Row[], 'otc')
     expect(parsed.announcements.length).toBe(rows.length)
+    expect(parsed.announcements.filter((entry) => entry.time === null).slice(0, 3), 'filings without a readable time').toEqual([])
     if (rows.length) expect(parsed.asOf, 'compiled date').not.toBeNull()
   })
 })

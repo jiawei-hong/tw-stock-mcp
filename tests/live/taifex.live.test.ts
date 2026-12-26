@@ -1,10 +1,12 @@
 import {
   type Download,
   downloadForm,
+  openDataUrl,
   parseInstitutionalFutures,
   parseInstitutionalOptions,
   parseLargeTraders,
   parseNearMonthQuotes,
+  parseOpenData,
   parsePutCallRatios,
   parseTaifexCsv,
   TAIFEX_BASE,
@@ -13,23 +15,38 @@ import { parseUsdTwd, TAIFEX_FX_URL } from '../../src/core/fx.js'
 import { taipeiToday } from '../../src/core/market.js'
 import { getJson, getText } from './support.js'
 
-// www.taifex.com.tw CSV downloads: src/core/futures.ts. The last two weeks
+// www.taifex.com.tw CSV downloads, and the OpenAPI datasets that stand in for
+// them when the site refuses programs: src/core/futures.ts. The last two weeks
 // always hold several trading days, whatever the time of day.
 
 const shift = (date: string, days: number) => new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10)
 const end = shift(taipeiToday(), -1)
 const start = shift(end, -13)
 
+/** The page or CSV the site answers. The OpenAPI tests below cover its stand-ins. */
+const answer = (name: Download, from: string, to: string) =>
+  getText(`${TAIFEX_BASE}/${name}`, { form: downloadForm(name, from, to), encoding: 'big5', hasStandIn: true })
+
 async function download(name: Download, from = start, to = end) {
-  const csv = parseTaifexCsv(await getText(`${TAIFEX_BASE}/${name}`, { form: downloadForm(name, from, to), encoding: 'big5' }))
+  const csv = parseTaifexCsv(await answer(name, from, to))
   if (!csv) throw new Error(`${name}: no data from ${from} to ${to}`)
   return csv
 }
 
-describe('www.taifex.com.tw downloads', () => {
+async function openData(name: Download) {
+  const csv = parseOpenData(name, await getJson(openDataUrl(name)))
+  const latest = csv.rows.map((row) => row['日期'] ?? row['交易日期']).sort().at(-1)!
+  expect(latest.replaceAll('/', '-') >= start, `latest day (${latest}) within two weeks`).toBe(true)
+  return csv
+}
+
+describe.each([
+  ['www.taifex.com.tw downloads', download, 5],
+  ['openapi.taifex.com.tw in place of the downloads', openData, 1],
+] as const)('%s', (_source, load, days) => {
   test('futContractsDateDown: every group for TX, MTX and TMF on each day', async () => {
-    const positions = parseInstitutionalFutures(await download('futContractsDateDown'))
-    expect(positions.size).toBeGreaterThanOrEqual(5)
+    const positions = parseInstitutionalFutures(await load('futContractsDateDown'))
+    expect(positions.size).toBeGreaterThanOrEqual(days)
     for (const [, contracts] of positions) {
       for (const name of ['臺股期貨', '小型臺指期貨', '微型臺指期貨', '電子期貨', '金融期貨']) {
         const groups = contracts.get(name)
@@ -43,8 +60,8 @@ describe('www.taifex.com.tw downloads', () => {
   })
 
   test('callsAndPutsDateDown: TXO calls and puts for every group', async () => {
-    const options = parseInstitutionalOptions(await download('callsAndPutsDateDown'))
-    expect(options.size).toBeGreaterThanOrEqual(5)
+    const options = parseInstitutionalOptions(await load('callsAndPutsDateDown'))
+    expect(options.size).toBeGreaterThanOrEqual(days)
     for (const [, groups] of options) {
       expect(Object.keys(groups).sort()).toEqual(['dealer', 'foreign', 'trust'])
       expect(groups.foreign?.call?.net_oi).toBe(groups.foreign!.call!.long_oi! - groups.foreign!.call!.short_oi!)
@@ -53,21 +70,17 @@ describe('www.taifex.com.tw downloads', () => {
   })
 
   test('pcRatioDown: ratios match the volumes and open interest', async () => {
-    const ratios = parsePutCallRatios(await download('pcRatioDown'))
-    expect(ratios.size).toBeGreaterThanOrEqual(5)
+    const ratios = parsePutCallRatios(await load('pcRatioDown'))
+    expect(ratios.size).toBeGreaterThanOrEqual(days)
     for (const [, ratio] of ratios) {
       expect(ratio.oi_ratio_percent).toBeCloseTo((ratio.put_oi! / ratio.call_oi!) * 100, 1)
       expect(ratio.volume_ratio_percent).toBeCloseTo((ratio.put_volume! / ratio.call_volume!) * 100, 1)
     }
   })
 
-  test('pcRatioDown refuses a range over a month, which is why it is fetched by month', async () => {
-    await expect(download('pcRatioDown', shift(end, -45), end)).rejects.toThrow('DateTime error')
-  })
-
   test('futDataDown: a regular and an after-hours session for the TX near month', async () => {
-    const quotes = parseNearMonthQuotes(await download('futDataDown'))
-    expect(quotes.size).toBeGreaterThanOrEqual(5)
+    const quotes = parseNearMonthQuotes(await load('futDataDown'))
+    expect(quotes.size).toBeGreaterThanOrEqual(days)
     for (const [, { regular, after_hours }] of quotes) {
       expect(regular.contract_month).toMatch(/^\d{6}$/)
       expect(regular.close).toBeGreaterThan(1000)
@@ -78,7 +91,7 @@ describe('www.taifex.com.tw downloads', () => {
 
   test('largeTraderFutDown: TX for all months and the near month, for all traders and legal persons', async () => {
     // About 30,000 rows a week over every contract, so only the last few days.
-    const traders = parseLargeTraders(await download('largeTraderFutDown', shift(end, -6), end))
+    const traders = parseLargeTraders(await load('largeTraderFutDown', shift(end, -6)))
     expect(traders.size).toBeGreaterThanOrEqual(1)
     for (const [, entries] of traders) {
       expect(entries.map((entry) => entry.contract_month)[0]).toBe('all')
@@ -88,6 +101,11 @@ describe('www.taifex.com.tw downloads', () => {
       expect(all.market_open_interest).toBeGreaterThanOrEqual(all.top10_long!)
     }
   })
+})
+
+test('www.taifex.com.tw pcRatioDown refuses a range over a month, which is why it is fetched by month', async () => {
+  const page = await answer('pcRatioDown', shift(end, -45), end)
+  expect(() => parseTaifexCsv(page)).toThrow('DateTime error')
 })
 
 describe('openapi.taifex.com.tw', () => {

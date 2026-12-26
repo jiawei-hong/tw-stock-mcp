@@ -56,9 +56,19 @@ export function errorDetail(error: unknown): string {
   return detail ? `${error.message} (${detail})` : error.message
 }
 
-type TextRequest = { timeoutMs?: number; form?: Record<string, string>; encoding?: string }
+type TextRequest = {
+  timeoutMs?: number
+  form?: Record<string, string>
+  encoding?: string
+  /**
+   * The server has another source for this data, tested separately, and uses it
+   * when this one answers HTTP 403. The test is then inconclusive. Anywhere else a
+   * 403 is a failure, because the tools that need the endpoint are broken too.
+   */
+  hasStandIn?: boolean
+}
 
-async function getTextOnce(url: string, { form, encoding = 'utf-8' }: TextRequest, signal: AbortSignal): Promise<string> {
+async function getTextOnce(url: string, { form, encoding = 'utf-8', hasStandIn }: TextRequest, signal: AbortSignal): Promise<string> {
   const host = new URL(url).hostname
   const wait = (lastRequest.get(host) ?? 0) + GAP_MS - Date.now()
   if (wait > 0) await delay(wait, undefined, { signal })
@@ -73,7 +83,10 @@ async function getTextOnce(url: string, { form, encoding = 'utf-8' }: TextReques
     )
     if (!response.ok) {
       void response.body?.cancel().catch(() => {})
-      throw new HttpError(response.status, `HTTP ${response.status} for ${url}`)
+      const browserCheck = response.headers.get('cf-mitigated') === 'challenge'
+      const message = `HTTP ${response.status}${browserCheck ? ' (Cloudflare browser check)' : ''} for ${url}`
+      if (response.status === 403 && hasStandIn) throw new ExchangeUnavailableError(message)
+      throw new HttpError(response.status, message)
     }
     return new TextDecoder(encoding).decode(await response.arrayBuffer())
   } finally {

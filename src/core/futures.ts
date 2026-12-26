@@ -1,6 +1,6 @@
 import type { CachePolicy } from './disk-cache.js'
-import { requestText } from './http.js'
-import { isIsoDate, taipeiToday } from './market.js'
+import { HttpStatusError, requestJson, requestText } from './http.js'
+import { compactDateToIso, isIsoDate, taipeiToday } from './market.js'
 import { isWeekend, previousDay } from './trading-day.js'
 
 /**
@@ -35,6 +35,13 @@ import { isWeekend, previousDay } from './trading-day.js'
  * a date before TAIFEX's three-year window, answers with an HTML page whose alert
  * says "DateTime error". A day without trading answers with an alert saying
  * 查無資料, or with the header and no rows.
+ *
+ * The site can also refuse programs altogether: from 2026-12-25 every path has
+ * answered HTTP 403 with a Cloudflare browser check. TAIFEX's OpenAPI, which is
+ * meant for programs, then stands in (OPEN_DATA below). It has the same columns
+ * under English keys, but only for the latest trading day (PutCallRatio has about
+ * a month), and its month code for all months combined is 999912. Checked
+ * 2026-12-26: its ratios for 12-09 and 12-10 equal the downloaded ones.
  */
 
 export const TAIFEX_BASE = 'https://www.taifex.com.tw/cht/3'
@@ -44,7 +51,13 @@ const PAST_TTL_MS = 6 * 60 * 60_000
 const MAX_FALLBACK_DAYS = 14
 
 export type RangeIssue = { start: string; end: string; message: string }
-export type Csv = { header: string[]; rows: Record<string, string>[]; issues?: RangeIssue[] }
+export type Csv = {
+  header: string[]
+  rows: Record<string, string>[]
+  issues?: RangeIssue[]
+  /** The OpenAPI dataset the rows came from; absent for a download. */
+  dataset?: string
+}
 class RefusedRange extends Error {}
 
 /** Parses a TAIFEX CSV download; null for the HTML page sent when there is no data. */
@@ -439,12 +452,11 @@ export function parseLargeTraders(csv: Csv, contract = 'TX'): Map<string, LargeT
   for (const row of csv.rows) {
     if (row['商品(契約)'] !== contract) continue
     const month = row['到期月份(週別)']
-    if (month !== '999999' && !/^\d{6}$/.test(month)) continue
-    if (month === '666666') continue
+    if (!/^\d{6}$/.test(month) || month === '666666') continue
     const date = isoDate(row['日期'])
     const months = byDate.get(date) ?? new Map()
     byDate.set(date, months)
-    const key = month === '999999' ? 'all' : month
+    const key = month === '999999' || month === '999912' ? 'all' : month
     const entry = months.get(key) ?? { contract_month: key }
     months.set(key, entry)
     const top10Long = taifexNumber(row['前十大交易人買方'])
@@ -478,6 +490,76 @@ const REQUIRED_FIELDS: Record<Download, string[]> = {
   pcRatioDown: ['日期', '買賣權成交量比率%', '買賣權未平倉量比率%'],
   futDataDown: ['交易日期', '到期月份(週別)', '收盤價', '交易時段'],
   largeTraderFutDown: ['日期', '商品(契約)', '到期月份(週別)', '交易人類別'],
+}
+
+/** The OpenAPI dataset that stands in for each download, and its key for each column the parsers read. */
+const OPEN_DATA: Record<Download, { dataset: string; keys: Record<string, string> }> = {
+  futContractsDateDown: {
+    dataset: 'MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate',
+    keys: {
+      日期: 'Date', 商品名稱: 'ContractCode', 身份別: 'Item',
+      多方交易口數: 'TradingVolume(Long)', '多方交易契約金額(千元)': 'TradingValue(Long)(Thousands)',
+      空方交易口數: 'TradingVolume(Short)', '空方交易契約金額(千元)': 'TradingValue(Short)(Thousands)',
+      多空交易口數淨額: 'TradingVolume(Net)', '多空交易契約金額淨額(千元)': 'TradingValue(Net)(Thousands)',
+      多方未平倉口數: 'OpenInterest(Long)', '多方未平倉契約金額(千元)': 'ContractValueofOpenInterest(Long)(Thousands)',
+      空方未平倉口數: 'OpenInterest(Short)', '空方未平倉契約金額(千元)': 'ContractValueofOpenInterest(Short)(Thousands)',
+      多空未平倉口數淨額: 'OpenInterest(Net)', '多空未平倉契約金額淨額(千元)': 'ContractValueofOpenInterest(Net)(Thousands)',
+    },
+  },
+  callsAndPutsDateDown: {
+    dataset: 'MarketDataOfMajorInstitutionalTradersDetailsOfCallsAndPutsBytheDate',
+    keys: {
+      日期: 'Date', 商品名稱: 'ContractCode', 買賣權別: 'CallPut', 身份別: 'Item',
+      買方交易口數: 'TradingVolume(Long)', '買方交易契約金額(千元)': 'TradingValue(Long)(Thousands)',
+      賣方交易口數: 'TradingVolume(Short)', '賣方交易契約金額(千元)': 'TradingValue(Short)(Thousands)',
+      交易口數買賣淨額: 'TradingVolume(Net)', '交易契約金額買賣淨額(千元)': 'TradingValue(Net)(Thousands)',
+      買方未平倉口數: 'OpenInterest(Long)', '買方未平倉契約金額(千元)': 'ContractValueofOpenInterest(Long)(Thousands)',
+      賣方未平倉口數: 'OpenInterest(Short)', '賣方未平倉契約金額(千元)': 'ContractValueofOpenInterest(Short)(Thousands)',
+      未平倉口數買賣淨額: 'OpenInterest(Net)', '未平倉契約金額買賣淨額(千元)': 'ContractValueofOpenInterest(Net)(Thousands)',
+    },
+  },
+  pcRatioDown: {
+    dataset: 'PutCallRatio',
+    keys: {
+      日期: 'Date', 賣權成交量: 'PutVolume', 買權成交量: 'CallVolume', '買賣權成交量比率%': 'PutCallVolumeRatio%',
+      賣權未平倉量: 'PutOI', 買權未平倉量: 'CallOI', '買賣權未平倉量比率%': 'PutCallOIRatio%',
+    },
+  },
+  futDataDown: {
+    dataset: 'DailyMarketReportFut',
+    keys: {
+      交易日期: 'Date', 契約: 'Contract', '到期月份(週別)': 'ContractMonth(Week)', 交易時段: 'TradingSession',
+      開盤價: 'Open', 最高價: 'High', 最低價: 'Low', 收盤價: 'Last', 漲跌價: 'Change', '漲跌%': '%',
+      成交量: 'Volume', 結算價: 'SettlementPrice', 未沖銷契約數: 'OpenInterest',
+    },
+  },
+  largeTraderFutDown: {
+    dataset: 'OpenInterestOfLargeTradersFutures',
+    keys: {
+      日期: 'Date', '商品(契約)': 'Contract', '到期月份(週別)': 'SettlementMonth', 交易人類別: 'TypeOfTraders',
+      前五大交易人買方: 'Top5Buy', 前五大交易人賣方: 'Top5Sell', 前十大交易人買方: 'Top10Buy', 前十大交易人賣方: 'Top10Sell',
+      全市場未沖銷部位數: 'OIOfMarket',
+    },
+  },
+}
+
+export const openDataUrl = (download: Download) => `https://openapi.taifex.com.tw/v1/${OPEN_DATA[download].dataset}`
+
+/** An OpenAPI dataset under its download's column names and date format, so the same parsers read it. */
+export function parseOpenData(download: Download, data: unknown): Csv {
+  const { dataset, keys } = OPEN_DATA[download]
+  if (!Array.isArray(data) || !data.length) throw new Error(`unexpected TAIFEX OpenAPI ${dataset} answer: no rows`)
+  const rows = data.map((entry: Record<string, unknown> | null) =>
+    Object.fromEntries(Object.entries(keys).map(([column, key]) => {
+      const value = entry?.[key]
+      if (typeof value !== 'string') throw new Error(`unexpected TAIFEX OpenAPI ${dataset} row: missing ${key}`)
+      if (key !== 'Date') return [column, value.trim()]
+      const date = compactDateToIso(value.trim())
+      if (!date) throw new Error(`unexpected TAIFEX OpenAPI ${dataset} date: ${value}`)
+      return [column, date.replaceAll('-', '/')]
+    }))
+  )
+  return { header: Object.keys(keys), rows }
 }
 
 function parseDownload(text: string, download: Download | undefined, end: string, start?: string) {
@@ -573,9 +655,11 @@ export function monthChunks(start: string, end: string): [string, string][] {
 }
 
 const cache = new Map<string, { expiresAt: number; csv: Promise<Csv | null> }>()
+const openDataCache = new Map<Download, { expiresAt: number; csv: Promise<Csv> }>()
 
 export function resetFuturesCache(): void {
   cache.clear()
+  openDataCache.clear()
 }
 
 /** One download over [start, end]; null when TAIFEX has no data for the range. */
@@ -601,10 +685,11 @@ export async function loadDownload(download: Download, start: string, end: strin
   }
   if (!found.length) return null
   return {
-    header: found[0].header, rows: found.flatMap((part) => part.rows), issues,
+    header: found[0].header, rows: found.flatMap((part) => part.rows), issues, dataset: found.at(-1)!.dataset,
   }
 }
 
+/** The institutional futures positions; `start` is the first day the other downloads can be compared with. */
 export async function loadFuturesWindow(start: string, end: string, explicit: boolean, signal?: AbortSignal, days = 1) {
   let reason: 'date_rejected' | 'not_published' | null = null
   let through = end
@@ -624,7 +709,7 @@ export async function loadFuturesWindow(start: string, end: string, explicit: bo
       reason ??= 'not_published'
       continue
     }
-    const warnings: string[] = []
+    const warnings = (csv.issues ?? []).map((issue) => issue.message)
     const futures = parseInstitutionalFutures(csv, warnings)
     const dates = [...futures.keys()].filter((date) => date >= start && date <= through).sort()
     const latest = dates.at(-1)
@@ -636,12 +721,47 @@ export async function loadFuturesWindow(start: string, end: string, explicit: bo
       }
       reason ??= 'not_published'
     }
-    return { futures, dates, latest, reason, warnings }
+    return { futures, dates, latest, reason, warnings, start: csv.dataset ? latest : start, dataset: csv.dataset }
   }
   throw new Error(`TAIFEX has no futures data from ${start} to ${end} (${reason === 'date_rejected' ? 'date range refused' : 'a holiday period, or not yet published'}).`)
 }
 
-function loadRange(download: Download, start: string, end: string, signal?: AbortSignal, minimumDays = start < end ? 2 : 1): Promise<Csv | null> {
+/** The range from the download site or, when the site refuses programs, its newest day from the OpenAPI. */
+async function loadRange(download: Download, start: string, end: string, signal?: AbortSignal, minimumDays?: number): Promise<Csv | null> {
+  try {
+    return await loadSiteRange(download, start, end, signal, minimumDays)
+  } catch (error) {
+    if (!(error instanceof Error && error.cause instanceof HttpStatusError && error.cause.status === 403)) throw error
+    return loadOpenData(download, start, end, signal)
+  }
+}
+
+async function loadOpenData(download: Download, start: string, end: string, signal?: AbortSignal): Promise<Csv> {
+  let entry = openDataCache.get(download)
+  if (!entry || entry.expiresAt <= Date.now()) {
+    const csv = requestJson<unknown>(openDataUrl(download), { signal, timeoutMs: 30_000 }).then((data) => parseOpenData(download, data))
+    entry = { expiresAt: Date.now() + RECENT_TTL_MS, csv }
+    openDataCache.set(download, entry)
+    csv.catch(() => openDataCache.delete(download))
+  }
+  const { header, rows } = await entry.csv
+  const dateOf = (row: Record<string, string>) => isoDate(row['日期'] ?? row['交易日期'])
+  const dates = rows.map(dateOf).sort()
+  const latest = dates.filter((date) => start <= date && date <= end).at(-1)
+  const refusal = 'www.taifex.com.tw refuses automated requests (HTTP 403)'
+  if (!latest) throw new Error(`${refusal}, and TAIFEX's OpenAPI has nothing from ${start} through ${end} (latest: ${dates.at(-1)})`)
+  const before = previousDay(latest)
+  return {
+    header,
+    rows: rows.filter((row) => dateOf(row) === latest),
+    dataset: `TAIFEX OpenAPI/${OPEN_DATA[download].dataset}`,
+    issues: start < latest
+      ? [{ start, end: before, message: `TAIFEX/${download} ${start} through ${before} unavailable: ${refusal}. Only ${latest} is available, from TAIFEX's OpenAPI.` }]
+      : [],
+  }
+}
+
+function loadSiteRange(download: Download, start: string, end: string, signal?: AbortSignal, minimumDays = start < end ? 2 : 1): Promise<Csv | null> {
   const form = downloadForm(download, start, end)
   const key = `${download}?${new URLSearchParams(form)}#${minimumDays}`
   const hit = cache.get(key)

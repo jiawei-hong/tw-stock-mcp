@@ -11,6 +11,7 @@ import {
   parseInstitutionalOptions,
   parseLargeTraders,
   parseNearMonthQuotes,
+  parseOpenData,
   parsePutCallRatios,
   parseTaifexCsv,
   resetFuturesCache,
@@ -1214,5 +1215,173 @@ describe('get_futures_positioning', () => {
     await expect(getFuturesPositioningTool.run({ date: '2023-01-05' }, context)).rejects.toThrow('keeps about 3 years')
     stubFetch(routes({ futContractsDateDown: NO_DATA_PAGE }))
     await expect(getFuturesPositioningTool.run({}, context)).rejects.toThrow('TAIFEX has no futures data')
+  })
+})
+
+describe('when www.taifex.com.tw refuses programs', () => {
+  // Real OpenAPI rows (2026-12-24), trimmed to the entries the tests need.
+  const POSITION_KEYS = 'TradingVolume(Long),TradingValue(Long)(Thousands),TradingVolume(Short),TradingValue(Short)(Thousands),TradingVolume(Net),TradingValue(Net)(Thousands),OpenInterest(Long),ContractValueofOpenInterest(Long)(Thousands),OpenInterest(Short),ContractValueofOpenInterest(Short)(Thousands),OpenInterest(Net),ContractValueofOpenInterest(Net)(Thousands)'
+  const openRows = (header: string, rows: string[]) => {
+    const keys = header.split(',')
+    return rows.map((row) => Object.fromEntries(row.split(',').map((value, index) => [keys[index], value])))
+  }
+  const openData: Record<string, Record<string, string>[]> = {
+    MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate: openRows(`Date,ContractCode,Item,${POSITION_KEYS}`, [
+      '20261224,臺股期貨,自營商,1875,14285452,2521,19203176,-646,-4917724,1749,13410658,4420,33864014,-2671,-20453356',
+      '20261224,臺股期貨,投信,2283,17472213,31,237328,2252,17234885,102353,783757862,3736,28608046,98617,755149816',
+      '20261224,臺股期貨,外資及陸資,50158,380450378,51625,391804612,-1467,-11354234,6071,46491368,105555,808318521,-99484,-761827153',
+      '20261224,小型臺指期貨,自營商,3496,6646270,4635,8807770,-1139,-2161500,850,1635310,7300,13985127,-6450,-12349817',
+      '20261224,小型臺指期貨,投信,7,13392,0,0,7,13392,106,202921,142,271838,-36,-68917',
+      '20261224,小型臺指期貨,外資及陸資,117036,221637456,115797,219323894,1239,2313562,3641,6970303,2254,4324867,1387,2645436',
+      '20261224,微型臺指期貨,自營商,15339,5829048,12481,4736639,2858,1092408,2111,811447,32255,12370758,-30144,-11559311',
+      '20261224,微型臺指期貨,投信,0,0,0,0,0,0,0,0,0,0,0,0',
+      '20261224,微型臺指期貨,外資及陸資,207580,78609147,197728,74890082,9852,3719065,15226,5829609,776,297107,14450,5532502',
+    ]),
+    MarketDataOfMajorInstitutionalTradersDetailsOfCallsAndPutsBytheDate: openRows(`Date,ContractCode,CallPut,Item,${POSITION_KEYS}`, [
+      '20261224,臺指選擇權,CALL,外資及陸資,34427,420069,34678,453785,-251,-33716,34567,1151362,21325,464339,13242,687023',
+      '20261224,臺指選擇權,PUT,外資及陸資,57265,737833,57264,723370,1,14462,18124,545047,18385,532133,-261,12914',
+    ]),
+    PutCallRatio: openRows('Date,PutVolume,CallVolume,PutCallVolumeRatio%,PutOI,CallOI,PutCallOIRatio%', [
+      '20261224,133483,106583,125.24,57700,96253,59.95',
+      '20261223,323386,427470,75.65,32997,72583,45.46',
+      '20261222,140150,164564,85.16,74973,122204,61.35',
+    ]),
+    DailyMarketReportFut: openRows('Date,Contract,ContractMonth(Week),Open,High,Low,Last,Change,%,Volume,SettlementPrice,OpenInterest,TradingSession', [
+      '20261224,ZFF,202701,2942.8,2942.8,2909,2938.8,38,1.31%,231,2937,265,一般',
+      '20261224,TX,202701,37935,38471,37777,38306,942,2.52%,46609,38287,119912,一般',
+      '20261224,TX,202701,37450,38203,37272,38162,798,2.14%,36025,NULL,-,盤後',
+      '20261224,TX,202702,38111,38520,38000,38438,910,2.42%,102,38434,635,一般',
+      '20261224,TX,202701/202702,146,146,145,145,-,-,2,-,-,一般',
+    ]),
+    OpenInterestOfLargeTradersFutures: openRows('Date,Contract,SettlementMonth,TypeOfTraders,Top5Buy,Top5Sell,Top10Buy,Top10Sell,OIOfMarket', [
+      '20261224,TX,202701,0,91856,62971,101932,87050,126451',
+      '20261224,TX,202701,1,91856,62971,100057,87050,126451',
+      '20261224,TX,666666,0,7,8,8,8,8',
+      '20261224,TX,666666,1,2,0,2,0,8',
+      '20261224,TX,999912,0,91856,63348,101991,87648,128715',
+      '20261224,TX,999912,1,91856,63348,100116,87648,128715',
+    ]),
+  }
+  const refusal = 'www.taifex.com.tw refuses automated requests (HTTP 403)'
+  const context = { signal: new AbortController().signal }
+  const blocked = (overrides: Record<string, unknown> = {}) => stubFetch({
+    'www.taifex.com.tw': () => new Response('<title>Just a moment...</title>', { status: 403, headers: { 'cf-mitigated': 'challenge' } }),
+    'openapi.taifex.com.tw': (url: URL) => ({ ...openData, ...overrides })[url.pathname.split('/').pop()!],
+    'www.twse.com.tw': () => ({
+      stat: 'OK', title: '發行量加權股價指數歷史資料',
+      data: [['115/12/23', '38,658.49', '38,658.49', '37,263.14', '37,271.13'], ['115/12/24', '37,460.48', '38,215.63', '37,460.48', '38,040.02']],
+    }),
+  })
+
+  beforeEach(() => {
+    resetFuturesCache()
+    resetHistoryCache()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-24T09:00:00Z')) // 17:00 Taipei
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  it('reports the latest day from the OpenAPI, and says that earlier days are missing', async () => {
+    const { calls } = blocked()
+    const result = await getFuturesPositioningTool.run({}, context)
+    expect(result).toMatchObject({
+      date: '2026-12-24', fallback_reason: null, change_from: null, previous_observation: null, position_gaps: [],
+      source_dates: {
+        futures: '2026-12-24', options: '2026-12-24', put_call_ratio: '2026-12-24', tx_futures: '2026-12-24', large_traders: '2026-12-24', taiex: '2026-12-24',
+      },
+      source_datasets: {
+        futures: 'TAIFEX OpenAPI/MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate',
+        options: 'TAIFEX OpenAPI/MarketDataOfMajorInstitutionalTradersDetailsOfCallsAndPutsBytheDate',
+        put_call_ratio: 'TAIFEX OpenAPI/PutCallRatio',
+        tx_futures: 'TAIFEX OpenAPI/DailyMarketReportFut',
+        large_traders: 'TAIFEX OpenAPI/OpenInterestOfLargeTradersFutures',
+        taiex: 'TWSE/MI_5MINS_HIST',
+      },
+      put_call_ratio: { put_volume: 133483, oi_ratio_percent: 59.95 },
+      tx_futures: {
+        contract_month: '202701', close: 38306, settlement: 38287, open_interest: 119912, taiex_close: 38040.02, basis: 265.98,
+        after_hours: { contract_month: '202701', close: 38162, settlement: null, open_interest: null },
+      },
+      large_traders: [
+        { contract_month: 'all', all_traders: { top10_net: 101991 - 87648, market_open_interest: 128715 } },
+        { contract_month: '202701', specific_legal_persons: { top10_long: 100057 } },
+      ],
+    })
+    expect((result.futures as { code: string }[]).map((entry) => entry.code)).toEqual(['TX', 'MTX', 'TMF'])
+    expect((result.taiex_futures_net_oi as Record<string, unknown>).foreign).toEqual({
+      tx_equivalent_lots: -99484 + 1387 / 4 + 14450 / 20, value: (-761_827_153 + 2_645_436 + 5_532_502) * 1000, change_lots: null,
+    })
+    expect((result.options as { groups: Record<string, unknown> }).groups.foreign).toMatchObject({ call: { net_oi: 13242 }, put: { net_oi: -261 } })
+    expect(result.warnings).toEqual([expect.stringContaining(refusal)])
+    expect((result.warnings as string[])[0]).toMatch(/2026-12-23 unavailable.*Only 2026-12-24/)
+    // Each source is asked once: the refusal is not retried, and no earlier days are searched.
+    expect(calls.filter((url) => url.hostname === 'www.taifex.com.tw')).toHaveLength(5)
+    expect(calls.filter((url) => url.hostname === 'openapi.taifex.com.tw')).toHaveLength(5)
+  })
+
+  it('returns one day of a longer series, and shows the last trading day on a holiday', async () => {
+    vi.setSystemTime(new Date('2026-12-26T04:00:00Z'))
+    blocked()
+    const result = await getFuturesPositioningTool.run({ days: 5 }, context)
+    expect(result).toMatchObject({ requested_date: '2026-12-26', date: '2026-12-24', fallback_reason: 'not_published', trading_days: 1, position_gaps: [] })
+    expect(result.series).toMatchObject([{ date: '2026-12-24', put_call_oi_ratio_percent: 59.95, tx_close: 38306, basis: 265.98 }])
+    expect(result.warnings).toEqual([
+      expect.stringContaining(refusal),
+      'TAIFEX has no published figures for 2026-12-26. Showing 2026-12-24.',
+      'Only 1 trading day with TAIFEX data in the window, not 5.',
+    ])
+  })
+
+  it('refuses an earlier date instead of showing another day', async () => {
+    blocked()
+    await expect(getFuturesPositioningTool.run({ date: '2026-12-24' }, context)).resolves.toMatchObject({ date: '2026-12-24' })
+    const earlier = getFuturesPositioningTool.run({ date: '2026-12-10' }, context)
+    await expect(earlier).rejects.toThrow(refusal)
+    await expect(earlier).rejects.toThrow('nothing from 2026-11-22 through 2026-12-10 (latest: 2026-12-24)')
+  })
+
+  it('leaves out a dataset the OpenAPI has not updated yet, without calling the other day a gap', async () => {
+    blocked({ DailyMarketReportFut: openData.DailyMarketReportFut.map((row) => ({ ...row, Date: '20261223' })) })
+    const result = await getFuturesPositioningTool.run({}, context)
+    expect(result).toMatchObject({ date: '2026-12-24', tx_futures: null, position_gaps: [], put_call_ratio: { oi_ratio_percent: 59.95 } })
+    expect(result.warnings).toEqual([expect.stringContaining(refusal), expect.stringMatching(/^TX futures quotes unavailable: .*latest: 2026-12-23/)])
+  })
+
+  it('keeps days the site did serve, and says which part of another feed is missing', async () => {
+    const position = futuresRows.filter((row) => row.startsWith('2026/12/10'))
+    const everyGroup = position.flatMap((row) => [row, row.replace('外資及陸資', '投信'), row.replace('外資及陸資', '自營商')])
+    const site = csv(FUTURES_HEADER, ['2026/12/23', '2026/12/24'].flatMap((day) => everyGroup.map((row) => row.replace('2026/12/10', day))))
+    const { fetchMock } = blocked()
+    const respond = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (input, init) =>
+      String(input).endsWith('/futContractsDateDown') ? new Response(encodeBig5(site)) : respond(input, init))
+    const result = await getFuturesPositioningTool.run({ days: 2 }, context)
+    expect(result).toMatchObject({
+      date: '2026-12-24', change_from: '2026-12-23',
+      source_datasets: { futures: 'TAIFEX/futContractsDateDown', put_call_ratio: 'TAIFEX OpenAPI/PutCallRatio' },
+      series: [{ date: '2026-12-23', put_call_oi_ratio_percent: null }, { date: '2026-12-24', put_call_oi_ratio_percent: 59.95 }],
+    })
+    expect(result.warnings).toEqual(expect.arrayContaining([
+      expect.stringMatching(/^TAIFEX\/pcRatioDown .* through 2026-12-23 unavailable: www\.taifex\.com\.tw refuses/),
+    ]))
+  })
+
+  it('asks the OpenAPI only after a refusal, not after other failures', async () => {
+    const { calls } = stubFetch({ 'www.taifex.com.tw': () => new Response('down', { status: 404 }) })
+    await expect(getFuturesPositioningTool.run({}, context)).rejects.toThrow('HTTP 404')
+    expect(calls.map((url) => url.hostname)).toEqual(['www.taifex.com.tw'])
+  })
+
+  it('rejects OpenAPI rows whose keys or dates have changed', () => {
+    const [row] = openData.PutCallRatio
+    expect(parseOpenData('pcRatioDown', [row]).rows[0]).toMatchObject({ 日期: '2026/12/24', 賣權成交量: '133483', '買賣權未平倉量比率%': '59.95' })
+    const { PutOI: _dropped, ...renamed } = row
+    expect(() => parseOpenData('pcRatioDown', [row, renamed])).toThrow('PutCallRatio row: missing PutOI')
+    expect(() => parseOpenData('pcRatioDown', [{ ...row, Date: '115/12/24' }])).toThrow('PutCallRatio date: 115/12/24')
+    expect(() => parseOpenData('pcRatioDown', [])).toThrow('no rows')
+    expect(() => parseOpenData('pcRatioDown', { error: 'busy' })).toThrow('no rows')
   })
 })

@@ -286,6 +286,8 @@ Long screens can load hundreds of daily reports on the first call. If a tool rep
 | TDCC (集保) | Security directory and shareholder distribution |
 | TAIFEX (期交所) | Futures and options positions, prices and USD/TWD reference rates |
 
+When TAIFEX's website refuses automated requests, `get_futures_positioning` uses the TAIFEX OpenAPI instead. That source only has the latest trading day, and a warning in the result says which dates are missing.
+
 The data is for research only and does not constitute investment advice. The server cannot place orders.
 
 ## Development

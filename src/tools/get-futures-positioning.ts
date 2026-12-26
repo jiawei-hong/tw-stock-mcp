@@ -236,10 +236,13 @@ export const getFuturesPositioningTool: Tool<Input> = {
     if (end < oldest) throw new ToolError(`TAIFEX keeps about ${MAX_YEARS_BACK} years of data; ${end} is before ${oldest}.`)
     if (start < oldest) start = oldest
 
-    const { futures, dates, latest, reason, warnings } = await loadFuturesWindow(start, end, date !== undefined, signal, days).catch((error: unknown) => {
+    const positions = await loadFuturesWindow(start, end, date !== undefined, signal, days).catch((error: unknown) => {
       signal.throwIfAborted()
       throw new ToolError(`TAIFEX institutional futures positions unavailable: ${error instanceof Error ? error.message : String(error)}`)
     })
+    const { futures, dates, latest, reason, warnings } = positions
+    start = positions.start
+    const datasets = { ...SOURCE_DATASETS, futures: positions.dataset ?? SOURCE_DATASETS.futures }
     if (reason) warnings.push(`TAIFEX ${reason === 'date_rejected' ? 'refused' : 'has no published figures for'} ${end}. Showing ${latest}.`)
     const shown = dates.slice(-days)
     const previous = dates.at(-2)
@@ -263,10 +266,11 @@ export const getFuturesPositioningTool: Tool<Input> = {
     }
     const rangeIssues: RangeIssue[] = []
     let failedTradingFeed = false
-    const download = async <T>(name: Download, parse: (csv: Csv) => Map<string, T>, from = start) => {
+    const download = async <T>(key: keyof typeof SOURCE_DATASETS, name: Download, parse: (csv: Csv) => Map<string, T>, from = start) => {
       try {
         const csv = await loadDownload(name, from, latest, signal)
         if (csv?.issues) rangeIssues.push(...csv.issues)
+        if (csv?.dataset) datasets[key] = csv.dataset
         return csv ? parse(csv) : null
       } catch (error) {
         if (name !== 'largeTraderFutDown') failedTradingFeed = true
@@ -276,10 +280,10 @@ export const getFuturesPositioningTool: Tool<Input> = {
     const optionConflicts: CompanionConflict[] = []
     const ratioConflicts: CompanionConflict[] = []
     const [options, ratios, quotes, large, taiex] = await Promise.all([
-      optional('TXO institutional positions', download('callsAndPutsDateDown', (csv) => parseInstitutionalOptions(csv, optionConflicts, warnings))),
-      optional('TXO put/call ratio', download('pcRatioDown', (csv) => parsePutCallRatios(csv, ratioConflicts))),
-      optional('TX futures quotes', download('futDataDown', parseNearMonthQuotes)),
-      optional('TX large-trader positions', download('largeTraderFutDown', parseLargeTraders, latest)),
+      optional('TXO institutional positions', download('options', 'callsAndPutsDateDown', (csv) => parseInstitutionalOptions(csv, optionConflicts, warnings))),
+      optional('TXO put/call ratio', download('put_call_ratio', 'pcRatioDown', (csv) => parsePutCallRatios(csv, ratioConflicts))),
+      optional('TX futures quotes', download('tx_futures', 'futDataDown', parseNearMonthQuotes)),
+      optional('TX large-trader positions', download('large_traders', 'largeTraderFutDown', parseLargeTraders, latest)),
       optional(
         'TAIEX closes',
         loadSeries(indexMonthly('TAIEX'), [...new Set(shown.map((day) => day.slice(0, 7)))], signal).then(
@@ -297,23 +301,23 @@ export const getFuturesPositioningTool: Tool<Input> = {
       const sources = evidence.get(day) ?? []
       if (!sources.includes(source)) evidence.set(day, [...sources, source])
     }
-    for (const [source, conflicts] of [[SOURCE_DATASETS.options, optionConflicts], [SOURCE_DATASETS.put_call_ratio, ratioConflicts]] as const) {
+    for (const [source, conflicts] of [[datasets.options, optionConflicts], [datasets.put_call_ratio, ratioConflicts]] as const) {
       for (const conflict of conflicts) {
         warnings.push(`${source} ${conflict.message}. ${conflict.retained ? 'Valid copy retained for verification.' : 'Affected values withheld.'}`)
         if (conflict.traded) record(conflict.date, source)
       }
     }
     for (const [day, quote] of quotes ?? []) {
-      if ((quote.regular.volume ?? 0) > 0) record(day, SOURCE_DATASETS.tx_futures)
+      if ((quote.regular.volume ?? 0) > 0) record(day, datasets.tx_futures)
     }
     const unverifiedVolume = new Set<string>()
     for (const [day, ratio] of ratios ?? []) {
-      if ((ratio.put_volume ?? 0) > 0 || (ratio.call_volume ?? 0) > 0) record(day, SOURCE_DATASETS.put_call_ratio)
+      if ((ratio.put_volume ?? 0) > 0 || (ratio.call_volume ?? 0) > 0) record(day, datasets.put_call_ratio)
       else if (ratio.put_volume === null || ratio.call_volume === null) unverifiedVolume.add(day)
     }
     for (const [day, groups] of options ?? []) {
       if (Object.values(groups).some((group) => [group.call, group.put].some((side) =>
-        (side?.long_traded ?? 0) + (side?.short_traded ?? 0) > 0))) record(day, SOURCE_DATASETS.options)
+        (side?.long_traded ?? 0) + (side?.short_traded ?? 0) > 0))) record(day, datasets.options)
     }
     const positionGaps = [...evidence.keys()].sort().map((date) => ({ date, sources: evidence.get(date)! }))
     let changeFrom = previous && !positionGaps.some(({ date }) => date > previous) ? previous : null
@@ -365,7 +369,7 @@ export const getFuturesPositioningTool: Tool<Input> = {
       change_from: changeFrom,
       previous_observation: previous ?? null,
       position_gaps: positionGaps,
-      source_datasets: SOURCE_DATASETS,
+      source_datasets: datasets,
       source_dates: {
         futures: latest,
         options: options?.has(latest) ? latest : null,
