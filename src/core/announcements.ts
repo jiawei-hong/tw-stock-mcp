@@ -10,7 +10,7 @@ import { type Market, marketDate } from './market.js'
  * filings, the previous day's (發言日期 1151209 in the file of 出表日期 1151210),
  * so announcements made today appear tomorrow. TWSE names the subject key
  * "主旨 " with a trailing space; keys are trimmed before reading. 發言時間 is
- * HHMMSS without the leading zero ("91819" = 09:18:19).
+ * HHMMSS without its leading zeros ("91819" = 09:18:19, "5500" = 00:55:00).
  */
 
 export type Announcement = {
@@ -43,11 +43,10 @@ function trimmedKeys(row: Row): Row {
   return Object.fromEntries(Object.entries(row).map(([key, value]) => [key.trim(), value]))
 }
 
-/** "91819" -> "09:18:19" */
+/** "91819" -> "09:18:19", "5500" -> "00:55:00" */
 function filingTime(value: string): string | null {
-  if (!/^\d{5,6}$/.test(value)) return null
-  const padded = value.padStart(6, '0')
-  return `${padded.slice(0, 2)}:${padded.slice(2, 4)}:${padded.slice(4)}`
+  const match = value && /^([01]\d|2[0-3])([0-5]\d)([0-5]\d)$/.exec(value.padStart(6, '0'))
+  return match ? match.slice(1).join(':') : null
 }
 
 export function parseAnnouncements(rows: Row[], market: Market): { asOf: string | null; announcements: Announcement[] } {

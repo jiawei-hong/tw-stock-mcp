@@ -38,6 +38,15 @@ describe('parseAnnouncements', () => {
     })
   })
 
+  it('restores every leading zero the exchanges drop from a filing time', () => {
+    const timeOf = (value: string) => parseAnnouncements([{ ...twseMeeting, 發言時間: value }], 'tse').announcements[0].time
+    // 6645 on 2026-12-24: the OpenAPI says "5500", MOPS shows 00:55:00.
+    expect(timeOf('5500')).toBe('00:55:00')
+    expect(timeOf('105')).toBe('00:01:05')
+    expect(timeOf('0')).toBe('00:00:00')
+    expect(['', '-', '1234567', '240000', '96000', '91860'].map(timeOf)).toEqual([null, null, null, null, null, null])
+  })
+
   it('skips rows without a code, date or subject', () => {
     expect(parseAnnouncements([{ 出表日期: '1151210', 公司代號: '', 發言日期: '', '主旨 ': '' }], 'tse')).toEqual({ asOf: '2026-12-10', announcements: [] })
   })
