@@ -1,4 +1,6 @@
-import { errorDetail, EXCHANGE_UNAVAILABLE, getJson, getText, isTransient, RETRY_DELAYS_MS } from './live/support.js'
+import { loadBars } from '../src/core/history.js'
+import { requestJson } from '../src/core/http.js'
+import { errorDetail, EXCHANGE_UNAVAILABLE, getJson, getText, isTransient, RETRY_DELAYS_MS, withClient } from './live/support.js'
 
 // The live helper's retry rules, checked offline: a contract run should ride out a
 // dropped connection, but never hide a real change in what the exchanges send.
@@ -59,8 +61,25 @@ describe('live test helper', () => {
 
     await expect(getJson('https://deadline.example/report')).rejects.toMatchObject({ code: EXCHANGE_UNAVAILABLE })
     expect(fetch).toHaveBeenCalledTimes(2)
-    expect(fetch).toHaveBeenNthCalledWith(1, expect.any(String), { signal: controller.signal })
-    expect(fetch).toHaveBeenNthCalledWith(2, expect.any(String), { signal: controller.signal })
+    expect(retryPauses()).toEqual([RETRY_DELAYS_MS[0]])
+  })
+
+  it('gives up on a stalled attempt at half the deadline and tries again', async () => {
+    const overall = new AbortController()
+    const stalled = new AbortController()
+    const timeout = vi.spyOn(AbortSignal, 'timeout')
+      .mockReturnValueOnce(overall.signal)
+      .mockReturnValueOnce(stalled.signal)
+      .mockReturnValue(new AbortController().signal)
+    const fetch = vi.fn().mockImplementationOnce((_url: string, { signal }: RequestInit) => new Promise((_resolve, reject) => {
+      signal!.addEventListener('abort', () => reject(signal!.reason))
+      stalled.abort(new DOMException('The operation timed out.', 'TimeoutError'))
+    })).mockResolvedValue(new Response('{"stat":"ok"}'))
+    vi.stubGlobal('fetch', fetch)
+
+    await expect(getJson('https://stalled.example/report', 90_000)).resolves.toEqual({ stat: 'ok' })
+    expect(timeout.mock.calls).toEqual([[90_000], [45_000], [45_000]])
+    expect(fetch).toHaveBeenCalledTimes(2)
     expect(retryPauses()).toEqual([RETRY_DELAYS_MS[0]])
   })
 
@@ -92,6 +111,57 @@ describe('live test helper', () => {
     await expect(noStandIn).rejects.not.toMatchObject({ code: EXCHANGE_UNAVAILABLE })
     expect(fetch).toHaveBeenCalledTimes(2)
     expect(retryPauses()).toEqual([])
+  })
+
+  describe('withClient', () => {
+    const request = (url: string) => withClient(async (signal) => void (await requestJson(url, { signal })))
+
+    it.each([
+      ['a connect timeout', async () => { throw connectTimeout() }],
+      ['a 5xx', async () => new Response('busy', { status: 503 })],
+      ['a request timeout', async () => { throw new DOMException('The operation timed out.', 'TimeoutError') }],
+    ])('leaves %s inconclusive after the client has retried', async (_label, answer) => {
+      const fetch = vi.fn().mockImplementation(answer)
+      vi.stubGlobal('fetch', fetch)
+      await expect(request('https://f.example/report')).rejects.toMatchObject({
+        code: EXCHANGE_UNAVAILABLE,
+        message: expect.stringContaining('f.example/report after 3 attempts'),
+      })
+      expect(fetch).toHaveBeenCalledTimes(3)
+    })
+
+    it('sees an outage through the error of the history loader', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => { throw connectTimeout() }))
+      await expect(withClient(async (signal) => void (await loadBars('6488', 'otc', ['2025-06'], signal)))).rejects.toMatchObject({
+        code: EXCHANGE_UNAVAILABLE,
+        message: expect.stringMatching(/^Cannot load .*fetch failed \(UND_ERR_CONNECT_TIMEOUT\)$/),
+      })
+    })
+
+    it('ends at its own deadline', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockImplementation((_url: string, { signal }: RequestInit) =>
+        new Promise((_resolve, reject) => signal!.addEventListener('abort', () => reject(signal!.reason)))))
+      await expect(withClient(async (signal) => void (await requestJson('https://g.example/report', { signal })), 20))
+        .rejects.toMatchObject({ code: EXCHANGE_UNAVAILABLE })
+    })
+
+    it.each([
+      ['a 4xx', async () => new Response('gone', { status: 404 })],
+      ['a refusal', async () => new Response('refused', { status: 403 })],
+      ['a body that is not JSON', async () => new Response('<html>maintenance</html>')],
+      ['an unknown host', async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }) }],
+    ])('still fails on %s', async (_label, answer) => {
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(answer))
+      const failed = request('https://h.example/report')
+      await expect(failed).rejects.toThrow('h.example/report')
+      await expect(failed).rejects.not.toMatchObject({ code: EXCHANGE_UNAVAILABLE })
+    })
+
+    it('still fails on an assertion', async () => {
+      const failed = withClient(async () => { expect(1).toBe(2) })
+      await expect(failed).rejects.toThrow('expected 1 to be 2')
+      await expect(failed).rejects.not.toMatchObject({ code: EXCHANGE_UNAVAILABLE })
+    })
   })
 
   it('treats only connection failures and 429/5xx as transient', () => {

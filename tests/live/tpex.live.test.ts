@@ -54,7 +54,9 @@ describe('www.tpex.org.tw', () => {
     expect(fields(table).slice(0, 11)).toEqual(['代號', '名稱', '收盤', '漲跌', '開盤', '最高', '最低', '均價', '成交股數', '成交金額(元)', '成交筆數'])
     const row = rows(table).find((entry) => entry[0] === '6488')
     expect(row, '6488 row').toBeDefined()
-    for (const index of [2, 3, 4, 5, 6, 8, 9, 10]) expect(strictNumber(row![index]), `6488 column ${index} = ${String(row![index])}`).not.toBeNull()
+    for (const index of [2, 4, 5, 6, 8, 9, 10]) expect(strictNumber(row![index]), `6488 column ${index} = ${String(row![index])}`).not.toBeNull()
+    // On an ex-dividend or ex-rights day the change is a label, which changeStatus reads as not comparable.
+    if (strictNumber(row![3]) === null) expect(String(row![3]).trim(), '6488 change').toMatch(/^(?:除權(?:息)?|除息(?:權)?)$/)
     expect(parseTpexDaily(report)?.length, 'parsed quotes').toBeGreaterThan(500)
     expectAnsweredFor(report, session.date)
   })
