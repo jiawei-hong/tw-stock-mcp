@@ -95,9 +95,17 @@ async function getTextOnce(url: string, { form, encoding = 'utf-8', hasStandIn }
   }
 }
 
-/** All attempts and pauses share one deadline. */
+/** Whether `error` is the abort of `signal`, thrown as is or wrapped by a pause. */
+const abortedBy = (signal: AbortSignal, error: unknown) =>
+  signal.aborted && (error === signal.reason || (error instanceof Error && error.cause === signal.reason))
+
+/**
+ * All attempts and pauses share one deadline. An attempt gets at most half of it,
+ * so a request the server never answers still leaves time for another.
+ */
 export async function getText(url: string, request: TextRequest = {}): Promise<string> {
-  const signal = AbortSignal.timeout(request.timeoutMs ?? 90_000)
+  const timeoutMs = request.timeoutMs ?? 90_000
+  const signal = AbortSignal.timeout(timeoutMs)
   let attempts = 0
   let lastError: unknown
   try {
@@ -108,15 +116,16 @@ export async function getText(url: string, request: TextRequest = {}): Promise<s
       }
       signal.throwIfAborted()
       attempts += 1
+      const attempt = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs / 2)])
       try {
-        return await getTextOnce(url, request, signal)
+        return await getTextOnce(url, request, attempt)
       } catch (error) {
-        if (!isTransient(error)) throw error
+        if (signal.aborted || !(isTransient(error) || abortedBy(attempt, error))) throw error
         lastError = error
       }
     }
   } catch (error) {
-    if (!signal.aborted || (error !== signal.reason && !(error instanceof Error && error.cause === signal.reason))) throw error
+    if (!abortedBy(signal, error)) throw error
     lastError = signal.reason
   }
   throw new ExchangeUnavailableError(`${errorDetail(lastError)} for ${url}, ${attempts} attempt${attempts === 1 ? '' : 's'}`, { cause: lastError })

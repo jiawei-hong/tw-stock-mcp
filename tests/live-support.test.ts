@@ -61,8 +61,25 @@ describe('live test helper', () => {
 
     await expect(getJson('https://deadline.example/report')).rejects.toMatchObject({ code: EXCHANGE_UNAVAILABLE })
     expect(fetch).toHaveBeenCalledTimes(2)
-    expect(fetch).toHaveBeenNthCalledWith(1, expect.any(String), { signal: controller.signal })
-    expect(fetch).toHaveBeenNthCalledWith(2, expect.any(String), { signal: controller.signal })
+    expect(retryPauses()).toEqual([RETRY_DELAYS_MS[0]])
+  })
+
+  it('gives up on a stalled attempt at half the deadline and tries again', async () => {
+    const overall = new AbortController()
+    const stalled = new AbortController()
+    const timeout = vi.spyOn(AbortSignal, 'timeout')
+      .mockReturnValueOnce(overall.signal)
+      .mockReturnValueOnce(stalled.signal)
+      .mockReturnValue(new AbortController().signal)
+    const fetch = vi.fn().mockImplementationOnce((_url: string, { signal }: RequestInit) => new Promise((_resolve, reject) => {
+      signal!.addEventListener('abort', () => reject(signal!.reason))
+      stalled.abort(new DOMException('The operation timed out.', 'TimeoutError'))
+    })).mockResolvedValue(new Response('{"stat":"ok"}'))
+    vi.stubGlobal('fetch', fetch)
+
+    await expect(getJson('https://stalled.example/report', 90_000)).resolves.toEqual({ stat: 'ok' })
+    expect(timeout.mock.calls).toEqual([[90_000], [45_000], [45_000]])
+    expect(fetch).toHaveBeenCalledTimes(2)
     expect(retryPauses()).toEqual([RETRY_DELAYS_MS[0]])
   })
 
