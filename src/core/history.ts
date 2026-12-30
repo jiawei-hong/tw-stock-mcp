@@ -252,7 +252,7 @@ async function loadMonth(source: MonthlySource, month: string, signal?: AbortSig
     }), signal, policy)
     return { value: value.bars, name: value.name, cached }
   } catch (error) {
-    throw new Error(`Cannot load ${source.label} in ${month}: ${error instanceof Error ? error.message : String(error)}`)
+    throw new Error(`Cannot load ${source.label} in ${month}: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
   }
 }
 

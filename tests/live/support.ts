@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { historyUrl, previousMonth } from '../../src/core/history.js'
+import { HttpStatusError } from '../../src/core/http.js'
 import { type Market, marketDate, taipeiToday } from '../../src/core/market.js'
 import { isWeekend, previousDay } from '../../src/core/trading-day.js'
 
@@ -42,7 +43,7 @@ class HttpError extends Error {
 
 /** Retry a known network failure, rate limit, or server error. */
 export function isTransient(error: unknown): boolean {
-  if (error instanceof HttpError) return error.status === 429 || error.status >= 500
+  if (error instanceof HttpError || error instanceof HttpStatusError) return error.status === 429 || error.status >= 500
   if (!(error instanceof TypeError)) return false
   const cause = error.cause as { code?: string } | undefined
   return cause?.code !== undefined && NETWORK_ERROR_CODES.has(cause.code)
@@ -119,6 +120,31 @@ export async function getText(url: string, request: TextRequest = {}): Promise<s
     lastError = signal.reason
   }
   throw new ExchangeUnavailableError(`${errorDetail(lastError)} for ${url}, ${attempts} attempt${attempts === 1 ? '' : 's'}`, { cause: lastError })
+}
+
+/** The outage or timeout behind an error from src/core/http.ts, or behind one wrapping it. */
+function outageBehind(error: unknown): Error | undefined {
+  for (let cause = error; cause instanceof Error; cause = cause.cause) {
+    if (isTransient(cause) || cause.name === 'TimeoutError') return cause
+  }
+  return undefined
+}
+
+/**
+ * Runs a test that loads data through src/core, whose HTTP client retries by itself.
+ * An outage is then inconclusive, as it is for getText; any other error is unchanged.
+ * Pass `signal` to every loader: the deadline has to end before testTimeout does,
+ * because vitest's own timeout always counts as a failure.
+ */
+export async function withClient(run: (signal: AbortSignal) => Promise<void>, timeoutMs = 150_000): Promise<void> {
+  try {
+    await run(AbortSignal.timeout(timeoutMs))
+  } catch (error) {
+    const outage = outageBehind(error)
+    if (!outage) throw error
+    const { code } = (outage.cause ?? {}) as { code?: string }
+    throw new ExchangeUnavailableError(`${(error as Error).message}${code ? ` (${code})` : ''}`, { cause: error })
+  }
 }
 
 export async function getJson<T = unknown>(url: string, timeoutMs = 90_000): Promise<T> {
